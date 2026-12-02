@@ -27,11 +27,13 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument('driver', default_value='true', description='Start joycon_driver.'),
+        DeclareLaunchArgument('shared_control', default_value='true',
+                              description='Start the pass-through shared_control (false: cbf_filter replaces it).'),
         DeclareLaunchArgument('driver_params', default_value=str(config / 'joycon_driver.yaml')),
         DeclareLaunchArgument('input_params', default_value=str(config / 'joycon_input.yaml')),
         DeclareLaunchArgument('bridge_params', default_value=str(config / 'teleop_bridge.yaml')),
         node('joycon_driver', 'driver_params', IfCondition(LaunchConfiguration('driver'))),
         node('joycon_input', 'input_params'),
-        node('shared_control'),
+        node('shared_control', condition=IfCondition(LaunchConfiguration('shared_control'))),
         node('teleop_bridge', 'bridge_params'),
     ])
