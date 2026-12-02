@@ -1,0 +1,60 @@
+{
+  "format_version": 1,
+  "source_bt": {
+    "file": "jem_octomap.bt",
+    "sha256": "854e56eca62a1ec0b888f5bffed09c80985fc3c469ada083d0d1f4d3f1c72ea8",
+    "size_bytes": 31801
+  },
+  "resolution_m": 0.05,
+  "origin_voxel0_center_xyz_m": [
+    9.125,
+    -12.425,
+    2.725
+  ],
+  "origin_note": "world position of the CENTRE of voxel [0,0,0]; node (i,j,k) = origin + resolution*(i,j,k)",
+  "shape_xyz": [
+    74,
+    213,
+    78
+  ],
+  "axis_order": "array[ix, iy, iz] = (x, y, z), C order, dtype float32 / uint8",
+  "bounds_grid_min_xyz_m": [
+    9.1,
+    -12.45,
+    2.7
+  ],
+  "bounds_grid_max_xyz_m": [
+    12.8,
+    -1.8,
+    6.6
+  ],
+  "bounds_bt_content_min_xyz_m": [
+    9.6,
+    -11.95,
+    3.2
+  ],
+  "bounds_bt_content_max_xyz_m": [
+    12.3,
+    -2.3,
+    6.1
+  ],
+  "value_semantics": "esdf = distance [m] between voxel centres to the nearest OCCUPIED voxel centre, from the UN-inflated map; occupied voxel = 0; unknown space treated as free. known: 1 = known (free or occupied) in the OctoMap, 0 = unknown.",
+  "creation": {
+    "padding_voxels": 10,
+    "unknown_as_free": true,
+    "edt": "scipy.ndimage.distance_transform_edt(~occupied, sampling=res)",
+    "bt_parser": "pure python (esdf_map.read_bt_leaves)"
+  },
+  "counts": {
+    "total": 1229436,
+    "occupied": 50653,
+    "free_known": 0,
+    "unknown": 1178783,
+    "bt_leaves": 46096,
+    "bt_free_leaves": 0
+  },
+  "versions": {
+    "numpy": "1.21.5",
+    "scipy": "1.8.0"
+  }
+}

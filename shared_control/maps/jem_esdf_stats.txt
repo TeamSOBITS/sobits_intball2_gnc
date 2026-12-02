@@ -1,0 +1,21 @@
+shape (x,y,z) = (74, 213, 78), cells = 1229436, float32 = 4.92 MB
+grid bounds min [9.1, -12.45, 2.7] max [12.8, -1.8, 6.6] [m]
+bt content bounds min [9.6, -11.95, 3.2] max [12.3, -2.3, 6.1] [m]
+counts {'total': 1229436, 'occupied': 50653, 'free_known': 0, 'unknown': 1178783, 'bt_leaves': 46096, 'bt_free_leaves': 0}
+max distance = 1.761 m (at [ 12.775 -12.425   2.725])
+distance histogram over all grid nodes (unknown treated as free):
+  [ 0.00,   0.00) m :    50653  (  4.1 %)
+  [ 0.00,   0.10) m :    93216  (  7.6 %)
+  [ 0.10,   0.20) m :   158496  ( 12.9 %)
+  [ 0.20,   0.30) m :   154073  ( 12.5 %)
+  [ 0.30,   0.50) m :   287040  ( 23.3 %)
+  [ 0.50,   0.75) m :   274620  ( 22.3 %)
+  [ 0.75,   1.00) m :   139315  ( 11.3 %)
+  [ 1.00,   1.50) m :    71369  (  5.8 %)
+  [ 1.50,   2.00) m :      654  (  0.1 %)
+  [ 2.00, 100.00) m :        0  (  0.0 %)
+gradient |g|-1 on 300000 random points (analytic trilinear gradient):
+  d > 0.15 m: 236775 points, fraction with ||g|-1| > 0.1 = 0.035, median |g| = 1.000
+  d > 0.30 m: 180250 points, fraction with ||g|-1| > 0.1 = 0.031, median |g| = 1.000
+  d > 0.50 m: 108981 points, fraction with ||g|-1| > 0.1 = 0.029, median |g| = 1.000
+iss_location.yaml poses (28): inside grid = 28, min distance to wall voxel centre = 0.196 m, max = 0.935 m
