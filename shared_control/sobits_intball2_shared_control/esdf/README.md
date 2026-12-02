@@ -6,7 +6,6 @@
 `jem_octomap.bt` から**事前に作って保存**し、読み込むためのパッケージです。
 ROS には依存しません（Python: numpy + scipy のみ）。
 このフォルダは `shared_control/sobits_intball2_shared_control/esdf/`（ROS 非依存）。既存コードは変更していません。
-計画: `sobits_intball2_gnc/docs/shared_control_plan.md` の 3 章・6 章の段階 0〜2。
 
 ## 1. ファイル
 
