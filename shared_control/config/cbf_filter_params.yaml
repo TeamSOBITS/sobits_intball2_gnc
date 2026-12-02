@@ -1,0 +1,12 @@
+# Shared control (cbf_filter_node). Read once at start-up: restart the node after a change.
+cbf_filter_node:
+  ros__parameters:
+    enabled: true               # false = no intervention (plain teleop); the distance is still logged
+    alpha: 0.5                  # [1/s] smaller = slows down earlier and more gently
+    robot_radius: 0.15          # [m] (not measured)
+    margin: 0.05                # [m] larger = keeps farther from walls
+    lag_time: 0.0               # [s] tau: larger = slows down earlier when approaching fast
+    axis_accel_max: [0.0563, 0.0310, 0.0380]   # [m/s^2] at accel_frac = 1 (docs/teleop_overview.md s.4)
+    esdf_file: jem_esdf.json    # relative = share/sobits_intball2_shared_control/maps/
+    log_rate: 20.0              # [Hz]
+    log_csv: ""                 # e.g. /tmp/cbf.csv ("" = off; an existing file is never overwritten)
