@@ -42,7 +42,7 @@ def test_planning_context_waypoints_and_defaults():
     p_target = [2.0, 1.0, 0.0]
     ctx = PlanningContext(p0=p0, q0=q0, p_target=p_target, via_waypoints=via)
     assert ctx.waypoints == [p0, *via, p_target]
-    assert ctx.attitude_mode is None
+    assert ctx.attitude_mode == "face_travel"
     assert ctx.look_at_target_fn is None
 
 
@@ -145,3 +145,66 @@ def test_replan_minco_fallback_uses_registered_static_toppra():
 def test_default_camera_forward_axis_remains_importable_for_virtual_obstacle():
     assert "main" in DEFAULT_CAMERA_FORWARD_AXIS
     assert "stereo" in DEFAULT_CAMERA_FORWARD_AXIS
+
+
+def test_planning_context_normalizes_attitude_mode_and_look_at_target_fn():
+    fn = lambda: np.array([1.0, 2.0, 3.0])
+    ctx = PlanningContext(
+        p0=[0.0, 0.0, 0.0],
+        q0=[0.0, 0.0, 0.0, 1.0],
+        p_target=[1.0, 0.0, 0.0],
+        attitude_mode="look_at",
+        look_at_target_fn=fn,
+    )
+    assert ctx.attitude_mode == "look_at"
+    assert ctx.face_travel is False
+    assert ctx.look_at_target_fn is fn
+
+    ctx_fixed = PlanningContext(
+        p0=[0.0, 0.0, 0.0],
+        q0=[0.0, 0.0, 0.0, 1.0],
+        p_target=[1.0, 0.0, 0.0],
+        face_travel=False,
+    )
+    assert ctx_fixed.attitude_mode == "fixed"
+    assert ctx_fixed.face_travel is False
+
+    with pytest.raises(ValueError, match="attitude_mode"):
+        PlanningContext(
+            p0=[0.0, 0.0, 0.0],
+            q0=[0.0, 0.0, 0.0, 1.0],
+            p_target=[1.0, 0.0, 0.0],
+            attitude_mode="bogus",
+        )
+
+
+def test_tracker_builder_build_forwards_attitude_mode_and_look_at_target_fn():
+    builder = TrackerBuilder(
+        _DummyTf(), lambda _s: True, _DummyLogger(), 0.5, 0.05, 1.0, None, 3.2, None
+    )
+    captured = {}
+
+    def spy_builder(ctx, options):
+        captured["attitude_mode"] = ctx.attitude_mode
+        captured["face_travel"] = ctx.face_travel
+        captured["look_at_target_fn"] = ctx.look_at_target_fn
+        return "tracker", "traj"
+
+    builder.register("spy", spy_builder)
+    target_fn = lambda: np.array([2.0, 0.0, 0.0])
+    builder.build(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [],
+        "spy",
+        (1.0, 0.0, 0.0),
+        False,
+        attitude_mode="look_at",
+        look_at_target_fn=target_fn,
+    )
+    assert captured == {
+        "attitude_mode": "look_at",
+        "face_travel": False,
+        "look_at_target_fn": target_fn,
+    }

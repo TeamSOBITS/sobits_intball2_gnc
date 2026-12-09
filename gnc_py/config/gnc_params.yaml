@@ -98,7 +98,7 @@
 
     # Guidance node: drives the CtlCommand action server (docs/archive/achieved/2026-08-20_guidance_node_implementation_plan.md).
     guidance:
-      # forward_axis (body frame) per face_travel_camera option. Measured via
+      # forward_axis (body frame) per look_at_camera option. Measured via
       # TF (2026-08-20): body->cameraF_link identity, body->cameraL_link +90deg yaw.
       camera_forward_axis:
         main: [1.0, 0.0, 0.0]
@@ -143,16 +143,16 @@
       # Expert defaults overridden by motion_profile. They remain available for
       # future profiles and direct planner experiments.
       attitude_reference_mode: face_travel
-      pre_align: true               # pre-align to initial tangent before departure (face_travel only)
-      align_at_arrival: true        # re-align on arrival
-      face_travel_camera: main      # camera axis facing travel direction (face_travel)
-      look_at_target_frame: ""      # not yet implemented
+      pre_align: true               # pre-align to initial attitude_reference_mode target before departure
+      align_at_arrival: true        # re-align on arrival (defaults off in look_at unless explicitly overridden)
+      look_at_target_frame: ""      # TF frame to look at when attitude_reference_mode=look_at (highest priority)
+      look_at_target_position: []   # fixed [x, y, z] in reference frame when attitude_reference_mode=look_at (used if frame is empty)
+      look_at_camera: main          # camera axis pointed toward travel (face_travel) or target (look_at): main / stereo
       align_at_arrival_camera: main # camera aligned to q_target on arrival
       trajectory_tracking_mode: static_toppra
       relative_move_max_distance: 10.0  # [m] MOVE_TO_RELATIVE_TARGET typo guard (not a collision check)
       minco_local_replan_period: 1.0  # [s] replan_minco local replan period
       minco_planning_horizon_m: 4.0   # [m] replan_minco local look-ahead (face travel needs ~4m)
-      minco_replan_face_travel: true  # replan_minco faces travel (needs attitude_reference_mode face_travel); use horizon ~4m
       minco_local_max_vel: 0.15       # [m/s] replan_minco local speed cap, face travel only
       minco_async_replan: true        # replan_minco solves local off the setpoint loop (EGO v2 planner/traj_server split)
       minco_envelope: true     # replan_minco keeps the plan inside the fan wrench envelope; false = envelope off, only the two limits below

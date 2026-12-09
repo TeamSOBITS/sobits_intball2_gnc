@@ -6,6 +6,8 @@ Split out of ``guidance.py``. The values normally come from
 ``config/gnc_params.yaml`` (``launch/guidance.launch.py``); a bare ``ros2 run``
 uses the defaults here.
 """
+import numpy as np
+
 GUIDANCE_PARAM_DEFAULTS = {
     "guidance.target_speed": 0.5,
     "guidance.attitude_speed_threshold": 0.02,
@@ -26,6 +28,8 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.pre_align": True,
     "guidance.align_at_arrival": True,
     "guidance.look_at_target_frame": "",
+    "guidance.look_at_target_position": [],
+    "guidance.look_at_camera": "main",
     # Optional ordered interior relay points (docs/
     # 2026-08-25_guidance_waypoint_insertion_curve_verification.md,
     # generalized from a single point to a list 2026-08-31, docs/
@@ -58,7 +62,6 @@ GUIDANCE_PARAM_DEFAULTS = {
     # inspection_entry_1, ~4.7m) with seeding only at waypoints. Same
     # Category B per-goal latching as via_waypoints above.
     "guidance.minco_attitude_resample_spacing_m": 0.3,
-    "guidance.face_travel_camera": "main",
     "guidance.align_at_arrival_camera": "main",
     # Expert setting; the selected motion_profile overrides it per goal.
     "guidance.trajectory_tracking_mode": "static_toppra",
@@ -111,7 +114,6 @@ GUIDANCE_PARAM_DEFAULTS = {
     # local_replan_period/planning_horizon_m. Category B, latched per goal.
     "guidance.minco_local_replan_period": 1.0,
     "guidance.minco_planning_horizon_m": 4.0,
-    "guidance.minco_replan_face_travel": True,
     "guidance.minco_local_max_vel": 0.15,
     "guidance.minco_async_replan": True,
     # "replan_minco" only. True (default): the planner keeps the plan inside the fan wrench envelope
@@ -235,7 +237,6 @@ MOTION_PROFILES = {
         "trajectory_tracking_mode": "replan_minco",
         "pre_align": True,
         "align_at_arrival": True,
-        "minco_replan_face_travel": True,
         "minco_local_max_vel": 0.15,
         "minco_local_replan_period": 1.0,
         "minco_planning_horizon_m": 4.0,
@@ -294,16 +295,16 @@ MOTION_PROFILE_FIELDS = frozenset(
 _GOAL_EXECUTE_PARAMS = {
     "minco_via_half_width": ("minco_via_half_width", float),
     "minco_wrench_safety_margin": ("wrench_envelope_safety_margin", float),
-    "face_travel_camera": ("face_travel_camera", str),
     "pre_align": ("pre_align", bool),
     "align_at_arrival": ("align_at_arrival", bool),
     "look_at_target_frame": ("look_at_target_frame", str),
+    "look_at_target_position": ("look_at_target_position", lambda v: [float(x) for x in v]),
+    "look_at_camera": ("look_at_camera", str),
     "align_at_arrival_camera": ("align_at_arrival_camera", str),
     "trajectory_tracking_mode": ("trajectory_tracking_mode", str),
     "minco_freetime": ("minco_freetime", bool),
     "minco_local_replan_period": ("minco_local_replan_period", float),
     "minco_planning_horizon_m": ("minco_planning_horizon_m", float),
-    "minco_replan_face_travel": ("minco_replan_face_travel", bool),
     "minco_local_max_vel": ("minco_local_max_vel", float),
     "minco_async_replan": ("minco_async_replan", bool),
     "minco_envelope": ("minco_envelope", bool),
@@ -342,9 +343,82 @@ RELATIVE_GOAL_OVERRIDES = {
 }
 
 
-def declare_guidance_params(node, static_descriptor):
+DYNAMIC_TYPING_PARAMS = frozenset({
+    "guidance.look_at_target_position",
+})
+
+
+def validate_look_at_target_position(value):
+    """Validate ``guidance.look_at_target_position`` (``[]`` or finite ``[x, y, z]``).
+
+    Returns ``None`` when unset (``None`` or empty sequence), or a float
+    ``np.ndarray`` of shape ``(3,)``. Raises ``ValueError`` otherwise.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)):
+        raise ValueError("guidance.look_at_target_position must be [] or [x, y, z]")
+    try:
+        items = list(value)
+    except TypeError as exc:
+        raise ValueError("guidance.look_at_target_position must be [] or [x, y, z]") from exc
+    if len(items) == 0:
+        return None
+    if len(items) != 3:
+        raise ValueError(
+            "guidance.look_at_target_position must have 0 or 3 elements (got %d)"
+            % len(items)
+        )
+    try:
+        arr = np.array([float(x) for x in items], dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("guidance.look_at_target_position entries must be numbers") from exc
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("guidance.look_at_target_position entries must be finite")
+    return arr
+
+
+def build_look_at_target_fn(tf_client, target_frame="", target_position=None):
+    """Build a per-goal ``() -> np.ndarray | None`` callback for ``attitude_mode="look_at"``.
+
+    Priority: non-empty ``target_frame`` (live TF lookup against
+    ``tf_client.reference_frame``, returning ``None`` when TF is unavailable),
+    otherwise a latched fixed 3D ``target_position``. Raises ``ValueError`` if
+    both are unset or ``target_position`` is invalid.
+    """
+    frame = "" if target_frame is None else str(target_frame).strip()
+    pos = validate_look_at_target_position(target_position)
+    if frame:
+        if tf_client is None:
+            raise ValueError("look_at_target_frame=%r requires a TF client" % frame)
+
+        def _lookup_tf():
+            transform = tf_client.get_transform(
+                target_frame=tf_client.reference_frame, source_frame=frame
+            )
+            if transform is None:
+                return None
+            tr = transform.transform.translation
+            return np.array([float(tr.x), float(tr.y), float(tr.z)], dtype=float)
+
+        return _lookup_tf
+    if pos is not None:
+        latched = pos.copy()
+        return lambda: latched.copy()
+    raise ValueError(
+        "attitude_reference_mode='look_at' requires guidance.look_at_target_frame "
+        "or guidance.look_at_target_position"
+    )
+
+
+def declare_guidance_params(node, static_descriptor, dynamic_descriptor=None):
     for name, default in GUIDANCE_PARAM_DEFAULTS.items():
-        descriptor = static_descriptor if name in STATIC_PARAMS else None
+        if name in STATIC_PARAMS:
+            descriptor = static_descriptor
+        elif name in DYNAMIC_TYPING_PARAMS:
+            descriptor = dynamic_descriptor
+        else:
+            descriptor = None
         node.declare_parameter(name, default, descriptor)
 
 
@@ -369,6 +443,11 @@ def goal_motion_profile(node, overrides=()):
             profile_values[key] = str(node.get_parameter("guidance." + key).value)
         elif key in kwargs:
             profile_values[key] = kwargs[key]
+    if (
+        profile_values["attitude_reference_mode"] == "look_at"
+        and "align_at_arrival" not in direct_overrides
+    ):
+        profile_values["align_at_arrival"] = False
     kwargs.update({key: value for key, value in profile_values.items()
                    if key != "attitude_reference_mode"})
     return profile, profile_values["attitude_reference_mode"], kwargs

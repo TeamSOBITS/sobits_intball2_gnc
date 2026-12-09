@@ -1045,10 +1045,10 @@ def test_execute_replan_minco_mode_passes_face_travel_speed_cap_and_async_to_the
             feedback_cb=lambda *a: None, is_cancel_requested=lambda: True,
             face_travel=face_travel, align_at_arrival=False,
             trajectory_tracking_mode="replan_minco",
-            minco_replan_face_travel=True, minco_local_max_vel=0.15,
+            minco_local_max_vel=0.15,
             minco_async_replan=True,
         )
-    # face_travel is the goal's attitude mode ANDed with the replan_minco switch.
+    # face_travel comes directly from the unified attitude mode (minco_replan_face_travel removed).
     assert captured == [
         {"face_travel": True, "async_replan": True, "local_max_vel": 0.15},
         {"face_travel": False, "async_replan": True, "local_max_vel": 0.15},
@@ -1092,7 +1092,7 @@ def test_execute_replan_minco_with_production_settings_faces_travel_under_speed_
         trajectory_tracking_mode="replan_minco",
         minco_via_half_width=0.0, minco_attitude_resample_spacing_m=0.3,
         minco_wrench_safety_margin=0.7, minco_local_replan_period=1.0,
-        minco_planning_horizon_m=4.0, minco_replan_face_travel=True,
+        minco_planning_horizon_m=4.0,
         minco_local_max_vel=0.15, minco_async_replan=True,
     )
     assert status == STATUS_SUCCESS
@@ -1702,3 +1702,119 @@ def test_run_trajectory_logs_every_fallback_event_not_only_the_first():
     assert status == STATUS_SUCCESS
     fallbacks = [m for m in log.infos if "replanning: fallback (reason=minco_infeasible_local)" in m]
     assert len(fallbacks) == 2
+
+
+def test_execute_look_at_aborts_when_neither_frame_nor_position_is_set():
+    logger = FakeLogger()
+    executor = _make_executor(
+        FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+        FakeSetpointPublisher(),
+        FakeCheckpointPublisher(),
+        *_make_clock(dt_per_spin=0.05),
+        logger,
+    )
+    status = executor.execute(
+        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
+        attitude_mode="look_at", align_at_arrival=False,
+    )
+    assert status == STATUS_ABORTED
+    assert any("look_at" in w for w in logger.warnings)
+
+
+def test_execute_look_at_pre_aligns_to_target_and_passes_callback_to_tracker(monkeypatch):
+    from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
+    from sobits_intball2_gnc.guidance.executor.guidance_executor import DEFAULT_CAMERA_FORWARD_AXIS
+    from sobits_intball2_gnc.guidance.executor.tracker_builder import TrajectoryBuildError
+
+    captured = {}
+
+    def spy_builder(ctx, options):
+        captured["attitude_mode"] = ctx.attitude_mode
+        captured["face_travel"] = ctx.face_travel
+        captured["forward_axis"] = tuple(ctx.forward_axis)
+        captured["target_pos"] = ctx.look_at_target_fn()
+        raise TrajectoryBuildError("stop after spy")
+
+    checkpoint_pub = FakeCheckpointPublisher()
+    tf = FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+    # Let pre_align converge immediately by updating tf when checkpoint is published.
+    orig_pub = checkpoint_pub.publish
+
+    def follow_publish(pos, quat):
+        orig_pub(pos, quat)
+        tf.pos = list(pos)
+        tf.quat = list(quat)
+
+    checkpoint_pub.publish = follow_publish
+
+    executor = _make_executor(
+        tf, FakeSetpointPublisher(), checkpoint_pub,
+        *_make_clock(dt_per_spin=0.05), FakeLogger(),
+    )
+    executor._tracker_builder.register("spy_look_at", spy_builder)
+
+    status = executor.execute(
+        [2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
+        attitude_mode="look_at",
+        look_at_target_position=[0.0, 3.0, 0.0],
+        look_at_camera="stereo",
+        pre_align=True,
+        align_at_arrival=False,
+        trajectory_tracking_mode="spy_look_at",
+    )
+    assert status == STATUS_PLANNING_FAILED
+    assert captured["attitude_mode"] == "look_at"
+    assert captured["face_travel"] is False
+    assert captured["forward_axis"] == DEFAULT_CAMERA_FORWARD_AXIS["stereo"]
+    assert np.allclose(captured["target_pos"], [0.0, 3.0, 0.0])
+    # Starting at identity with stereo axis = +Y and target at +Y -> already aligned (no checkpoint needed).
+    assert np.allclose(quat_rotate(tf.quat, DEFAULT_CAMERA_FORWARD_AXIS["stereo"]), [0.0, 1.0, 0.0], atol=1e-6)
+
+
+def test_execute_look_at_pre_align_rotates_toward_target_before_departure():
+    from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
+    from sobits_intball2_gnc.guidance.executor.guidance_executor import DEFAULT_CAMERA_FORWARD_AXIS
+    from sobits_intball2_gnc.guidance.executor.tracker_builder import TrajectoryBuildError
+
+    checkpoint_pub = FakeCheckpointPublisher()
+    tf = FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+    orig_pub = checkpoint_pub.publish
+
+    def follow_publish(pos, quat):
+        orig_pub(pos, quat)
+        tf.pos = list(pos)
+        tf.quat = list(quat)
+
+    checkpoint_pub.publish = follow_publish
+
+    captured = {}
+
+    def spy_builder(ctx, options):
+        captured["q0"] = np.asarray(ctx.q0, dtype=float)
+        raise TrajectoryBuildError("stop after spy")
+
+    executor = _make_executor(
+        tf, FakeSetpointPublisher(), checkpoint_pub,
+        *_make_clock(dt_per_spin=0.05), FakeLogger(),
+    )
+    executor._tracker_builder.register("spy_look_at_rot", spy_builder)
+
+    status = executor.execute(
+        [2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
+        attitude_mode="look_at",
+        look_at_target_position=[0.0, 0.0, 3.0],
+        look_at_camera="main",
+        pre_align=True,
+        align_at_arrival=False,
+        trajectory_tracking_mode="spy_look_at_rot",
+    )
+    assert status == STATUS_PLANNING_FAILED
+    assert len(checkpoint_pub.published) > 0
+    assert np.allclose(
+        quat_rotate(captured["q0"], DEFAULT_CAMERA_FORWARD_AXIS["main"]),
+        [0.0, 0.0, 1.0],
+        atol=1e-3,
+    )

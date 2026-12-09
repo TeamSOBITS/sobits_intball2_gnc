@@ -40,8 +40,10 @@ from sobits_intball2_gnc.guidance.guidance_params import (
     MOTION_PROFILE_FIELDS,
     OBSTACLE_SOURCES,
     RELATIVE_GOAL_OVERRIDES,
+    build_look_at_target_fn,
     declare_guidance_params,
     goal_motion_profile,
+    validate_look_at_target_position,
 )
 from sobits_intball2_gnc.guidance.search.obstacle_map import ObstacleMap
 from sobits_intball2_gnc.guidance.ros.checkpoint_publisher import CheckpointPublisher
@@ -102,7 +104,8 @@ class GuidanceNode(Node):
         )
 
         static_descriptor = ParameterDescriptor(read_only=True)
-        declare_guidance_params(self, static_descriptor)
+        dynamic_descriptor = ParameterDescriptor(dynamic_typing=True)
+        declare_guidance_params(self, static_descriptor, dynamic_descriptor)
         g = lambda name: self.get_parameter("guidance." + name).value  # noqa: E731
 
         # Same frame names as control.py's tf_correction section (shared TF
@@ -467,13 +470,21 @@ class GuidanceNode(Node):
                         reason="guidance.attitude_reference_mode must be one "
                         "of %s" % sorted(ATTITUDE_REFERENCE_MODES),
                     )
-            elif p.name in ("guidance.face_travel_camera",
+            elif p.name in ("guidance.look_at_camera",
                              "guidance.align_at_arrival_camera"):
                 if str(p.value) not in CAMERA_NAMES:
                     return SetParametersResult(
                         successful=False,
                         reason="%s must be one of %s"
                         % (p.name, sorted(CAMERA_NAMES)),
+                    )
+            elif p.name == "guidance.look_at_target_position":
+                try:
+                    validate_look_at_target_position(p.value)
+                except ValueError as exc:
+                    return SetParametersResult(
+                        successful=False,
+                        reason=str(exc),
                     )
             elif p.name == "guidance.trajectory_tracking_mode":
                 if str(p.value) not in TRAJECTORY_TRACKING_MODES:
@@ -546,12 +557,17 @@ class GuidanceNode(Node):
                 )
                 return TERMINATE_ABORTED
         self.get_logger().info("[GuidanceNode] motion profile: %s" % profile)
+        look_at_target_fn = None
         if mode == "look_at" and not relative:
-            self.get_logger().warn(
-                "[GuidanceNode] attitude_reference_mode=look_at is not yet "
-                "implemented; falling back to face_travel"
-            )
-            mode = "face_travel"
+            try:
+                look_at_target_fn = build_look_at_target_fn(
+                    self._tf,
+                    target_frame=execute_kwargs.get("look_at_target_frame", ""),
+                    target_position=execute_kwargs.get("look_at_target_position", []),
+                )
+            except ValueError as exc:
+                self.get_logger().warn("[GuidanceNode] %s; rejecting goal" % exc)
+                return TERMINATE_ABORTED
 
         via_waypoint_names = [
             name for name in self.get_parameter("guidance.via_waypoints").value
@@ -602,13 +618,16 @@ class GuidanceNode(Node):
             tr = t.transform.translation
             via_waypoints.append([tr.x, tr.y, tr.z])
 
-        face_travel = mode == "face_travel"
         if relative:
             execute_kwargs.update(RELATIVE_GOAL_OVERRIDES)
-            face_travel = False
+            mode = "fixed"
+            look_at_target_fn = None
         status = self._executor_logic.execute(
             p_target, q_target, feedback_cb, is_cancel_requested,
-            via_waypoints=via_waypoints, face_travel=face_travel,
+            via_waypoints=via_waypoints,
+            face_travel=(mode == "face_travel"),
+            attitude_mode=mode,
+            look_at_target_fn=look_at_target_fn,
             **execute_kwargs,
         )
         if status == STATUS_SUCCESS:

@@ -235,7 +235,7 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
             planning_horizon_m=options.get(
                 "planning_horizon_m", DEFAULT_PLANNING_HORIZON_M
             ),
-            face_travel=ctx.face_travel and bool(options.get("replan_face_travel", False)),
+            face_travel=ctx.face_travel,
             forward_axis=ctx.forward_axis,
             local_max_vel=options.get("local_max_vel"),
             async_replan=bool(options.get("async_replan", False)),
@@ -470,7 +470,6 @@ class TrackerBuilder:
         minco_freetime=False,
         minco_local_replan_period=DEFAULT_LOCAL_REPLAN_PERIOD_S,
         minco_planning_horizon_m=DEFAULT_PLANNING_HORIZON_M,
-        minco_replan_face_travel=False,
         minco_local_max_vel=None,
         minco_async_replan=False,
         minco_obstacle_avoidance=False,
@@ -484,6 +483,8 @@ class TrackerBuilder:
         min_snap_optimize_segment_times=True,
         jaxa_options=None,
         reference_route=None,
+        attitude_mode=None,
+        look_at_target_fn=None,
         mode_options=None,
     ):
         """Returns ``(tracker, traj)``: ``traj`` is the trajectory to preview (the
@@ -498,6 +499,8 @@ class TrackerBuilder:
             forward_axis=forward_axis,
             face_travel=face_travel,
             reference_route=reference_route,
+            attitude_mode=attitude_mode,
+            look_at_target_fn=look_at_target_fn,
         )
         mode = trajectory_tracking_mode
         if mode_options is not None:
@@ -516,7 +519,6 @@ class TrackerBuilder:
                 "freetime": minco_freetime,
                 "local_replan_period": minco_local_replan_period,
                 "planning_horizon_m": minco_planning_horizon_m,
-                "replan_face_travel": minco_replan_face_travel,
                 "local_max_vel": minco_local_max_vel,
                 "async_replan": minco_async_replan,
                 "obstacle_avoidance": minco_obstacle_avoidance,

@@ -44,9 +44,12 @@ from sobits_intball2_gnc.guidance.executor.tracker_builder import (
     TrackerBuilder,
     TrajectoryBuildError,
 )
+from sobits_intball2_gnc.guidance.guidance_params import build_look_at_target_fn
 from sobits_intball2_gnc.guidance.utils.attitude_reference import (
     compute_camera_relative_quat,
+    compute_look_at_q_des,
     compute_q_des,
+    resolve_attitude_mode,
 )
 from sobits_intball2_gnc.guidance.executor.cancel_brake import CancelBrake
 
@@ -110,7 +113,7 @@ class GuidanceExecutor:
             align_timeout/rate/tf_staleness_timeout: see
             ``config/gnc_params.yaml``'s ``guidance`` section.
         camera_forward_axis: ``{camera_name: [x, y, z]}`` body-frame forward
-            axis per ``face_travel_camera`` option (default:
+            axis per ``look_at_camera`` option (default:
             ``DEFAULT_CAMERA_FORWARD_AXIS``, TF-measured 2026-08-20).
         velocity_fn: optional callable returning the latest
             ``VelocityEstimator.get()`` result (``docs/
@@ -306,15 +309,16 @@ class GuidanceExecutor:
         return (t - self._tf_last_advance_t) <= self._tf_staleness_timeout
 
     def execute(self, p_target, q_target, feedback_cb, is_cancel_requested,
-                face_travel=True, face_travel_camera="main",
+                face_travel=True, attitude_mode=None, look_at_camera="main",
                 align_at_arrival=True, pre_align=True, look_at_target_frame="",
+                look_at_target_position=None, look_at_target_fn=None,
                 align_at_arrival_camera="main", trajectory_tracking_mode="static_toppra",
                 via_waypoints=None, minco_via_half_width=0.3,
                 minco_attitude_resample_spacing_m=None,
                 minco_wrench_safety_margin=1.0, minco_freetime=False,
                 minco_local_replan_period=DEFAULT_LOCAL_REPLAN_PERIOD_S,
                 minco_planning_horizon_m=DEFAULT_PLANNING_HORIZON_M,
-                minco_replan_face_travel=False, minco_local_max_vel=None,
+                minco_local_max_vel=None,
                 minco_async_replan=False, minco_obstacle_avoidance=False,
                 minco_local_piece_length_m=None, minco_obstacle_clearance_soft=0.2,
                 minco_obstacle_clearance=None, minco_obstacle_lbfgs_delta=1e-3, minco_report_wrench_use=True,
@@ -383,10 +387,8 @@ class GuidanceExecutor:
         ``planning_horizon_m``. Non-positive values fall back to
         ``"static_toppra"``. Ignored by every other mode.
 
-        ``minco_replan_face_travel``/``minco_local_max_vel``: ``"replan_minco"``
-        only -- with ``face_travel`` also set, the tracker faces travel
-        (``ReplanMincoTracker``'s ``face_travel``/``local_max_vel``).
-        ``False`` (default) keeps the fixed-``q0`` behavior.
+        ``minco_local_max_vel``: ``"replan_minco"`` only -- speed cap [m/s]
+        when ``attitude_mode="face_travel"``.
 
         ``minco_async_replan``: ``"replan_minco"`` only --
         ``ReplanMincoTracker``'s ``async_replan`` (local solve off the
@@ -399,10 +401,11 @@ class GuidanceExecutor:
         along a ``StoppingProfile`` when a replan cannot clear a collision.
         Ignored without an ``obstacle_map``.
 
-        ``look_at_target_frame`` is accepted but currently unused -- reserved
-        for the future ``look_at`` attitude-reference mode (docs/
-        movement_mode_design.md), which still needs a per-tick TF lookup this
-        class does not yet perform.
+        ``attitude_mode`` / ``look_at_target_frame`` / ``look_at_target_position`` /
+        ``look_at_camera`` / ``look_at_target_fn``: unified attitude reference
+        (``"fixed"`` / ``"face_travel"`` / ``"look_at"``). When ``attitude_mode``
+        is ``"look_at"``, ``look_at_target_frame`` (live TF) takes priority over
+        ``look_at_target_position`` (latched fixed 3D point).
 
         ``align_at_arrival_camera``: on arrival, align to whatever
         orientation the goal's ``q_target`` implies for this camera's axis
@@ -468,15 +471,34 @@ class GuidanceExecutor:
             return self._align_at_arrival(
                 p_target, q_target, align_at_arrival_camera, is_cancel_requested)
 
-        forward_axis = self._camera_forward_axis.get(face_travel_camera)
-        if face_travel and forward_axis is None:
+        try:
+            mode = resolve_attitude_mode(attitude_mode, face_travel=face_travel)
+        except ValueError as exc:
+            self._log.warn("[GuidanceExecutor] %s, aborting" % exc)
+            return STATUS_ABORTED
+        effective_face_travel = mode == "face_travel"
+
+        forward_axis = self._camera_forward_axis.get(look_at_camera)
+        if mode in ("face_travel", "look_at") and forward_axis is None:
             self._log.warn(
-                "[GuidanceExecutor] unknown face_travel_camera=%r, "
-                "falling back to 'main'" % face_travel_camera
+                "[GuidanceExecutor] unknown look_at_camera=%r, "
+                "falling back to 'main'" % look_at_camera
             )
             forward_axis = self._camera_forward_axis["main"]
+        resolved_forward_axis = forward_axis or DEFAULT_CAMERA_FORWARD_AXIS["main"]
 
-        if face_travel and pre_align:
+        if mode == "look_at" and look_at_target_fn is None:
+            try:
+                look_at_target_fn = build_look_at_target_fn(
+                    self._tf,
+                    target_frame=look_at_target_frame,
+                    target_position=look_at_target_position,
+                )
+            except ValueError as exc:
+                self._log.warn("[GuidanceExecutor] %s, aborting" % exc)
+                return STATUS_ABORTED
+
+        if effective_face_travel and pre_align:
             # Use the chord to the target, not a sampled trajectory
             # velocity: v(0) == 0 by construction (see
             # HermiteSplineTrajectoryGenerator), so an early-in-the-segment
@@ -507,16 +529,23 @@ class GuidanceExecutor:
             # docs/archive/achieved/2026-08-21_tf_correction_align_optimization.md 8節).
             pre_align_target = via_waypoints[0] if via_waypoints else p_target
             status, p0, q0, _rotated = self._pre_align_toward(
-                pre_align_target, p0, q0, forward_axis, is_cancel_requested)
+                pre_align_target, p0, q0, resolved_forward_axis, is_cancel_requested)
             if status != STATUS_SUCCESS:
                 return status
+        elif mode == "look_at" and pre_align:
+            look_at_target = look_at_target_fn()
+            if look_at_target is not None:
+                status, p0, q0, _rotated = self._pre_align_look_at(
+                    look_at_target, p0, q0, resolved_forward_axis, is_cancel_requested)
+                if status != STATUS_SUCCESS:
+                    return status
 
         reference_route = None
         if global_planner == "astar":
             try:
                 reference_route, p0, q0 = self._plan_reference_route(
-                    p0, q0, p_target, forward_axis,
-                    can_align=bool(face_travel and pre_align),
+                    p0, q0, p_target, resolved_forward_axis,
+                    can_align=bool(effective_face_travel and pre_align),
                     is_cancel_requested=is_cancel_requested)
             except ReferenceRouteError as exc:
                 self._log.error("[GuidanceExecutor] %s, aborting" % exc)
@@ -533,14 +562,13 @@ class GuidanceExecutor:
         try:
             tracker, traj = self._tracker_builder.build(
                 p0, q0, p_target, via_waypoints, trajectory_tracking_mode,
-                forward_axis or DEFAULT_CAMERA_FORWARD_AXIS["main"], face_travel,
+                resolved_forward_axis, effective_face_travel,
                 minco_via_half_width=minco_via_half_width,
                 minco_attitude_resample_spacing_m=minco_attitude_resample_spacing_m,
                 minco_wrench_safety_margin=minco_wrench_safety_margin,
                 minco_freetime=minco_freetime,
                 minco_local_replan_period=minco_local_replan_period,
                 minco_planning_horizon_m=minco_planning_horizon_m,
-                minco_replan_face_travel=minco_replan_face_travel,
                 minco_local_max_vel=minco_local_max_vel,
                 minco_async_replan=minco_async_replan,
                 minco_obstacle_avoidance=minco_obstacle_avoidance,
@@ -554,6 +582,8 @@ class GuidanceExecutor:
                 minco_scalar_limits=(None if minco_envelope else
                                      (minco_accel_limit, minco_ang_accel_limit)),
                 reference_route=reference_route,
+                attitude_mode=mode,
+                look_at_target_fn=look_at_target_fn,
                 jaxa_options=dict(
                     lookahead_m=jaxa_lookahead_m, ompl_solve_time_s=jaxa_ompl_solve_time_s,
                     max_attempts=int(jaxa_max_attempts),
@@ -582,19 +612,33 @@ class GuidanceExecutor:
         return STATUS_SUCCESS
 
     def _pre_align_toward(self, point, p0, q0, forward_axis, is_cancel_requested):
-        """Rotate to face ``point`` and re-read TF. Returns
-        ``(status, p0, q0, rotated)``; ``p0``/``q0`` are unchanged unless the
-        status is ``STATUS_SUCCESS``."""
+        """Rotate to face ``point`` along the initial tangent and re-read TF."""
         q_align = compute_q_des(
             np.asarray(point, dtype=float) - np.asarray(p0, dtype=float),
             q0, self._attitude_speed_threshold, forward_axis
         )
+        return self._pre_align_to_quat(
+            q_align, p0, q0, is_cancel_requested,
+            "[GuidanceExecutor] pre-aligning to initial tangent direction before departure",
+        )
+
+    def _pre_align_look_at(self, target_pos, p0, q0, forward_axis, is_cancel_requested):
+        """Rotate to face the ``look_at`` target before departure and re-read TF."""
+        q_align = compute_look_at_q_des(
+            p0, target_pos, q0, forward_axis=forward_axis
+        )
+        return self._pre_align_to_quat(
+            q_align, p0, q0, is_cancel_requested,
+            "[GuidanceExecutor] pre-aligning to look_at target before departure",
+        )
+
+    def _pre_align_to_quat(self, q_align, p0, q0, is_cancel_requested, log_msg):
+        """Rotate to ``q_align`` if needed and re-read TF. Returns
+        ``(status, p0, q0, rotated)``; ``p0``/``q0`` are unchanged unless the
+        status is ``STATUS_SUCCESS``."""
         rotated = self._aligner.needs_align(q0, q_align)
         if rotated:
-            self._log.info(
-                "[GuidanceExecutor] pre-aligning to initial tangent "
-                "direction before departure"
-            )
+            self._log.info(log_msg)
             status = self._aligner.align_to(p0, q_align, is_cancel_requested)
             if status != STATUS_SUCCESS:
                 return status, p0, q0, rotated

@@ -58,7 +58,6 @@ def test_avoidance_profile_selects_replanning_and_obstacle_settings():
     assert kwargs["pre_align"] is True
     assert kwargs["align_at_arrival"] is True
     assert kwargs["minco_obstacle_avoidance"] is True
-    assert kwargs["minco_replan_face_travel"] is True
     assert kwargs["minco_local_max_vel"] == 0.15
 
 
@@ -187,3 +186,93 @@ def test_min_snap_parameters_reach_execute_with_matching_defaults():
         assert accepted[name].default == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
         assert MOTION_PROFILES["min_snap"][name] == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
     assert MOTION_PROFILES["min_snap"]["trajectory_tracking_mode"] in TRAJECTORY_TRACKING_MODES
+
+
+def test_deprecated_face_travel_params_are_removed():
+    import inspect
+    from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
+    from sobits_intball2_gnc.guidance.guidance_params import MOTION_PROFILES, _GOAL_EXECUTE_PARAMS
+
+    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    for removed in ("minco_replan_face_travel", "face_travel_camera"):
+        assert "guidance." + removed not in GUIDANCE_PARAM_DEFAULTS
+        assert removed not in _GOAL_EXECUTE_PARAMS
+        assert removed not in accepted
+        for profile in MOTION_PROFILES.values():
+            assert removed not in profile
+
+
+def test_look_at_parameters_reach_execute_and_default_align_at_arrival_off():
+    import inspect
+    from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
+    from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
+
+    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    for name in ("look_at_target_frame", "look_at_target_position", "look_at_camera"):
+        assert name in _GOAL_EXECUTE_PARAMS
+        assert "guidance." + name in GUIDANCE_PARAM_DEFAULTS
+        assert name in accepted
+
+    # Selecting look_at turns align_at_arrival off by default (even under avoidance).
+    _profile, mode, kwargs = goal_motion_profile(
+        _node("avoidance", attitude_reference_mode="look_at", look_at_target_position=[1.0, 2.0, 3.0]),
+        overrides=("attitude_reference_mode",),
+    )
+    assert mode == "look_at"
+    assert kwargs["align_at_arrival"] is False
+    assert kwargs["look_at_target_position"] == [1.0, 2.0, 3.0]
+
+    # Explicit align_at_arrival override is still respected in look_at mode.
+    _profile, mode, kwargs = goal_motion_profile(
+        _node("avoidance", attitude_reference_mode="look_at", align_at_arrival=True),
+        overrides=("attitude_reference_mode", "align_at_arrival"),
+    )
+    assert mode == "look_at"
+    assert kwargs["align_at_arrival"] is True
+
+
+def test_build_look_at_target_fn_priority_latch_and_validation():
+    from types import SimpleNamespace
+    import numpy as np
+    from sobits_intball2_gnc.guidance.guidance_params import (
+        build_look_at_target_fn,
+        validate_look_at_target_position,
+    )
+
+    assert validate_look_at_target_position([]) is None
+    assert np.allclose(validate_look_at_target_position([1, 2.5, -3]), [1.0, 2.5, -3.0])
+    with pytest.raises(ValueError):
+        validate_look_at_target_position([1.0, 2.0])
+    with pytest.raises(ValueError):
+        validate_look_at_target_position([1.0, float("nan"), 0.0])
+
+    # Fixed position is latched (mutating caller list does not affect callback).
+    pos = [1.0, 2.0, 3.0]
+    fn_pos = build_look_at_target_fn(None, target_frame="", target_position=pos)
+    pos[0] = 99.0
+    assert np.allclose(fn_pos(), [1.0, 2.0, 3.0])
+
+    # TF frame takes priority over fixed position and tracks live updates / returns None on dropout.
+    tf_state = {"val": (4.0, 5.0, 6.0)}
+
+    class _FakeTf:
+        reference_frame = "iss_body"
+
+        def get_transform(self, target_frame, source_frame):
+            assert target_frame == "iss_body"
+            assert source_frame == "target_frame"
+            if tf_state["val"] is None:
+                return None
+            x, y, z = tf_state["val"]
+            return SimpleNamespace(transform=SimpleNamespace(translation=SimpleNamespace(x=x, y=y, z=z)))
+
+    fn_tf = build_look_at_target_fn(_FakeTf(), target_frame="target_frame", target_position=[1.0, 2.0, 3.0])
+    assert np.allclose(fn_tf(), [4.0, 5.0, 6.0])
+    tf_state["val"] = (7.0, 8.0, 9.0)
+    assert np.allclose(fn_tf(), [7.0, 8.0, 9.0])
+    tf_state["val"] = None
+    assert fn_tf() is None
+
+    # Both unset -> ValueError
+    with pytest.raises(ValueError, match="look_at_target_frame"):
+        build_look_at_target_fn(_FakeTf(), target_frame="", target_position=[])

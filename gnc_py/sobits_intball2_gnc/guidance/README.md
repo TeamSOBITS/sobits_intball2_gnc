@@ -177,9 +177,10 @@ ros2 param set /guidance_node guidance.motion_profile avoidance
 | `guidance.motion_profile` | 通常の移動方式（`fast` / `avoidance` / `min_snap` / `jaxa_baseline`）。下記の追従・姿勢・MINCO回避設定をgoalごとに上書きする | `fast` |
 | `guidance.trajectory_tracking_mode` | 軌道追従方式（`static_toppra` / `static_minco` / `static_min_snap` / `replan_minco` / `jaxa_rrt`、[実行の流れ](#execution-flow)参照） | `static_toppra` |
 | `guidance.via_waypoints` | 経由点のTFフレーム名の配列（順に経由）。`['']`で経由なし | `['']` |
-| `guidance.attitude_reference_mode` | 移動中の姿勢参照。profileが上書きする。`look_at`は未実装で`face_travel`にフォールバック（警告ログ） | `face_travel` |
-| `guidance.face_travel_camera` | `face_travel`で進行方向に向けるカメラ軸（`main`/`stereo`） | `main` |
-| `guidance.look_at_target_frame` | `look_at`（未実装）で見る対象のTFフレーム名 | `""` |
+| `guidance.attitude_reference_mode` | 移動中の姿勢参照（`fixed` / `face_travel` / `look_at`）。profileが上書きする（明示指定時は維持） | `face_travel` |
+| `guidance.look_at_target_frame` | `look_at`で注視するTFフレーム名（非空なら最優先・動的対象に対応） | `""` |
+| `guidance.look_at_target_position` | `look_at`で注視する固定3D座標 `[x, y, z]`（TF未指定時のみ使用） | `[]` |
+| `guidance.look_at_camera` | `face_travel` / `look_at` で進行方向・対象へ向けるカメラ軸（`main`/`stereo`） | `main` |
 | `guidance.pre_align` | 出発前の姿勢合わせを行うか（`face_travel`のときのみ効く） | `true` |
 | `guidance.align_at_arrival` | 到着後に姿勢合わせを行うか | `true` |
 | `guidance.align_at_arrival_camera` | 到着後どのカメラ軸を基準に合わせるか。`main`はgoalの姿勢そのまま、他のカメラは「goalの姿勢でメインカメラが見ていた方向」をそのカメラで向く（`compute_camera_relative_quat`） | `main` |
@@ -193,12 +194,11 @@ ros2 param set /guidance_node guidance.motion_profile avoidance
 | `guidance.minco_freetime` | `replan_minco`のglobalを、区間時間も最適化する方式（`plan_minco`）で解く。`false`は`target_speed`・加速度上限から区間時間を決める方式 | `false` |
 | `guidance.minco_local_replan_period` | `replan_minco`のlocal再計画周期[s] | `1.0` |
 | `guidance.minco_planning_horizon_m` | `replan_minco`のlocalの先読み距離[m]（global上で直線距離がこの値以上になる最初の点を目標にする） | `4.0` |
-| `guidance.minco_replan_face_travel` | `replan_minco`で進行方向を向く（`attitude_reference_mode=face_travel`も必要）。localを2回solveし、wrenchを機体座標で評価する。先読みは`4.0`程度にする | `true` |
-| `guidance.minco_local_max_vel` | `minco_replan_face_travel`のときのlocalの速度上限[m/s] | `0.15` |
+| `guidance.minco_local_max_vel` | `attitude_reference_mode=face_travel`のときのlocalの速度上限[m/s] | `0.15` |
 | `guidance.minco_envelope` | `replan_minco`の計画をファンのwrenchエンベロープ（`wrench_envelope_safety_margin`倍）の内側に収めるか。`false`でエンベロープを外し、下の2つの上限だけで計画する（EGO-Planner v2流。エンベロープの効果を測る用）。ゴールごとに有効 | `true` |
 | `guidance.minco_accel_limit` | エンベロープを外している間の、加速度のノルムの上限[m/s²]。エンベロープが有効なときは使わない | `0.0563`（最大の軸の力0.181 N ÷ 質量3.216 kg） |
 | `guidance.minco_ang_accel_limit` | 同、角加速度のノルムの上限[rad/s²] | `0.602`（最大の軸のトルク0.00819 N·m ÷ 慣性0.0136） |
-| `guidance.minco_obstacle_avoidance` | `replan_minco`で障害物の地図（JEMの壁＋仮想の箱）を避ける（`minco_replan_face_travel`も必要）。避けきれないときは停止プロファイルで非常停止し、静止から再計画する | `false` |
+| `guidance.minco_obstacle_avoidance` | `replan_minco`で障害物の地図（JEMの壁＋仮想の箱）を避ける（`attitude_reference_mode=face_travel`が必要）。避けきれないときは停止プロファイルで非常停止し、静止から再計画する | `false` |
 | `guidance.minco_local_piece_length_m` | 障害物を避けるときのlocalの1区間の長さ[m]（EGO-Planner v2の`polyTraj_piece_length`） | `1.5` |
 | `guidance.minco_obstacle_clearance_soft` | 障害物を避けるときの緩い余裕[m]（ぶつかった障害物から離す距離） | `0.2` |
 | `guidance.minco_obstacle_clearance` | 障害物に対する硬い余裕[m]（守る下限）。`_soft`より小さくする | `0.1` |

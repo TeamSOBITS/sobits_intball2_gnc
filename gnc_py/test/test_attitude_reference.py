@@ -2,11 +2,15 @@
 import numpy as np
 
 from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
+import pytest
 from sobits_intball2_gnc.guidance.utils.attitude_reference import (
     IDENTITY_QUAT,
+    compute_attitude_q_des,
     compute_camera_relative_quat,
+    compute_look_at_q_des,
     compute_look_at_quat,
     compute_q_des,
+    resolve_attitude_mode,
 )
 
 FORWARD = (1.0, 0.0, 0.0)
@@ -181,3 +185,57 @@ def test_compute_camera_relative_quat_with_non_yaw_target():
     assert np.allclose(rotated, expected, atol=1e-9)
 
 
+
+
+def test_compute_look_at_q_des_points_forward_axis_with_roll_preservation_and_rate_limit():
+    # Facing +X with 90-deg roll baked in; target is along +Y.
+    prev = np.array([np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)])
+    q = compute_look_at_q_des([0.0, 0.0, 0.0], [0.0, 2.0, 0.0], prev, forward_axis=FORWARD)
+    assert np.allclose(quat_rotate(q, np.array(FORWARD)), [0.0, 1.0, 0.0], atol=1e-9)
+    plain = compute_look_at_q_des([0.0, 0.0, 0.0], [0.0, 2.0, 0.0], None, forward_axis=FORWARD)
+    z_axis = np.array([0.0, 0.0, 1.0])
+    assert not np.allclose(quat_rotate(q, z_axis), quat_rotate(plain, z_axis), atol=1e-3)
+
+    # Rate limit caps a 180-deg turn.
+    q_lim = compute_look_at_q_des(
+        [0.0, 0.0, 0.0], [-2.0, 0.0, 0.0], IDENTITY_QUAT.copy(),
+        forward_axis=FORWARD, dt=0.05, max_angular_rate=np.radians(20.0),
+    )
+    assert _geodesic_angle(IDENTITY_QUAT, q_lim) <= np.radians(20.0) * 0.05 + 1e-9
+
+
+def test_compute_look_at_q_des_holds_prev_on_singularity_and_missing_target():
+    prev = np.array([0.0, 0.0, np.sqrt(0.5), np.sqrt(0.5)])
+    # Missing target (e.g. TF dropout)
+    assert np.allclose(compute_look_at_q_des([0.0, 0.0, 0.0], None, prev), prev)
+    # Near singularity (< min_distance)
+    assert np.allclose(
+        compute_look_at_q_des([1.0, 2.0, 3.0], [1.0, 2.0, 3.0001], prev, min_distance=1e-3),
+        prev,
+    )
+    # Non-finite target
+    assert np.allclose(
+        compute_look_at_q_des([0.0, 0.0, 0.0], [np.nan, 0.0, 0.0], prev),
+        prev,
+    )
+    # Stereo camera forward axis
+    q_stereo = compute_look_at_q_des([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], None, forward_axis=STEREO)
+    assert np.allclose(quat_rotate(q_stereo, np.array(STEREO)), [1.0, 0.0, 0.0], atol=1e-9)
+
+
+def test_compute_attitude_q_des_dispatches_all_modes():
+    prev = np.array([0.0, 0.0, np.sqrt(0.5), np.sqrt(0.5)])
+    assert np.allclose(compute_attitude_q_des("fixed", prev_q_des=prev, v_des=[1.0, 0.0, 0.0]), prev)
+    q_ft = compute_attitude_q_des(
+        "face_travel", prev_q_des=IDENTITY_QUAT.copy(), v_des=[0.0, 1.0, 0.0], forward_axis=FORWARD
+    )
+    assert np.allclose(quat_rotate(q_ft, np.array(FORWARD)), [0.0, 1.0, 0.0], atol=1e-9)
+    q_la = compute_attitude_q_des(
+        "look_at", prev_q_des=IDENTITY_QUAT.copy(),
+        own_pos=[0.0, 0.0, 0.0], target_pos=[0.0, 0.0, 2.0], forward_axis=FORWARD,
+    )
+    assert np.allclose(quat_rotate(q_la, np.array(FORWARD)), [0.0, 0.0, 1.0], atol=1e-9)
+    assert resolve_attitude_mode(None, face_travel=True) == "face_travel"
+    assert resolve_attitude_mode(None, face_travel=False) == "fixed"
+    with pytest.raises(ValueError, match="attitude_mode"):
+        resolve_attitude_mode("invalid")

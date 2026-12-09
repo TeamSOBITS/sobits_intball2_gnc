@@ -75,8 +75,10 @@ import threading
 
 import numpy as np
 
-from sobits_intball2_gnc.control.utils.quat_math import quat_conj, quat_log, quat_mul, quat_rotate
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_usage
+from sobits_intball2_gnc.control.utils.quat_math import quat_conj, quat_log, quat_mul
+from sobits_intball2_gnc.guidance.constraints.wrench_evaluation import (
+    evaluate_trajectory_6dof_wrench_usage,
+)
 from sobits_intball2_gnc.guidance.planners.minco.minco_local_planner import MincoLocalPlanner
 from sobits_intball2_gnc.guidance.planners.minco.minco_trajectory import MincoInfeasibleError
 
@@ -578,23 +580,14 @@ class ReplanMincoTracker:
                                      and self._local_collides(*result))
 
     def _planned_wrench_use(self, trajectory, start_s, step_s=WRENCH_USE_STEP_S):
-        """Peak share of the wrench envelope the plan needs from ``start_s`` to its end; None when unconfigured.
-
-        Force is mass x the acceleration in the body frame (the planner's definition), torque is
-        inertia x the body angular acceleration (isotropic inertia: no gyroscopic term).
-        """
+        """Peak share of the 24-facet 6-DoF wrench envelope from ``start_s`` to its end; None when unconfigured."""
         if self._wrench_envelope is None or self._mass is None or self._inertia is None:
             return None
-        end = float(trajectory.global_total_duration)
-        times = np.arange(min(start_s, end), end + step_s, step_s)
-        wrenches = []
-        for t in times:
-            _, _, a, q = trajectory.sample(t)
-            force = self._mass * quat_rotate(quat_conj(np.asarray(q, dtype=float)), np.asarray(a, dtype=float))
-            torque = self._inertia * np.asarray(trajectory.sample_body_angular(t)[1], dtype=float)
-            wrenches.append(np.concatenate([force, torque]))
         F, g = self._wrench_envelope
-        return float(np.max(wrench_usage(F, g, np.asarray(wrenches))))
+        return evaluate_trajectory_6dof_wrench_usage(
+            trajectory, F, g, self._mass, self._inertia,
+            start_s=start_s, step_s=step_s,
+        )
 
     @property
     def total_duration(self):

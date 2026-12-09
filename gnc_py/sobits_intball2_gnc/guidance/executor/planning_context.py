@@ -2,23 +2,26 @@
 """Unified planning context passed to every registered tracker builder (ROS-agnostic).
 
 Collects the per-goal start/target state, shared vehicle/dynamics parameters,
-map/route context, and runtime callbacks into one dataclass so planner builders
-registered in :mod:`~sobits_intball2_gnc.guidance.executor.tracker_builder`
-share a single uniform signature ``(ctx: PlanningContext, options: dict)``.
+map/route context, unified attitude mode / look-at callback, and runtime
+callbacks into one dataclass so planner builders registered in
+:mod:`~sobits_intball2_gnc.guidance.executor.tracker_builder` share a single
+uniform signature ``(ctx: PlanningContext, options: dict)``.
 """
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 
 import numpy as np
 
+from sobits_intball2_gnc.guidance.utils.attitude_reference import resolve_attitude_mode
+
 
 @dataclass
 class PlanningContext:
     """Shared inputs for building a trajectory tracker for one ``move_to`` goal.
 
-    ``attitude_mode`` and ``look_at_target_fn`` are optional extension points
-    reserved for the unified attitude interface (Step 2b); in Step 2a, builders
-    continue to read ``face_travel`` and ``forward_axis`` with unchanged behavior.
+    ``attitude_mode`` is normalized to one of ``"fixed"``, ``"face_travel"``,
+    or ``"look_at"`` and kept consistent with ``face_travel``
+    (``face_travel == (attitude_mode == "face_travel")``).
     """
 
     p0: Any
@@ -47,9 +50,16 @@ class PlanningContext:
     logger: Any = None
     register_obstacle_tracker: Optional[Callable[[Any], None]] = None
 
-    # Reserved for unified attitude modes ("fixed" | "face_travel" | "look_at") in Step 2b
+    # Unified attitude interface ("fixed" | "face_travel" | "look_at")
     attitude_mode: Optional[str] = None
     look_at_target_fn: Optional[Callable[[], Optional[np.ndarray]]] = None
+
+    def __post_init__(self) -> None:
+        if self.attitude_mode is None:
+            self.attitude_mode = resolve_attitude_mode(None, face_travel=self.face_travel)
+        else:
+            self.attitude_mode = resolve_attitude_mode(self.attitude_mode)
+            self.face_travel = self.attitude_mode == "face_travel"
 
     @property
     def waypoints(self) -> List[Any]:
