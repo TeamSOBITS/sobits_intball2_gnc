@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Statistics of the generated ESDF -> maps/jem_esdf_stats.txt (and stdout)."""
+"""Statistics of the generated ESDF -> gnc_py/maps/jem_esdf_stats.txt (and stdout).
+
+  python3 gnc_py/tools/esdf_stats.py [--dir gnc_py/maps] [--locations <iss_location.yaml>]
+(run from the repo root; it overwrites <dir>/jem_esdf_stats.txt)
+"""
 import argparse
 import os
 import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from sobits_intball2_shared_control.esdf import esdf_map  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import esdf_map  # noqa: E402
 
 
 def main():

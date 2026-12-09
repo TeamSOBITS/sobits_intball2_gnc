@@ -11,7 +11,8 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/maps', glob('maps/*.yaml') + glob('maps/*.bt')),
+        ('share/' + package_name + '/maps', glob('maps/*.yaml') + glob('maps/*.bt')
+            + glob('maps/*.npy') + glob('maps/*.json')),  # *.npy/*.json: ESDF (tools/make_esdf.py)
         ('share/' + package_name + '/config', glob('config/*.yaml')),
         ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
         ('share/' + package_name + '/rviz', glob('rviz/*.rviz')),

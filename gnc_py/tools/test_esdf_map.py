@@ -1,15 +1,16 @@
 import json
 import os
 import struct
+import sys
 
 import numpy as np
 import pytest
 
-from sobits_intball2_shared_control.esdf import esdf_map as E
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import esdf_map as E  # noqa: E402
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-HERE = os.path.dirname(os.path.abspath(__file__))
-MAPS = os.path.join(HERE, "..", "maps")                     # jem_esdf.* (shared_control/maps)
+MAPS = os.path.join(HERE, "..", "maps")                     # jem_esdf.* (gnc_py/maps)
 REAL_BT = os.path.join(HERE, "..", "..", "gnc_py", "maps", "jem_octomap.bt")   # source map (gnc_py/maps)
 RES = 0.05
 

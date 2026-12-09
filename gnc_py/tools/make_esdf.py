@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Build jem_esdf.{npy,json} (+ _known.npy with --with-known) from an OctoMap .bt.
 
-  python3 tools/make_esdf.py --bt .../jem_octomap.bt --out maps [--padding 10] [--name jem_esdf]
+  python3 gnc_py/tools/make_esdf.py --bt gnc_py/maps/jem_octomap.bt --out gnc_py/maps [--padding 10] [--name jem_esdf]
+(run from the repo root; this folder is not a ROS package, nothing here is built or installed)
 """
 import argparse
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from sobits_intball2_shared_control.esdf import esdf_map  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import esdf_map  # noqa: E402
 
 
 def main():
