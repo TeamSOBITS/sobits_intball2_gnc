@@ -2,8 +2,9 @@
 //
 // The protocol and the phases are joycon/bridge_logic.hpp (TeleopBridge); the rumble patterns RumbleCues.
 //
-// Subscribed: /joycon/command (TwistStamped), /joycon/event (String), /joycon/assist (Float32),
-//             /gnc/teleop/state (String, JSON), /jaxa_control_node/free_drift_active (Bool, read only),
+// Subscribed: /joycon/intent (TwistStamped), /joycon/event (String),
+//             /gnc/teleop/state (String, JSON; its assist drives the shared control rumble),
+//             /jaxa_control_node/free_drift_active (Bool, read only),
 //             /gnc/teleop/input_source (String "keyboard" | "joycon", transient_local)
 // Published:  /gnc/teleop/input_source (on the toggle_source event and once at start-up if initial_source is set)
 //             /gnc/teleop/key_state (String, JSON, ~30 Hz while the source is joycon and teleop_node is there)
@@ -62,24 +63,18 @@ public:
       uuid4(), declare_parameter("state_timeout", 0.5), declare_parameter("command_timeout", 0.2))
   {
     const std::string initial = declare_parameter("initial_source", std::string());
-    assist_timeout_ = declare_parameter("assist_timeout", 0.2);
     const double rate = declare_parameter("rate", 30.0);
 
     const auto wire = rclcpp::QoS(1).reliable().durability_volatile();
     key_pub_ = create_publisher<String>(kKeyStateTopic, wire);
     state_sub_ = create_subscription<String>(kStateTopic, wire, [this](String::ConstSharedPtr m) {on_state(*m);});
     command_sub_ = create_subscription<geometry_msgs::msg::TwistStamped>(
-      "/joycon/command", 10, [this](geometry_msgs::msg::TwistStamped::ConstSharedPtr m) {on_command(*m);});
+      "/joycon/intent", 10, [this](geometry_msgs::msg::TwistStamped::ConstSharedPtr m) {on_command(*m);});
     event_sub_ = create_subscription<String>(
       "/joycon/event", rclcpp::QoS(10).reliable(), [this](String::ConstSharedPtr m) {on_event(*m);});
     const auto latched = rclcpp::QoS(1).reliable().transient_local();
     source_pub_ = create_publisher<String>(kSourceTopic, latched);
     source_sub_ = create_subscription<String>(kSourceTopic, latched, [this](String::ConstSharedPtr m) {on_source(*m);});
-    assist_sub_ = create_subscription<std_msgs::msg::Float32>(
-      "/joycon/assist", 10, [this](std_msgs::msg::Float32::ConstSharedPtr m) {
-        assist_ = m->data;
-        assist_at_ = now();
-      });
     drift_sub_ = create_subscription<std_msgs::msg::Bool>(
       "/jaxa_control_node/free_drift_active", rclcpp::QoS(1).reliable().transient_local(),
       [this](std_msgs::msg::Bool::ConstSharedPtr m) {log(bridge_.on_free_drift(m->data));});
@@ -173,9 +168,8 @@ private:
   void publish_rumble()
   {
     const double t = now();
-    const double assist = (assist_at_ && t - *assist_at_ <= assist_timeout_) ? assist_ : 0.0;
     const bool stalled = bridge_.phase == jc::kEnabled && bridge_.status() == jc::kStalled;
-    const auto out = rumble_.output(t, stalled, assist);
+    const auto out = rumble_.output(t, stalled, bridge_.assist(t));
     const double level[2] = {out.left, out.right};
     for (int i = 0; i < 2; ++i) {
       std_msgs::msg::Float32 m;
@@ -186,14 +180,10 @@ private:
 
   jc::TeleopBridge bridge_;
   jc::RumbleCues rumble_;
-  double assist_ = 0.0;
-  std::optional<double> assist_at_;
-  double assist_timeout_ = 0.2;
   rclcpp::Publisher<String>::SharedPtr key_pub_, source_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr rumble_pub_[2];
   rclcpp::Subscription<String>::SharedPtr state_sub_, event_sub_, source_sub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr command_sub_;
-  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr assist_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr drift_sub_;
   rclcpp::TimerBase::SharedPtr tick_timer_, rumble_timer_;
 };

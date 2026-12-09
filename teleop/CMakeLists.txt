@@ -71,7 +71,7 @@ target_include_directories(teleop_joycon_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(teleop_joycon_core Eigen3::Eigen teleop_codec)
-set(JOYCON_NODES joycon_driver joycon_input shared_control teleop_bridge)
+set(JOYCON_NODES joycon_driver joycon_input teleop_bridge)
 set(JOYCON_NODE_TARGETS "")
 foreach(node ${JOYCON_NODES})
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/joycon/nodes/${node}.cpp)

@@ -88,6 +88,11 @@ std::optional<BridgeState> parse_state(const std::string & json)
   out.estop_ack = ack;
   out.speed_level = static_cast<int>(std::max<int64_t>(-1000000, std::min<int64_t>(1000000, speed_level)));
   out.accel_level = static_cast<int>(std::max<int64_t>(-1000000, std::min<int64_t>(1000000, accel_level)));
+  // optional (teleop_node before shared control has no assist): absent or invalid = no intervention
+  const QJsonValue assist = o.value("assist");
+  if (assist.isDouble() && std::isfinite(assist.toDouble())) {
+    out.assist = std::clamp(assist.toDouble(), 0.0, 1.0);
+  }
   return out;
 }
 
@@ -128,6 +133,12 @@ std::vector<std::string> TeleopBridge::take_cues()
 }
 
 std::string TeleopBridge::status() const {return state ? state->status : std::string();}
+
+double TeleopBridge::assist(double now) const
+{
+  if (phase != kEnabled || !state || !state_at || now - *state_at > state_timeout) {return 0.0;}
+  return state->active_client_id == client_id ? state->assist : 0.0;
+}
 
 std::vector<Notice> TeleopBridge::on_state(const std::optional<BridgeState> & st, double now)
 {

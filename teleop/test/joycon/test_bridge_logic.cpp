@@ -11,7 +11,6 @@
 
 #include "sobits_intball2_teleop/codec/codec.hpp"
 #include "sobits_intball2_teleop/joycon/bridge_logic.hpp"
-#include "sobits_intball2_teleop/joycon/shared_control.hpp"
 
 namespace jc = sobits_intball2_teleop::joycon;
 using jc::KeyFrame;
@@ -182,7 +181,7 @@ TEST(BridgeLogic, CommandLossStopsAndRequiresRestart)
   w.connect();
   w.b.on_event("toggle_enable", w.t);
   w.step(2);
-  w.step(10, std::nullopt);  // 0.33 s without /joycon/command
+  w.step(10, std::nullopt);  // 0.33 s without /joycon/intent
   EXPECT_EQ(w.b.phase, jc::kReady);
   const KeyFrame f = *w.step(1);
   EXPECT_FALSE(f.enable);  // command back, but no automatic restart
@@ -451,13 +450,38 @@ TEST(BridgeLogic, ToggleSourceRequestsTheOppositeValue)
   EXPECT_EQ(b.take_source_request(), "keyboard");
 }
 
-// ------------------------------------------------------------------ shared control (task 1)
-TEST(BridgeLogic, PassThrough)
+// ------------------------------------------------------------------ shared control rumble (state's assist)
+TEST(BridgeLogic, ParseStateReadsTheOptionalAssist)
 {
-  const auto out = jc::PassThrough().filter({0.1, 0.2, 0.3}, {0.4, 0.5, 0.6});
-  EXPECT_EQ(out.linear, (std::array<double, 3>{0.1, 0.2, 0.3}));
-  EXPECT_EQ(out.angular, (std::array<double, 3>{0.4, 0.5, 0.6}));
-  EXPECT_EQ(out.assist, 0.0);
+  const auto with = [](const std::string & extra) {
+    std::string j = state_json();
+    return jc::parse_state(j.substr(0, j.size() - 1) + "," + extra + "}");
+  };
+  EXPECT_EQ(state()->assist, 0.0);  // teleop_node without shared control
+  EXPECT_DOUBLE_EQ(with(R"("assist":0.4)")->assist, 0.4);
+  EXPECT_EQ(with(R"("assist":1.5)")->assist, 1.0);
+  EXPECT_EQ(with(R"("assist":-0.2)")->assist, 0.0);
+  ASSERT_TRUE(with(R"("assist":"high")"));  // a bad assist does not drop the state
+  EXPECT_EQ(with(R"("assist":"high")")->assist, 0.0);
+}
+
+TEST(BridgeLogic, AssistRumblesOnlyWhileWeDriveTheRobot)
+{
+  const auto with_assist = [](const std::string & active, double assist) {
+    std::string j = state_json(active, "tracking");
+    return jc::parse_state(j.substr(0, j.size() - 1) + ",\"assist\":" + std::to_string(assist) + "}");
+  };
+  Wire w;
+  w.connect();
+  w.b.on_state(with_assist(kMe, 0.7), w.t);
+  EXPECT_EQ(w.b.assist(w.t), 0.0);  // ready, not moving
+  w.b.on_event("toggle_enable", w.t);
+  ASSERT_EQ(w.b.phase, jc::kEnabled);
+  w.b.on_state(with_assist(kMe, 0.7), w.t);
+  EXPECT_DOUBLE_EQ(w.b.assist(w.t), 0.7);
+  EXPECT_EQ(w.b.assist(w.t + 0.6), 0.0);  // state too old
+  w.b.on_state(with_assist("keyboard-client", 0.7), w.t);
+  EXPECT_EQ(w.b.assist(w.t), 0.0);  // someone else holds the lease
 }
 
 // ------------------------------------------------------------------ wire format with the backend's decoder

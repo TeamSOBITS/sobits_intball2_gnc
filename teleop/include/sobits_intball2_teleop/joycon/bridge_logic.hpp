@@ -54,6 +54,7 @@ struct BridgeState
   int accel_count = 0;
   int speed_level = 0;
   int accel_level = 0;
+  double assist = 0.0;  // shared control intervention in [0, 1]; optional (0 if absent or invalid)
 };
 
 // Validated state from a /gnc/teleop/state JSON payload, or nullopt (bad JSON, wrong version,
@@ -93,7 +94,7 @@ public:
 
   // state: parse_state() result (nullopt = malformed, ignored).
   std::vector<Notice> on_state(const std::optional<BridgeState> & state, double now);
-  // axes: (vx, vy, vz, wx, wy, wz) from /joycon/command.
+  // axes: (vx, vy, vz, wx, wy, wz) from /joycon/intent.
   void on_command(const std::array<double, 6> & axes, double now);
   std::vector<Notice> on_free_drift(bool active);
   // /gnc/teleop/input_source arrived.
@@ -107,6 +108,9 @@ public:
   std::string take_source_request();
   // status of the last state heard ("" if none)
   std::string status() const;
+  // Shared control intervention for the rumble: the state's assist while we are moving the robot
+  // (enabled, holding the lease, state fresh), otherwise 0 (e.g. the keyboard is driving).
+  double assist(double now) const;
 
   std::string client_id;
   std::string source;
