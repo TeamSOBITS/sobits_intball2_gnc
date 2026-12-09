@@ -1,6 +1,10 @@
 """Unit tests for the JAXA IAC-22 baseline local planner (jaxa_rrt_local_planner)."""
+import os
+from dataclasses import dataclass
+
 import numpy as np
 import pytest
+import yaml
 
 from sobits_intball2_gnc.guidance.local_planner.jaxa_rrt_local_planner import (
     JaxaPlanError,
@@ -13,6 +17,45 @@ from sobits_intball2_gnc.guidance.local_planner.jaxa_rrt_local_planner import (
 )
 
 BOUNDS = ([0.0, -1.0, -1.0], [4.0, 1.0, 1.0])
+
+_HERE = os.path.dirname(__file__)
+_JEM_MAP = os.path.join(_HERE, "..", "maps", "jem_octomap.bt")
+_GNC_PARAMS = yaml.safe_load(
+    open(os.path.join(_HERE, "..", "config", "gnc_params.yaml"), encoding="utf-8")
+)["/**"]["ros__parameters"]["guidance"]
+_JEM_RESOLUTION = float(_GNC_PARAMS["obstacle_grid_resolution"])
+_JEM_INFLATION = float(_GNC_PARAMS["obstacle_grid_inflation"])
+_JEM_BOUNDS = ([9.6, -11.9, 3.6], [12.3, -2.4, 6.0])
+
+# IAC-22 4.2 scenario constants (inlined from removed experiment_jaxa_baseline_offline.py).
+_JEM_HATCH_Y, _JEM_AXIS_X, _JEM_AXIS_Z = -2.33, 10.936, 5.0
+_PAPER_START_DEPTH, _PAPER_GOAL_DEPTH = 0.7, 6.0
+_PAPER_BOX_DEPTH = (2.5, 5.5)
+_PAPER_BOX_HALF = np.array([0.3, 0.3, 0.5])
+_PAPER_BOX_OFFSET = np.array([0.4, 0.0, 0.3])
+_PAPER_BOX_GAP = 0.1
+
+
+@dataclass(frozen=True)
+class _PaperScenario:
+    start: np.ndarray
+    goal: np.ndarray
+    boxes: list
+
+
+def _paper_scenario(layout_seed):
+    rng = np.random.RandomState(layout_seed)
+    boxes = []
+    while len(boxes) < 3:
+        depth = rng.uniform(*_PAPER_BOX_DEPTH)
+        off = rng.uniform(-1.0, 1.0, 3) * _PAPER_BOX_OFFSET
+        center = np.array([_JEM_AXIS_X + off[0], _JEM_HATCH_Y - depth, _JEM_AXIS_Z + off[2]])
+        if all(np.any(np.abs(center - c2) >= _PAPER_BOX_HALF * 2 + _PAPER_BOX_GAP)
+               for c2, _h in boxes):
+            boxes.append((center, _PAPER_BOX_HALF))
+    start = np.array([_JEM_AXIS_X, _JEM_HATCH_Y - _PAPER_START_DEPTH, _JEM_AXIS_Z], dtype=float)
+    goal = np.array([_JEM_AXIS_X, _JEM_HATCH_Y - _PAPER_GOAL_DEPTH, _JEM_AXIS_Z], dtype=float)
+    return _PaperScenario(start=start, goal=goal, boxes=boxes)
 
 
 def make_grid(boxes=()):
@@ -108,29 +151,27 @@ def test_native_rrt_and_tracking_match_frozen_python_reference(seed):
 @pytest.mark.parametrize("seed", [100, 200, 300])
 def test_native_full_plan_matches_reference_across_paper_layouts(layout, seed):
     import sobits_intball2_gnc_cpp as core
-    import offline_common as base
-    import experiment_jaxa_baseline_offline as experiment
     import jaxa_python_reference as reference
 
-    _, static = core.load_octomap_points(base.MAP)
-    grid = core.OccupancyGrid(base.RESOLUTION, base.INFLATION)
+    _, static = core.load_octomap_points(_JEM_MAP)
+    grid = core.OccupancyGrid(_JEM_RESOLUTION, _JEM_INFLATION)
     grid.add_points(static)
-    scenario = experiment.paper_scenario(layout)
+    scenario = _paper_scenario(layout)
     for center, half in scenario.boxes:
         grid.add_box(center.tolist(), half.tolist())
     config = JaxaPlannerConfig(planner="rrt", max_attempts=5)
     try:
         expected, ref_info = reference.plan_local_path(
-            scenario.start, scenario.goal, grid, base.BOUNDS, seed, config)
+            scenario.start, scenario.goal, grid, _JEM_BOUNDS, seed, config)
     except reference.JaxaPlanError as error:
         with pytest.raises(JaxaPlanError) as native_error:
-            plan_local_path(scenario.start, scenario.goal, grid, base.BOUNDS, seed, config)
+            plan_local_path(scenario.start, scenario.goal, grid, _JEM_BOUNDS, seed, config)
         assert str(native_error.value) == str(error)
     else:
-        path, info = plan_local_path(scenario.start, scenario.goal, grid, base.BOUNDS, seed, config)
+        path, info = plan_local_path(scenario.start, scenario.goal, grid, _JEM_BOUNDS, seed, config)
         assert info["attempts"] == ref_info["attempts"]
         np.testing.assert_allclose(path, expected, atol=1e-10, rtol=0)
-        assert path_is_free(path, grid, base.BOUNDS)
+        assert path_is_free(path, grid, _JEM_BOUNDS)
 
 
 @pytest.mark.parametrize("options", [

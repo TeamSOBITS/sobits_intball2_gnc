@@ -280,7 +280,7 @@ Shared Controlは，テレオペで機体が壁に近づくときに壁に向か
     | `/virtual_camera/obstacles` | 仮想カメラが描いている障害物（人はメッシュ，箱は直方体，`iss_body`） |
 2. 障害物を置きます（見た目だけで，機体とは衝突しません）．`add`は，障害物のISSに対する位置を保つために動き続けるので，バックグラウンドで実行します．
     ```sh
-    cd gnc_py/test/manual
+    cd gnc_py/tools/gazebo
     python3 spawn_obstacle.py add --ahead 1.5 &                          # メインカメラの前1.5mに箱（0.5×0.3×1.7m）
     python3 spawn_obstacle.py add --at 11.0 -6.4 5.0 --model float_blue --id 1 &   # 人（iss_body座標）
     python3 spawn_obstacle.py list
