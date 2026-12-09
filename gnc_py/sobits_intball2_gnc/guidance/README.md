@@ -1,6 +1,6 @@
 # Guidance
 
-waypoint列から、時間の関数としての滑らかな目標軌道（位置・速度・加速度・目標姿勢）を生成し、`/gnc/move_to`アクションとしてgoal駆動で機体を動かすモジュールです。軌道はファンで出せる力・トルクの範囲（wrench envelope）に収まるように作ります: MINCO（`static_minco`［既定］・`replan_minco`）またはオプションの TOPP-RA（`static_toppra`、`install_scripts/toppra.sh`で導入）。比較用に、速度・加速度の上限だけを考えるminimum snap（`static_min_snap`）もあります。軌道を作れないときはgoalをabortし、その場で止まります。
+waypoint 列から，時間の関数としての滑らかな目標軌道（位置・速度・加速度・目標姿勢）を生成し，`/gnc/move_to` アクションとして goal 駆動で機体を動かすモジュールです．軌道はファンで出せる力・トルクの範囲（24面レンチ包絡）に収まるように生成します．対応モードは MINCO（`static_minco`［既定］・`replan_minco`），および任意依存の OMPL RRT*（`replan_rrt_star`，`install_scripts/ompl_rrt.sh` で導入）と TOPP-RA（`static_toppra`，`install_scripts/toppra.sh` で導入）です．比較用に，並進オンリー（`target_speed`・`max_accel` による時間スケーリング，姿勢は開始時固定）の minimum snap（`static_min_snap`）もあります．軌道を作れないときは goal を abort し，その場で制動・停止します．
 
 ## 目次
 
@@ -14,60 +14,62 @@ waypoint列から、時間の関数としての滑らかな目標軌道（位置
 <a id="構成"></a>
 ## 構成
 
-```
+```text
 guidance/
-├── guidance.py            # GuidanceNode（唯一のROSノード）。/gnc/move_to（ib2_msgs/action/CtlCommand）を提供
-├── guidance_params.py     # パラメータの既定値・goalごとの読み取り・profile
-├── move_to.py, move_relative.py   # goal送信CLI
-├── ros/                   # ROS入出力のラッパ（publisher・subscriber・action）
-├── executor/              # 1つのgoalの流れ（事前回転→軌道追従→到着時回転、tracker組み立て、cancel時の制動）
-├── search/                # ROS非依存の経路探索。出発前に1回だけ作る共通経路（C++のsearch/と対応）
-├── local_planner/         # 障害物を見たlocalの計画（replan MINCO、JAXA手法、格子地図）
-├── trajectory/            # 軌道の表現と生成（MINCO・TOPP-RA・多項式）
-├── trajectory_tracking/   # 生成済み軌道の追従方式（static・replan MINCO・JAXA追従点）
-├── align/                 # 事前/到着時の姿勢合わせ
-├── estimation/            # 状態推定
-├── constraints/           # 機体の制約（wrench包絡域）
-└── utils/                 # 数学の小道具
+├── guidance.py                   # GuidanceNode（唯一のROSノード）。/gnc/move_to（ib2_msgs/action/CtlCommand）を提供
+├── guidance_params.py            # パラメータの既定値・goalごとの読み取り・motion_profile（fast / avoidance / custom）
+├── move_to.py, move_relative.py  # goal送信CLI
+├── ros/                          # ROS入出力ラッパ（publisher・subscriber・action・障害物地図ラッパ）
+├── executor/                     # 1つのgoalの流れ（事前回転→軌道追従→到着時回転、PlanningContext、TrackerBuilder、cancel制動）
+├── search/                       # ROS非依存の経路探索（出発前に1回作る共通A*経路、C++のsearch/と対応）
+├── planners/                     # 軌道・経路生成と追従器（手法ごとに分離、任意依存は遅延import）
+│   ├── base_trajectory_generator.py
+│   ├── minco/                    # static_minco / replan_minco（MINCO + rebound障害物回避）
+│   ├── min_snap/                 # static_min_snap（並進オンリー：target_speed / max_accel）
+│   ├── rrt_star/                 # replan_rrt_star（OMPL RRT*＋Bスプライン、任意依存）
+│   └── toppra/                   # static_toppra（TOPP-RA、任意依存）
+├── trajectory_tracking/          # 追従器基底クラスと StaticTrajectoryTracker
+├── align/                        # 事前・到着時の姿勢合わせ（SLERP + 台形ランプ）
+├── estimation/                   # 状態推定（TF速度推定）
+├── constraints/                  # 機体の制約（24面レンチ包絡・3-DoF/6-DoFレンチ評価）
+└── utils/                        # 姿勢参照生成（fixed / face_travel / look_at）・数学ユーティリティ
 ```
 
-cancel後の制動プロファイルは`guidance/`の外、`common/utils/stopping_profile.py`（ROS非依存、JAXA `ctl_only`の`stoppingProfile()`の移植）にある。将来Control側からも使うため共通の場所に置いている。
+cancel 後の制動プロファイルは `guidance/` の外，`common/utils/stopping_profile.py`（ROS 非依存，JAXA `ctl_only` の `stoppingProfile()` の移植）に配置しています．
 
-[↑ 目次に戻る](#目次)
+[上に戻る](#目次)
 
 <a id="guidance-node-usage"></a>
 ## move_toの使い方
 
-`/gnc/move_to`（`ib2_msgs/action/CtlCommand`）で、機体を目標の位置・姿勢へ動かします。
+`/gnc/move_to`（`ib2_msgs/action/CtlCommand`）で，機体を目標の位置・姿勢へ動かします．
 
 ### 1. 起動
 
-2つを別々に起動します。起動前に`ros2 node list`で、既に動いているノードがないか確認してください（多重起動すると機体が暴れます）。
+2 つを別々に起動します．起動前に `ros2 node list` で多重起動していないことを確認してください．
 
 ```sh
 ros2 launch sobits_intball2_gnc gnc_bringup.launch.py   # 制御・TF・機体モデル・RViz・名前付き地点のTF配信
 ros2 launch sobits_intball2_gnc guidance.launch.py      # guidance_node（gnc_params.yamlを読む）
 ```
 
-### 2. goalを送る
+### 2. goal を送る
 
-名前付き地点（`maps/iss_location.yaml`のTFフレーム名、例: `nav_entry`・`inspection_entry_1`・`above_dock_2`）を指定します。
+名前付き地点（`maps/iss_location.yaml` の TF フレーム名，例: `nav_entry`・`inspection_entry_1`・`above_dock_2`）を指定します．
 
 ```sh
 ros2 run sobits_intball2_gnc move_to_client nav_entry
 ```
 
-その地点の位置・姿勢をTFで解決してgoalを送り、完了まで`time_to_go`・`pose_to_go`を表示します。`pose_to_go`は計画上の残りで、実際に着いたかどうかは分かりません（次の「3. 結果を確かめる」で確認します）。
-
-今いる位置からの相対移動（機体座標系、intball2_commonの`move_relative`と同じ引数）は`move_relative_client`で送ります。移動量は`-x -y -z`[m]、回転は`-r -p -w`（roll/pitch/yaw）[deg]:
+現在位置からの相対移動（機体座標系，移動量は `-x -y -z` [m]，回転は `-r -p -w` [deg]）は `move_relative_client` で送ります．
 
 ```sh
 ros2 run sobits_intball2_gnc move_relative_client -x 0.3 -w 90
 ```
 
-goalを受けた時点のTFの位置・姿勢を基準に絶対のgoalへ変換します。簡単なテレオペ用なので、move_toの設定（姿勢モード・追従モード・経由地・障害物回避など）に関係なく、開始時の姿勢のまま直進し、着いてから回転します（`static_minco`固定）。移動量が`guidance.relative_move_max_distance`を超えるgoalは拒否します。障害物回避はしないので、壁との距離は操作者が確認してください。
+相対移動は move_to の設定（姿勢モード・追従モード・経由点・障害物回避など）に関係なく，開始時の姿勢のまま直進して到着後に回転します（`static_minco` 固定）．移動量が `guidance.relative_move_max_distance` を超える goal は拒否します．障害物回避は行わないため，壁との距離は操作者が確認してください．
 
-任意の座標へ送る場合は標準の`ros2 action`を使います:
+任意の座標へ送る場合は標準の `ros2 action` を使用します．
 
 ```sh
 ros2 action send_goal /gnc/move_to ib2_msgs/action/CtlCommand \
@@ -77,61 +79,66 @@ ros2 action send_goal /gnc/move_to ib2_msgs/action/CtlCommand \
     type: {type: 40}}" --feedback
 ```
 
-`--feedback`付きで`Ctrl-C`するとgoalがキャンセルされます。結果（canceled）はすぐ返り、そのあとGuidanceが現在の速度・角速度から止まれる地点を計算して減速し、止まった地点で静止保持します（下の「実行の流れ」4）。制動中に送ったgoalは拒否されます。
+`--feedback` 付きで `Ctrl-C` すると goal がキャンセルされ，Guidance が現在の速度・角速度から停止地点を計算して減速・静止保持します．制動中に送った goal は拒否されます．
 
 ### 3. 結果を確かめる
 
 ```sh
-python3 gnc_py/tools/gazebo/get_pose.py                          # 今の位置・姿勢（iss_body <- body）
-python3 gnc_py/tools/gazebo/move_to_full_analysis.py nav_entry   # goalを送り、追従誤差・duty飽和・wrenchをまとめて表示
-python3 gnc_py/tools/gazebo/move_to_cancel_brake_test.py inspection_entry_2   # 途中でcancelし、止まり方（行き過ぎ・戻り・静定時間）を表示
+python3 gnc_py/tools/gazebo/get_pose.py                                       # 現在の位置・姿勢（iss_body <- body）
+python3 gnc_py/tools/gazebo/move_to_full_analysis.py nav_entry                # 追従誤差・duty飽和・wrenchをまとめて出力
+python3 gnc_py/tools/gazebo/move_to_cancel_brake_test.py inspection_entry_2   # 途中でcancelし制動・静定を計測
 ```
 
-`move_to_full_analysis.py`は`move_to_client`の代わりにgoalを送り、走行中の記録からレポートとCSVを出します（詳細: `gnc_py/tools/gazebo/README.md`）。
+詳細は [gnc_py/tools/gazebo/README.md](../../tools/gazebo/README.md) を参照してください．
 
-[↑ 目次に戻る](#目次)
+[上に戻る](#目次)
 
 <a id="common-settings"></a>
 ## よく使う設定
 
-通常は`guidance.motion_profile`だけを設定します。値は次に送るgoalから効き、走行中のgoalには影響しません。
+通常は `guidance.motion_profile`（3 択）を設定します．値は次に送る goal から反映され，走行中の goal には影響しません．
 
-| profile | 用途 | goalごとの実効設定 |
-|---|---|---|
-| `fast`（既定） | 障害物がない場所を速く移動 | `static_minco`、姿勢固定、出発前・到着時の姿勢合わせなし、障害物回避なし |
-| `avoidance` | 深度または仮想障害物を避けて移動 | `replan_minco`、進行方向を向く、出発前・到着時の姿勢合わせあり、1秒ごとの非同期再計画、障害物回避あり、local速度上限`0.15 m/s` |
-| `min_snap` | 比較用のminimum snap軌道（Mellinger & Kumar 2011）で移動 | `static_min_snap`、姿勢固定、出発前の姿勢合わせなし、到着時の姿勢合わせあり、障害物回避なし |
-| `jaxa_baseline` | 比較用のJAXA手法（IAC-22）で障害物を避けて移動 | `jaxa_rrt`、出発前・到着時の姿勢合わせあり、経路が衝突したら非同期で再計画。値は下のJAXA手法のパラメータ表を参照 |
+| profile | 用途 | goal ごとの実効設定 |
+| --- | --- | --- |
+| `fast`（既定） | 障害物がない場所を速く移動 | `static_minco`，`attitude_reference_mode: fixed`，出発前・到着時の姿勢合わせなし，障害物回避なし |
+| `avoidance` | 深度または仮想障害物を避けて移動 | `replan_minco`，`attitude_reference_mode: face_travel`，出発前・到着時の姿勢合わせあり，1 秒ごとの非同期再計画，障害物回避あり，A* 大域経路，local 速度上限 `0.15 m/s` |
+| `custom` | 個別パラメータをそのまま使用（比較・実験・注視移動） | プロファイルによる上書きなし．`guidance.trajectory_tracking_mode`（`static_min_snap`・`replan_rrt_star`・`static_toppra` 等）や `attitude_reference_mode: look_at` を直接指定 |
 
 ```sh
 ros2 param set /guidance_node guidance.motion_profile avoidance
 ```
 
-`jaxa_rrt` の RRT*・B スプライン補間・衝突確認・追従点は `gnc_cpp/src/guidance/jaxa/local_planner.cpp` で計算します。再試行を含む計画は1つの地図 snapshot を読み、計算中は GIL を解放して depth 更新と setpoint の処理を進めます。Python 版は `gnc_py/test/jaxa_python_reference.py` に比較用として残しています。
+- `avoidance` を使うには，起動時に `guidance.obstacle_source: depth` または `boxes` を設定しておく必要があります．`depth` で新鮮な深度フレームを受け取っていない場合は goal を abort します．
+- `custom` で `static_min_snap` や `replan_rrt_star` を使う例:
+  ```sh
+  ros2 param set /guidance_node guidance.motion_profile custom
+  ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
+  ```
+- `replan_rrt_star` の RRT*・B スプライン補間・衝突確認・追従点は `gnc_cpp/src/guidance/rrt_star/local_planner.cpp` で計算します．任意依存のため利用前に `bash install_scripts/ompl_rrt.sh` を実行して `sobits_intball2_gnc_cpp` を再ビルドしてください．再試行を含む計画は 1 つの地図 snapshot を読み，計算中は GIL を解放します．Python 版の参照実装は `gnc_py/test/jaxa_python_reference.py` に比較用として残しています．
+- `static_toppra` も任意依存です．利用前に `bash install_scripts/toppra.sh` を実行してください．
 
-`jaxa_baseline`は両手法とも JAXA 制御器（`jaxa_control_node`）で比べる前提です。速度を変えるときは`jaxa_lookahead_m`だけを`ros2 param set`します（0.15 m/s 相当は 0.27、0.20 m/s 相当は 0.36）。計画に失敗するとgoalを`planning_failed`で終えます。
+[上に戻る](#目次)
 
-`avoidance`には、起動時に`guidance.obstacle_source: depth`または`boxes`を設定する必要があります。`depth`では新鮮な深度フレームをまだ受け取っていない場合、goalをabortします。回避なしで移動するよう自動的に切り替わることはありません。
-
+<a id="execution-flow"></a>
 ## 実行の流れ（`GuidanceExecutor.execute()`）
 
-経由点がなく並進が1cm未満のgoal（その場での回転）は、1・2を飛ばして3だけ行う（長さ0の経路はTOPP-RAで扱えないため）。
+経由点がなく並進が 1 cm 未満の goal（その場での回転）は，1・2 を飛ばして 3 のみ実行します．
 
-1. **出発前の姿勢合わせ**（`pre_align`、`attitude_reference_mode=face_travel`のとき）: 最初の進行方向へ向きを合わせる。`/gnc/checkpoints`で静止保持、最大`align_timeout`秒
-2. **軌道の追従**: `/gnc/trajectory_setpoint`へ参照を出す。方式は`motion_profile`で決まる
-   - `static_toppra`: オプションの TOPP-RA 軌道（`install_scripts/toppra.sh`で導入）
-   - `static_minco`: MINCOで一度だけ計画した軌道
-   - `static_min_snap`: minimum snap（Mellinger & Kumar 2011）で一度だけ計画した軌道。区間時間を区間の長さに比例して決め、比を最適化し（`min_snap_optimize_segment_times`）、速度`target_speed`・加速度（`trajectory_controller.max_force`の最小値÷質量）のどちらかが上限ちょうどになるよう全体を伸び縮みさせる。wrench envelope（トルクを含む）は考えない。移動中の姿勢は出発時のまま（`face_travel`は無視）
-   - `replan_minco`: ゴールまでのglobal軌道を一度だけ作り、そこから先読み距離先までのlocal軌道を1秒ごとに作り直す（EGO-Planner v2と同じ構成）。最初のglobal軌道を作れなければ`static_min_snap`で作り直す
-   - `jaxa_rrt`: JAXA手法ベースライン。RRT*→Bスプライン補間の経路を作り、論文の追従点（`v_des = a_des = 0`）を出す。残りの経路が衝突したら別スレッドで再計画し、終わるまで古い経路を追う。時間で決まる軌道がないので、追従点がゴールに達してから下の位置の収束を待つ
-   - 軌道を作れないとき（TOPP-RA・MINCOが解けない、wrench envelope・質量・慣性・`max_angular_rate`が未設定）はgoalを`TERMINATE_ABORTED`で返し、下の4と同じ制動で止まる
-   - 計画時間が過ぎても、位置誤差が`align_pos_tolerance_m`以下に`align_pos_settle_time`秒続くまで待つ（最大`align_pos_timeout`秒）
-3. **到着時の姿勢合わせ**（`align_at_arrival`）: 目標姿勢へ合わせる。`/gnc/checkpoints`で静止保持、最大`align_timeout`秒
-4. **cancelされたとき・軌道を作れなかったとき**（`GuidanceExecutor.brake()`）: 結果を返したあと別スレッドで実行する。JAXA `ctl_only`と同じく、先に回転を止め（その間の並進は等速）、次に並進を一定の減速度で止める軌道を`/gnc/trajectory_setpoint`へ出す。減速度はファン1基あたり`wrench_envelope_safety_margin`倍までの推力で出せる値で、さらに各軸`hover_control.max_force`以下に抑える。軌道を最後まで出し、停止点から`stopping.tolerance_pos`・`stopping.tolerance_att`以内に`stopping.duration_goal`秒いたら（最大は軌道時間＋`stopping.wait_cancel`秒）、停止点を`/gnc/checkpoints`で静止保持にする。停止距離は速度の2乗に比例する（0.5 m/sから3〜6 m）。
+1. **出発前の姿勢合わせ**（`pre_align`，`attitude_reference_mode=face_travel` のとき）: 最初の進行方向へ向きを合わせます．`/gnc/checkpoints` で静止保持，最大 `align_timeout` 秒．
+2. **軌道の追従**: `/gnc/trajectory_setpoint` へ参照を出力します．方式は `trajectory_tracking_mode` で決まります．
+   - `static_minco`（既定）: MINCO で一度だけ計画した軌道．24 面レンチ包絡を考慮します．
+   - `replan_minco`: ゴールまでの global 軌道を一度だけ作り，先読み距離先までの local 軌道を 1 秒ごとに作り直します（EGO-Planner-v2 と同じ構成）．最初の global 軌道を作れなければ `static_min_snap` へフォールバックします．
+   - `static_min_snap`: minimum snap（Mellinger & Kumar 2011）で一度だけ計画した軌道．区間時間を区間の長さに比例して決め，比を最適化し（`min_snap_optimize_segment_times`），速度 `target_speed`・加速度上限（`max_accel`）のどちらかが上限ちょうどになるように時間スケーリングします．24 面レンチ包絡は考慮せず，移動中の姿勢は開始時のまま固定です（`face_travel` / `look_at` は無視されます）．
+   - `replan_rrt_star`（任意依存: OMPL）: OMPL `RRTstar` → `partialShortcutPath` → `smoothBSpline` の経路を作り，追従点（`v_des = a_des = 0`）を出力します（Nishishita et al., IAC-22 相当）．残りの経路が衝突したら別スレッドで再計画し，姿勢は共通の `guidance.attitude_reference_mode` に従います．時間で決まる軌道がないため，追従点がゴールに達してから位置の収束を待ちます．
+   - `static_toppra`（任意依存: `toppra`）: TOPP-RA による時間最適経路パラメータ化軌道．
+   - 軌道を作れないときは goal を `TERMINATE_ABORTED` で返し，4 と同じ制動で停止します．
+   - 計画時間が過ぎても，位置誤差が `align_pos_tolerance_m` 以下に `align_pos_settle_time` 秒続くまで待ちます（最大 `align_pos_timeout` 秒）．
+3. **到着時の姿勢合わせ**（`align_at_arrival`）: 目標姿勢へ合わせます．`/gnc/checkpoints` で静止保持，最大 `align_timeout` 秒．
+4. **cancel されたとき・軌道を作れなかったとき**（`GuidanceExecutor.brake()`）: 結果を返したあと別スレッドで実行します．JAXA `ctl_only` と同じく，先に回転を止め（その間の並進は等速），次に並進を一定の減速度で止める軌道を `/gnc/trajectory_setpoint` へ出力します．停止点から `stopping.tolerance_pos`・`stopping.tolerance_att` 以内に `stopping.duration_goal` 秒留まったら（最大は軌道時間＋`stopping.wait_cancel` 秒），停止点を `/gnc/checkpoints` で静止保持します．
 
-`CtlCommand.action`にはオプションを渡すフィールドが無いため、goalごとの設定はすべてROSパラメータで渡す。
+`CtlCommand.action` にはオプションを渡すフィールドが無いため，goal ごとの設定はすべて ROS パラメータで渡します．
 
-[↑ 目次に戻る](#目次)
+[上に戻る](#目次)
 
 <a id="topics-actions-services"></a>
 ## トピック・アクション・サービス
@@ -139,164 +146,157 @@ ros2 param set /guidance_node guidance.motion_profile avoidance
 ### 入力トピック
 
 | トピック名 | 型 | 説明 |
-|---|---|---|
-| `/tf`, `/tf_static` | `tf2_msgs/TFMessage` | `iss_body <- body`のTF（`TfClient`経由、到着判定・整列判定に使用） |
-| `/imu/imu` | `ib2_msgs/IMU` | 角速度（cancel後の制動の初期角速度に使用） |
-| `/guidance/virtual_obstacles` | `visualization_msgs/MarkerArray` | 地図にない障害物（仮想の箱、CUBE）の追加・削除。`tools/gazebo/virtual_obstacle.py`で送れる。あとでセンサーからの入力に差し替える前提の入口 |
+| --- | --- | --- |
+| `/tf`, `/tf_static` | `tf2_msgs/TFMessage` | `iss_body <- body` の TF（`TfClient` 経由，到着判定・整列判定に使用） |
+| `/imu/imu` | `ib2_msgs/IMU` | 角速度（cancel 後の制動の初期角速度に使用） |
+| `/guidance/virtual_obstacles` | `visualization_msgs/MarkerArray` | 地図にない障害物（仮想の箱，CUBE）の追加・削除．`tools/gazebo/virtual_obstacle.py` で送信可能 |
 
 ### 出力トピック
 
 | トピック名 | 型 | 説明 |
-|---|---|---|
-| `/gnc/trajectory_setpoint` | `trajectory_msgs/MultiDOFJointTrajectory` | 軌道追従の目標位置・速度・加速度（Control側が購読） |
-| `/gnc/checkpoints` | `geometry_msgs/PoseArray` | 事前整列・到着時整列での静止保持目標（Control側が購読） |
-| `/gnc/trajectory_path_speed` | `visualization_msgs/Marker` | 速度で色分けした軌道のRViz表示（表示のみ、制御には無関係） |
-| `/gnc/trajectory_path_speed_local` | `visualization_msgs/Marker` | `replan_minco`のlocal軌道のRViz表示（表示のみ） |
-| `/gnc/global_corridor_astar` | `nav_msgs/Path` | `global_planner: astar`で出発前に作ったA* shortcut後の折線（transient local、表示のみ） |
-| `/guidance/obstacles_active` | `visualization_msgs/MarkerArray` | 今の障害物の地図に入っている仮想の箱の一覧（RViz表示、transient local） |
+| --- | --- | --- |
+| `/gnc/trajectory_setpoint` | `trajectory_msgs/MultiDOFJointTrajectory` | 軌道追従の目標位置・速度・加速度・姿勢・角速度（Control 側が購読） |
+| `/gnc/checkpoints` | `geometry_msgs/PoseArray` | 事前整列・到着時整列での静止保持目標（Control 側が購読） |
+| `/gnc/trajectory_path_speed` | `visualization_msgs/Marker` | 速度で色分けした軌道の RViz 表示（表示のみ） |
+| `/gnc/trajectory_path_speed_local` | `visualization_msgs/Marker` | `replan_minco` の local 軌道の RViz 表示（表示のみ） |
+| `/gnc/global_corridor_astar` | `nav_msgs/Path` | `global_planner: astar` で出発前に作った A* shortcut 後の折線（transient local，表示のみ） |
+| `/gnc/rrt_star_local_path` | `nav_msgs/Path` | `replan_rrt_star` の局所経路の RViz 表示（表示のみ） |
+| `/gnc/rrt_star_tracking_point` | `visualization_msgs/Marker` | `replan_rrt_star` の追従点マーカー（表示のみ） |
+| `/guidance/obstacles_active` | `visualization_msgs/MarkerArray` | 現在の障害物地図に入っている仮想の箱の一覧（RViz 表示，transient local） |
 
 ### アクション
 
 | アクション名 | 型 | 説明 |
-|---|---|---|
-| `/gnc/move_to` | `ib2_msgs/action/CtlCommand` | 目標姿勢へのgoal駆動move-to（`GuidanceExecutor`が実行）。`MOVE_TO_ABSOLUTE_TARGET`（`iss_body`）と`MOVE_TO_RELATIVE_TARGET`（`body`）を受ける |
+| --- | --- | --- |
+| `/gnc/move_to` | `ib2_msgs/action/CtlCommand` | 目標姿勢への goal 駆動 move-to（`GuidanceExecutor` が実行）．`MOVE_TO_ABSOLUTE_TARGET`（`iss_body`）と `MOVE_TO_RELATIVE_TARGET`（`body`）を受理 |
 
-`path_publisher`（`/gnc/trajectory_path`、`nav_msgs/Path`）は`console_scripts`登録済みの単体デバッグ用ラッパのみで、`guidance_node`本体からは配線されていない。
-
-[↑ 目次に戻る](#目次)
+[上に戻る](#目次)
 
 <a id="parameters"></a>
 ## パラメータ一覧（参照用）
 
-普段は[よく使う設定](#common-settings)だけで足ります。
+普段は [よく使う設定](#common-settings) だけで足ります．
 
-### goalごとの設定（参照用）
+### goal ごとの設定（参照用）
 
 | パラメータ名 | 役割 | デフォルト値 |
-|---|---|---|
-| `guidance.motion_profile` | 通常の移動方式（`fast` / `avoidance` / `min_snap` / `jaxa_baseline`）。下記の追従・姿勢・MINCO回避設定をgoalごとに上書きする | `fast` |
-| `guidance.trajectory_tracking_mode` | 軌道追従方式（`static_minco` / `static_min_snap` / `replan_minco` / `jaxa_rrt` / `static_toppra`［オプション］、[実行の流れ](#execution-flow)参照） | `static_minco` |
-| `guidance.via_waypoints` | 経由点のTFフレーム名の配列（順に経由）。`['']`で経由なし | `['']` |
-| `guidance.attitude_reference_mode` | 移動中の姿勢参照（`fixed` / `face_travel` / `look_at`）。profileが上書きする（明示指定時は維持） | `face_travel` |
-| `guidance.look_at_target_frame` | `look_at`で注視するTFフレーム名（非空なら最優先・動的対象に対応） | `""` |
-| `guidance.look_at_target_position` | `look_at`で注視する固定3D座標 `[x, y, z]`（TF未指定時のみ使用） | `[]` |
-| `guidance.look_at_camera` | `face_travel` / `look_at` で進行方向・対象へ向けるカメラ軸（`main`/`stereo`） | `main` |
-| `guidance.pre_align` | 出発前の姿勢合わせを行うか（`face_travel`のときのみ効く） | `true` |
+| --- | --- | --- |
+| `guidance.motion_profile` | 移動プロファイル（`fast` / `avoidance` / `custom`）．`fast` / `avoidance` は対応する追従・姿勢・MINCO 回避設定を goal ごとに上書きし，`custom` は上書きしない | `fast` |
+| `guidance.trajectory_tracking_mode` | 軌道追従方式（`static_minco` / `static_min_snap` / `replan_minco` / `replan_rrt_star`［任意］ / `static_toppra`［任意］） | `static_minco` |
+| `guidance.via_waypoints` | 経由点の TF フレーム名の配列（順に経由）．`['']` で経由なし | `['']` |
+| `guidance.attitude_reference_mode` | 移動中の姿勢参照（`fixed` / `face_travel` / `look_at`）．`fast` / `avoidance` ではプロファイルが上書き（明示指定時は維持） | `face_travel` |
+| `guidance.look_at_target_frame` | `look_at` で注視する TF フレーム名（非空なら最優先・動的対象に対応） | `""` |
+| `guidance.look_at_target_position` | `look_at` で注視する固定 3D 座標 `[x, y, z]`（TF 未指定時のみ使用） | `[]` |
+| `guidance.look_at_camera` | `face_travel` / `look_at` で進行方向・対象へ向けるカメラ軸（`main` / `stereo`） | `main` |
+| `guidance.pre_align` | 出発前の姿勢合わせを行うか（`face_travel` のときのみ有効） | `true` |
 | `guidance.align_at_arrival` | 到着後に姿勢合わせを行うか | `true` |
-| `guidance.align_at_arrival_camera` | 到着後どのカメラ軸を基準に合わせるか。`main`はgoalの姿勢そのまま、他のカメラは「goalの姿勢でメインカメラが見ていた方向」をそのカメラで向く（`compute_camera_relative_quat`） | `main` |
+| `guidance.align_at_arrival_camera` | 到着後どのカメラ軸を基準に合わせるか（`main` / `stereo`） | `main` |
 
 ### MINCO（`static_minco`・`replan_minco`）
 
 | パラメータ名 | 役割 | デフォルト値 |
-|---|---|---|
-| `guidance.minco_via_half_width` | 経由点・分割点を±この幅[m]の箱の中で動かせる。`0.0`で厳密に通過 | `0.0` |
-| `guidance.minco_attitude_resample_spacing_m` | 経路をこの間隔[m]で分割して姿勢の経由点を置く。`0.0`で分割しない | `0.3` |
-| `guidance.minco_freetime` | `replan_minco`のglobalを、区間時間も最適化する方式（`plan_minco`）で解く。`false`は`target_speed`・加速度上限から区間時間を決める方式 | `false` |
-| `guidance.minco_local_replan_period` | `replan_minco`のlocal再計画周期[s] | `1.0` |
-| `guidance.minco_planning_horizon_m` | `replan_minco`のlocalの先読み距離[m]（global上で直線距離がこの値以上になる最初の点を目標にする） | `4.0` |
-| `guidance.minco_local_max_vel` | `attitude_reference_mode=face_travel`のときのlocalの速度上限[m/s] | `0.15` |
-| `guidance.minco_envelope` | `replan_minco`の計画をファンのwrenchエンベロープ（`wrench_envelope_safety_margin`倍）の内側に収めるか。`false`でエンベロープを外し、下の2つの上限だけで計画する（EGO-Planner v2流。エンベロープの効果を測る用）。ゴールごとに有効 | `true` |
-| `guidance.minco_accel_limit` | エンベロープを外している間の、加速度のノルムの上限[m/s²]。エンベロープが有効なときは使わない | `0.0563`（最大の軸の力0.181 N ÷ 質量3.216 kg） |
-| `guidance.minco_ang_accel_limit` | 同、角加速度のノルムの上限[rad/s²] | `0.602`（最大の軸のトルク0.00819 N·m ÷ 慣性0.0136） |
-| `guidance.minco_obstacle_avoidance` | `replan_minco`で障害物の地図（JEMの壁＋仮想の箱）を避ける（`attitude_reference_mode=face_travel`が必要）。避けきれないときは停止プロファイルで非常停止し、静止から再計画する | `false` |
-| `guidance.minco_local_piece_length_m` | 障害物を避けるときのlocalの1区間の長さ[m]（EGO-Planner v2の`polyTraj_piece_length`） | `1.5` |
-| `guidance.minco_obstacle_clearance_soft` | 障害物を避けるときの緩い余裕[m]（ぶつかった障害物から離す距離） | `0.2` |
-| `guidance.minco_obstacle_clearance` | 障害物に対する硬い余裕[m]（守る下限）。`_soft`より小さくする | `0.1` |
-| `guidance.minco_obstacle_lbfgs_delta` | 障害物を避ける局所の計算（rebound）の、L-BFGS の打ち切り（3 反復の相対的なコストの減少）。小さいほど解に時間がかかり、遅れて採用された計画で基準が跳ぶ。大きいほど速いが、障害物に少し近づき得る。大域と障害物なしの計算は 1e-8 のまま。ゴールごとに有効 | `1e-3` |
-| `guidance.minco_report_wrench_use` | 採用した局所の計画が、計画用のエンベロープ（`wrench_envelope_safety_margin`倍）の何割を使うかをログに出す（`wrench_use`）。非同期の解のスレッドで計算する（同期の解では `nan`）。`false` で計算を止める。ゴールごとに有効 | `true` |
-| `guidance.minco_async_replan` | `replan_minco`のlocal再計画をsetpointのループとは別に解く | `true` |
-| `guidance.global_planner` | `replan_minco`のglobal経路。`straight`は直線、`astar`は出発前にA*で作った共通の経路（`avoidance`・`jaxa_baseline`） | `straight` |
+| --- | --- | --- |
+| `guidance.minco_via_half_width` | 経由点・分割点を ±この幅 [m] の箱の中で動かせる．`0.0` で厳密通過 | `0.0` |
+| `guidance.minco_attitude_resample_spacing_m` | 経路をこの間隔 [m] で分割して姿勢経由点を配置．`0.0` で分割しない | `0.3` |
+| `guidance.minco_freetime` | `replan_minco` の global を区間時間最適化（`plan_minco`）で解く．`false` は `target_speed`・加速度上限から決定 | `false` |
+| `guidance.minco_local_replan_period` | `replan_minco` の local 再計画周期 [s] | `1.0` |
+| `guidance.minco_planning_horizon_m` | `replan_minco` の local 先読み距離 [m] | `4.0` |
+| `guidance.minco_local_max_vel` | `attitude_reference_mode=face_travel` のときの local 速度上限 [m/s] | `0.15` |
+| `guidance.minco_envelope` | `replan_minco` でファン 24 面レンチ包絡（`wrench_envelope_safety_margin` 倍）を課すか．`false` で下のスカラー上限のみ | `true` |
+| `guidance.minco_accel_limit` | `minco_envelope=false` 時の加速度ノルム上限 [m/s²] | `0.0563` |
+| `guidance.minco_ang_accel_limit` | `minco_envelope=false` 時の角加速度ノルム上限 [rad/s²] | `0.602` |
+| `guidance.minco_obstacle_avoidance` | `replan_minco` で障害物地図を回避するか（`face_travel` が必要） | `false` |
+| `guidance.minco_local_piece_length_m` | 障害物回避時の local 1 区間長 [m] | `1.5` |
+| `guidance.minco_obstacle_clearance_soft` | 障害物回避の緩い余裕 [m] | `0.2` |
+| `guidance.minco_obstacle_clearance` | 障害物回避の硬い余裕 [m]（`_soft` より小さくする） | `0.1` |
+| `guidance.minco_obstacle_lbfgs_delta` | 障害物回避 local 解の L-BFGS 打ち切り条件（相対コスト減少） | `1e-3` |
+| `guidance.minco_report_wrench_use` | 採用した local 解のレンチ使用率（`wrench_use`）をログ出力するか | `true` |
+| `guidance.minco_async_replan` | `replan_minco` の local 再計画を別スレッドで非同期実行するか | `true` |
+| `guidance.global_planner` | 大域経路生成方式（`straight` / `astar`） | `straight` |
 
 ### minimum snap（`static_min_snap`）
 
-`min_snap` profileが両方とも既定値に設定します。profileを選んだ後に`ros2 param set`すると、その値が優先されます。
+`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: static_min_snap` で使用します．
 
 | パラメータ名 | 役割 | デフォルト値 |
-|---|---|---|
-| `guidance.min_snap_order` | 2乗積分を最小にする微分の階数。`4` = snap（論文）、`3` = jerk、`2` = 加速度（`2`は端点で加速度が0にならず、止まり際の指令が段差になる）。`2`〜`4`以外は拒否 | `4` |
-| `guidance.min_snap_optimize_segment_times` | 合計時間を変えずに区間時間の比を最適化する（論文V-C (14)）。経由点がない（1区間）ときは効果なし | `true` |
+| --- | --- | --- |
+| `guidance.min_snap_order` | 2 乗積分を最小にする微分の階数．`4` = snap，`3` = jerk，`2` = 加速度（`2`〜`4` 以外は拒否） | `4` |
+| `guidance.min_snap_optimize_segment_times` | 合計時間を変えずに区間時間の比を最適化するか（Mellinger & Kumar V-C (14)） | `true` |
 
-制限: wrench envelopeを考えないので`fast`（`static_minco`）より安全側ではない。経由点（`guidance.via_waypoints`）がないと直線1区間になる。相対移動のgoalは`static_minco`になる。
+制限: 24 面レンチ包絡は考慮しないため `fast`（`static_minco`）より安全側ではありません．経由点（`guidance.via_waypoints`）がないと直線 1 区間になります．相対移動の goal は `static_minco` になります．
 
-### JAXA手法（`jaxa_rrt`）
+### RRT* 局所再計画（`replan_rrt_star`，任意依存: OMPL）
 
-`jaxa_baseline` profileが`jaxa_rrt_bounds`以外をまとめて設定する。局所経路はOMPL `RRTstar`→`partialShortcutPath`→`smoothBSpline`（OMPLの既定値）で作り、最終経路を半ボクセル刻みで確認して衝突ならやり直す。論文に値がないものはOMPLの既定値を使う。
+`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_rrt_star` で使用します（要 `install_scripts/ompl_rrt.sh`＋`sobits_intball2_gnc_cpp` 再ビルド）．姿勢は共通の `guidance.attitude_reference_mode` を使用します．
 
 | パラメータ名 | 役割 | デフォルト値 |
-|---|---|---|
-| `guidance.jaxa_lookahead_m` | 追従点の先読み距離 d[m]。巡航速度 ≈ d·kp/kd（JAXA ゲインで d = 1.793·v） | `0.11` |
-| `guidance.jaxa_ompl_solve_time_s` | 1回の試行でOMPL RRTstarが解く時間[s] | `0.1` |
-| `guidance.jaxa_max_attempts` | 平滑化後の経路が衝突したとき（またはRRT*が経路を見つけられないとき）に解き直す回数の上限 | `50` |
-| `guidance.jaxa_collision_check_period` | 残りの経路の衝突確認の周期[s] | `0.05` |
-| `guidance.jaxa_goal_facing_hold_m` | ゴールからこの距離[m]以内では姿勢を固定する | `0.3` |
-| `guidance.jaxa_attitude_mode` | 飛行中の姿勢の向け方。`goal` = ゴールを向く（論文の「撮影対象がないときはゴール」）、`path` = 追っている経路の先を向く（replan_minco と同じ。論文にはない） | `path` |
-| `guidance.jaxa_path_facing_ahead_m` | `path` のとき、経路をこの距離[m]先まで見た点を向く | `0.5` |
-| `guidance.jaxa_path_facing_max_rate_deg` | `path` のときの姿勢の回転上限[°/s]（仮の値、未調整） | `20.0` |
-| `guidance.jaxa_rrt_bounds` | RRT*のサンプリング範囲 `[xmin, ymin, zmin, xmax, ymax, zmax]`（JEM） | `[9.6, -11.9, 3.6, 12.3, -2.4, 6.0]` |
+| --- | --- | --- |
+| `guidance.rrt_star_lookahead_m` | 追従点の先読み距離 d [m]．巡航速度 ≈ d·kp/kd（JAXA ゲインで 0.11 ≈ 0.06 m/s，0.27 ≈ 0.15 m/s，0.36 ≈ 0.20 m/s） | `0.11` |
+| `guidance.rrt_star_ompl_solve_time_s` | 1 回の試行で OMPL `RRTstar` が解く時間 [s] | `0.1` |
+| `guidance.rrt_star_max_attempts` | 平滑化後の経路が衝突したとき（または未解時）の再試行回数上限 | `50` |
+| `guidance.rrt_star_collision_check_period` | 残り経路の衝突確認周期 [s] | `0.05` |
+| `guidance.rrt_star_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
+| `guidance.rrt_star_path_facing_ahead_m` | `face_travel` 時に経路の先を見る距離 [m] | `0.5` |
+| `guidance.rrt_star_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
+| `guidance.rrt_star_bounds` | RRT* のサンプリング範囲 `[xmin, ymin, zmin, xmax, ymax, zmax]`（JEM） | `[9.6, -11.9, 3.6, 12.3, -2.4, 6.0]` |
 
 ### 姿勢合わせ・到着判定
 
 | パラメータ名 | 役割 | デフォルト値 |
-|---|---|---|
-| `guidance.align_tolerance_deg` | 姿勢合わせの収束判定角度[deg] | `3.0` |
-| `guidance.align_settle_time` | 角度が閾値内に連続してこの時間続いたら収束とみなす[s] | `0.5` |
-| `guidance.align_timeout` | 姿勢合わせの打ち切り時間[s] | `60.0` |
-| `guidance.align_pos_tolerance_m` | 軌道追従の到着判定の位置誤差許容値[m] | `0.05` |
-| `guidance.align_pos_settle_time` | 位置誤差が許容値内に連続して留まるべき時間[s] | `0.5` |
-| `guidance.align_pos_timeout` | 位置収束待ちの打ち切り時間[s]（超えると警告ログを出して進む） | `10.0` |
+| --- | --- | --- |
+| `guidance.align_tolerance_deg` | 姿勢合わせの収束判定角度 [deg] | `3.0` |
+| `guidance.align_settle_time` | 角度が閾値内に連続して留まるべき時間 [s] | `0.5` |
+| `guidance.align_timeout` | 姿勢合わせの打ち切り時間 [s] | `60.0` |
+| `guidance.align_pos_tolerance_m` | 軌道追従の到着判定の位置誤差許容値 [m] | `0.05` |
+| `guidance.align_pos_settle_time` | 位置誤差が許容値内に連続して留まるべき時間 [s] | `0.5` |
+| `guidance.align_pos_timeout` | 位置収束待ちの打ち切り時間 [s] | `10.0` |
 
 ### その他（実行中に変更可能）
 
 | パラメータ名 | 役割 | デフォルト値 |
-|---|---|---|
-| `guidance.tf_staleness_timeout` | TFのstampがこの時間[s]止まったらTF断とみなす（simクロック基準） | `1.0` |
-| `guidance.velocity_estimate_alpha` | Guidance側TF速度推定のEMA係数（1.0で無フィルタ） | `0.3` |
+| --- | --- | --- |
+| `guidance.tf_staleness_timeout` | TF の stamp がこの時間 [s] 止まったら TF 断とみなす（sim クロック基準） | `1.0` |
+| `guidance.velocity_estimate_alpha` | Guidance 側 TF 速度推定の EMA 係数（1.0 で無フィルタ） | `0.3` |
 
 ### 起動時のみ（実行中に変えても反映されない）
 
 | パラメータ名 | 役割 | デフォルト値 |
-|---|---|---|
-| `guidance.target_speed` | 巡航速度[m/s]（区間時間配分、`replan_minco`のglobal） | `0.5` |
-| `guidance.attitude_speed_threshold` | 進行方向の姿勢参照を更新する速度の下限[m/s] | `0.02` |
-| `guidance.rate` | `/gnc/trajectory_setpoint`発行レート[Hz] | `50.0` |
-| `guidance.velocity_estimate_rate` | Guidance側TF速度推定の更新レート[Hz] | `10.0` |
-| `guidance.max_angular_rate_deg` | `q_des`のレート制限[deg/s]（未チューニング） | `90.0` |
-| `guidance.align_angular_speed_deg` | 姿勢合わせランプの巡航角速度[deg/s] | `15.0` |
-| `guidance.align_angular_accel_deg` | 姿勢合わせランプの角加速度[deg/s^2]（control_nodeのゲインを変えたら手で再計算） | `2.4` |
-| `guidance.align_traj_publish_rate_hz` | 姿勢合わせランプの中間目標のpublishレート[Hz] | `20.0` |
-| `guidance.wrench_envelope_safety_margin` | 達成可能なwrenchの範囲をこの係数で縮め、フィードバックの余力を残す（全モード共通） | `0.7` |
+| --- | --- | --- |
+| `guidance.target_speed` | 巡航速度 [m/s]（区間時間配分，`replan_minco` の global） | `0.5` |
+| `guidance.attitude_speed_threshold` | 進行方向の姿勢参照を更新する速度の下限 [m/s] | `0.02` |
+| `guidance.rate` | `/gnc/trajectory_setpoint` 発行レート [Hz] | `50.0` |
+| `guidance.velocity_estimate_rate` | Guidance 側 TF 速度推定の更新レート [Hz] | `10.0` |
+| `guidance.max_angular_rate_deg` | `q_des` のレート制限 [deg/s] | `90.0` |
+| `guidance.align_angular_speed_deg` | 姿勢合わせランプの巡航角速度 [deg/s] | `15.0` |
+| `guidance.align_angular_accel_deg` | 姿勢合わせランプの角加速度 [deg/s²] | `2.4` |
+| `guidance.align_traj_publish_rate_hz` | 姿勢合わせランプの中間目標の publish レート [Hz] | `20.0` |
+| `guidance.wrench_envelope_safety_margin` | 達成可能な wrench 範囲の縮小係数（フィードバック余力，全モード共通） | `0.7` |
 | `guidance.camera_forward_axis.main` | メインカメラの前方軸（機体座標系） | `[1.0, 0.0, 0.0]` |
 | `guidance.camera_forward_axis.stereo` | ステレオカメラの前方軸（機体座標系） | `[0.0, 1.0, 0.0]` |
-| `guidance.stopping.x_threshold` | cancel後の制動: 停止距離がこれ未満なら即その場で静止保持[m] | `0.05` |
-| `guidance.stopping.theta_threshold` | 同、回転量がこれ未満なら即停止[rad] | `0.01745` |
-| `guidance.stopping.f_max`・`t_max` | 最大減速度を探すときの基準の力[N]・トルク[Nm]（結果は変わらない） | `0.181`・`0.0081904` |
-| `guidance.stopping.tolerance_pos`・`tolerance_att` | 制動終了とみなす停止点からの距離[m]・角度[rad] | `0.30`・`1.0` |
-| `guidance.stopping.duration_goal` | 上の範囲にこの秒数いたら制動終了[s] | `3.0` |
-| `guidance.stopping.wait_cancel` | 軌道時間＋この秒数で打ち切って静止保持[s] | `10.0` |
-| `guidance.obstacle_map_file` | 障害物の地図（OctoMap `.bt`）。相対パスは`share/sobits_intball2_gnc/maps/`から。`""`で静的な地図なし（仮想の箱だけ） | `jem_octomap.bt` |
-| `guidance.obstacle_grid_resolution` | 障害物の格子の解像度[m]（静的地図と同じ） | `0.05` |
-| `guidance.relative_move_max_distance` | 相対移動goalの移動量の上限[m]。打ち間違いよけで、衝突は防がない | `10.0` |
-| `guidance.obstacle_grid_inflation` | 障害物の格子の膨張[m]（機体半径0.1m＋余裕0.1m）。マス単位で効く（解像度0.1mなら0.15は0.2と同じ） | `0.2` |
-| `guidance.obstacle_source` | 障害物入力。`depth`は静的OctoMapへ最新深度占有を重ね、`boxes`は`/guidance/virtual_obstacles`だけを重ねる。 | `depth` |
-| `guidance.depth.*` | `obstacle_source: depth`の深度入力（`topic`・`timeout`・`skip_pixel`・`min_range`・`max_range`・`p_hit`・`p_miss`・`p_min`・`p_max`・`p_occ`・`marker_period`）。値は`gnc_params.yaml`の`guidance.depth` | `gnc_params.yaml`参照 |
+| `guidance.stopping.*` | cancel 後制動のパラメータ（`x_threshold`, `theta_threshold`, `f_max`, `t_max`, `tolerance_pos`, `tolerance_att`, `duration_goal`, `wait_cancel`） | `gnc_params.yaml` 参照 |
+| `guidance.obstacle_map_file` | 障害物地図（OctoMap `.bt`）．相対パスは `share/sobits_intball2_gnc/maps/` 基準．`""` で静的地図なし | `jem_octomap.bt` |
+| `guidance.obstacle_grid_resolution` | 障害物格子の解像度 [m] | `0.05` |
+| `guidance.relative_move_max_distance` | 相対移動 goal の移動量上限 [m]（打ち間違い防止用） | `10.0` |
+| `guidance.obstacle_grid_inflation` | 障害物格子の膨張 [m]（機体半径 0.1m＋余裕 0.1m） | `0.2` |
+| `guidance.obstacle_source` | 障害物入力（`depth`: 静的 OctoMap＋深度占有 / `boxes`: `/guidance/virtual_obstacles` のみ） | `depth`（yaml） / `boxes`（コード既定） |
+| `guidance.depth.*` | `obstacle_source: depth` の深度入力パラメータ | `gnc_params.yaml` 参照 |
 
-### Control側と共有（起動時のみ、`gnc_params.yaml`の各セクションと同じ値を使う）
+### Control 側と共有（起動時のみ，`gnc_params.yaml` の各セクションと同じ値を使用）
 
 | パラメータ名 | 役割 | デフォルト値（コード / `gnc_params.yaml`） |
-|---|---|---|
+| --- | --- | --- |
 | `tf_correction.reference_frame` | 自己位置の親フレーム | `iss_body` |
 | `tf_correction.target_frame` | 機体フレーム | `body` |
-| `trajectory_controller.max_force` | 加速度上限の算出に使う力[N]（軸別、最も厳しい軸の値を使う） | `[0.181, 0.0996, 0.122]` |
-| `trajectory_controller.mass` | 加速度上限（区間時間配分・MINCOのheuristic-time）・TOPP-RA・cancel後の制動の質量[kg] | `3.216` |
-| `trajectory_controller.inertia` | TOPP-RAの慣性[kg·m²]（等方） | `0.0136` |
-| `thrust_allocator.*` | ファンの配置・推力上限（`kj`・`fj_max`・`cg`・`fan_positions`・`fan_vectors`など）。wrenchの範囲の算出と、cancel後の制動の最大減速度の算出に使う | `gnc_params.yaml`の`thrust_allocator`セクション |
-| `hover_control.max_force` | Control側の出力の各軸上限[N]。cancel後の制動の減速度をこれ以下に抑える | `0.1` |
+| `trajectory_controller.max_force` | 加速度上限の算出に使う力 [N]（軸別，最も厳しい軸を使用） | `[0.181, 0.0996, 0.122]` |
+| `trajectory_controller.mass` | 機体質量 [kg] | `3.216` |
+| `trajectory_controller.inertia` | 機体慣性（等方）[kg·m²] | `0.0136` |
+| `thrust_allocator.*` | ファンの配置・推力上限（wrench 包絡域・cancel 制動の最大減速度算出に使用） | `gnc_params.yaml` 参照 |
+| `hover_control.max_force` | Control 側出力の各軸上限 [N]（cancel 制動の減速度上限に使用） | `0.1` |
 
-`gnc_cpp`の`wrench_envelope.hpp`（MINCO）の質量・慣性はC++の定数（3.216 kg・0.0136 kg·m²）で、上の`trajectory_controller.*`の影響は受けない。
+`gnc_cpp` の `wrench_envelope.hpp`（MINCO）の質量・慣性は C++ の定数（3.216 kg・0.0136 kg·m²）で，上の `trajectory_controller.*` の影響は受けません．
 
+### その他の ROS I/O ラッパ
 
-### その他のROS I/Oラッパ
+`path_publisher`・`multi_dof_joint_trajectory_publisher`・`checkpoint_publisher`・`ctl_command_action_server` は `console_scripts` 登録済みですが，通常は `guidance_node` から利用するライブラリであり，単体 `ros2 run` はデバッグ用途のみです．
 
-`path_publisher`・`multi_dof_joint_trajectory_publisher`・`checkpoint_publisher`・`ctl_command_action_server`は`console_scripts`登録済みだが、通常は`guidance_node`から利用するライブラリとしての位置づけで、単体`ros2 run`はデバッグ用途のみ（各ファイルの`main()`docstring参照）。
-
-[↑ 目次に戻る](#目次)
+[上に戻る](#目次)

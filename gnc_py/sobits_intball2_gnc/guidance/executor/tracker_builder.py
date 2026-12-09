@@ -119,7 +119,7 @@ def _build_static_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
         raise TrajectoryBuildError("reference_route requires replan_minco")
     from sobits_intball2_gnc.guidance.planners.minco import minco_trajectory
 
-    via_half_width = options.get("via_half_width", 0.3)
+    via_half_width = options.get("via_half_width", 0.0)
     attitude_resample_spacing_m = options.get("attitude_resample_spacing_m")
     wrench_safety_margin = options.get("wrench_safety_margin", 1.0)
     try:
@@ -156,8 +156,9 @@ def _build_static_min_snap(ctx: PlanningContext, options: Dict[str, Any]) -> Tup
     """Minimum snap (Mellinger & Kumar 2011) solved once, like ``static_minco``.
 
     The attitude is held at ``q0`` for the whole trajectory: ``face_travel``
-    is not supported (the ``min_snap`` profile uses ``attitude_reference_mode:
-    fixed``, and ``align_at_arrival`` turns to the goal attitude). Limits are
+    is not supported (selected via ``motion_profile: custom`` with
+    ``trajectory_tracking_mode: static_min_snap``; ``align_at_arrival`` turns
+    to the goal attitude). Limits are
     ``|v| <= target_speed`` and ``|a| <= max_accel`` only -- no wrench envelope.
     """
     if ctx.reference_route is not None:
@@ -234,7 +235,7 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
             target_speed=(None if freetime else ctx.target_speed),
             max_accel=(None if freetime else ctx.max_accel),
             route_waypoints=ctx.via_waypoints,
-            via_half_width=options.get("via_half_width", 0.3),
+            via_half_width=options.get("via_half_width", 0.0),
             wrench_safety_margin=options.get("wrench_safety_margin", 1.0),
             attitude_resample_spacing_m=options.get("attitude_resample_spacing_m"),
             local_replan_period=options.get(
@@ -483,7 +484,7 @@ class TrackerBuilder:
         trajectory_tracking_mode,
         forward_axis,
         face_travel,
-        minco_via_half_width=0.3,
+        minco_via_half_width=0.0,
         minco_attitude_resample_spacing_m=None,
         minco_wrench_safety_margin=1.0,
         minco_freetime=False,

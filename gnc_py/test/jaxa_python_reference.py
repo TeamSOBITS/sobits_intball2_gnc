@@ -8,7 +8,7 @@ RRT* on the inflated occupancy grid -> cubic B-spline interpolation of the RRT*
 nodes sampled into waypoints -> collision check, replanning on collision; and
 the tracking point of Eqs. (1)-(2). The paper names no separate simplification
 step: Fig. 4(b) is "the path simplified and smoothed by B-Spline interpolation".
-``trajectory_tracking/jaxa_tracking_point_tracker.py`` drives it. Design and the
+``guidance/planners/rrt_star/replan_rrt_star_tracker.py`` drives the C++ counterpart. Design and the
 values the paper does not give: docs/jaxa_baseline_gazebo_port_plan.md.
 """
 import time

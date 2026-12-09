@@ -81,7 +81,7 @@ def wrench_envelope_halfspaces(wrench_matrix, fj_max, safety_margin=1.0):
 
     Static given the fan geometry and margin -- compute once (e.g. at node
     startup) and reuse across every :class:`~sobits_intball2_gnc.guidance.
-    utils.toppra_trajectory.ToppraTrajectory` built afterwards, rather than
+    planners.toppra.toppra_trajectory.ToppraTrajectory` built afterwards, rather than
     recomputing per ``move_to`` call.
     """
     wrench_matrix = np.asarray(wrench_matrix, dtype=float)

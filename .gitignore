@@ -74,21 +74,13 @@ AGENTS.md
 CLAUDE.md
 # 論文・資料のPDFは絶対にpushしない
 *.pdf
-# docsはissue.md以外pushしない
+# docsは明示許可ファイル以外pushしない
 /docs/*
 !/docs/issue.md
 # READMEに載せる画像だけは追跡する
 !/docs/images/
 # GCOPTERヘッダ（MITライセンス）。ベンダリングせずinstall.shでclone取得する
 /gnc_cpp/third_party/
-
-# gen_*.py生成物・ビルド成果物（regenerable）
-/gnc_py/test/experiment_minco_native/minco_attitude_native
-/gnc_py/test/experiment_minco_native/compare_heuristic_vs_ego_v2_segment_time_allocator
-
-# bench_*.cppをその場でg++ビルドした実行ファイル（regenerable、ソースの.cppは除外しない）
-/gnc_py/test/experiment_minco_native/bench_*
-!/gnc_py/test/experiment_minco_native/bench_*.cpp
 
 # CSVは全て除外対象
 *.csv

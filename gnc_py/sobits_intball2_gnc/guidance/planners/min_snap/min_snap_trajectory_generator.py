@@ -17,8 +17,8 @@ k = 4 なら minimum snap（7次多項式），k = 3 なら minimum jerk（5次�
 
 sobits_intball2_gnc への組み込み: 末尾の MinSnapTrajectoryGenerator が BaseTrajectoryGenerator の
 契約を満たす（import は math と numpy だけで，ROS は不要）．移動モードとしては
-guidance/trajectory/min_snap_trajectory.py の MinSnapTrajectory が plan_segment_times と
-solve_min_snap を呼び，trajectory_tracking_mode=static_min_snap（motion_profile: min_snap）で使われる．
+guidance/planners/min_snap/min_snap_trajectory.py の MinSnapTrajectory が plan_segment_times と
+solve_min_snap を呼び，trajectory_tracking_mode=static_min_snap で使われる．
 """
 
 import math

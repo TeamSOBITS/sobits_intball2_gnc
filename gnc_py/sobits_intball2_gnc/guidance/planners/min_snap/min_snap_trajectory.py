@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimum-snap position trajectory with a fixed attitude (ROS-agnostic).
 
-``trajectory_tracking_mode="static_min_snap"`` (``motion_profile: min_snap``)
+``trajectory_tracking_mode="static_min_snap"`` (``motion_profile: custom`` with ``trajectory_tracking_mode: static_min_snap``)
 の軌道．goal を受けた時点で一度だけ解き，
 :class:`~sobits_intball2_gnc.guidance.trajectory_tracking.static_trajectory_tracker.StaticTrajectoryTracker`
 でそのまま最後まで追う（``static_minco`` と同じ形）．
