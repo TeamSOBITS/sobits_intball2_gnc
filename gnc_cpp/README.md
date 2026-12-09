@@ -1,6 +1,6 @@
 # gnc_cpp （パッケージ `sobits_intball2_gnc_cpp`）
 
-`gnc_py`（`sobits_intball2_gnc`）から呼ぶ計算部分のC++実装と、そのpybind11拡張です。ROSに依存するのは `perception/virtual_camera_node.cpp`（仮想カメラのノード）だけで、それ以外はROS非依存です。
+このパッケージは、`gnc_py`（`sobits_intball2_gnc`）から呼び出す計算部分のC++実装と、そのpybind11拡張です。ROSに依存するのは `perception/virtual_camera_node.cpp`（仮想カメラのノード）だけで、それ以外はROSに依存しません。
 
 ## 構成
 
@@ -28,10 +28,10 @@ gnc_cpp/
 
 ## Pythonから使う
 
-`python/` のバインディングが、Pythonモジュール `sobits_intball2_gnc_cpp` として公開します。`gnc_py` 側は `import sobits_intball2_gnc_cpp` で使います。公開されるものは `python/*.cpp` を見てください。
+`python/` のバインディングが、計算部分をPythonモジュール `sobits_intball2_gnc_cpp` として公開します。`gnc_py` 側は、`import sobits_intball2_gnc_cpp` で使います。何が公開されているかは、`python/*.cpp` を見てください。
 
 ## 外部由来のコード
 
-- `control/jaxa_*` は [JAXA Int-Ball2 simulator](https://github.com/jaxa/int-ball2_simulator)（Apache-2.0）の `ctl_only`・`fsm` の移植です。ROS型を外し、パラメータはコンストラクタで受けます。
-- `guidance/minco/` と `guidance/rebound/` は GCOPTER（MIT）と EGO-Planner の考え方に基づきます。GCOPTERのヘッダは `third_party/gcopter` に置きます。
+- `control/jaxa_*` は [JAXA Int-Ball2 simulator](https://github.com/jaxa/int-ball2_simulator)（Apache-2.0）の `ctl_only`・`fsm` を移植したものです。移植の際にROSの型を使わないようにし、パラメータはコンストラクタで受け取るようにしました。
+- `guidance/minco/` と `guidance/rebound/` は、GCOPTER（MIT）と EGO-Planner の考え方に基づいています。GCOPTERのヘッダは `third_party/gcopter` に置きます（`install.sh` で取得します）。
 - 出典とライセンスの一覧は、ルートの[README.md](../README.md)にあります。

@@ -1,18 +1,18 @@
 # test/manual/
 
-シミュレータを動かして手で確認するスクリプト置き場です。pytestのテストではなく、`colcon test`では実行されません。
-`gnc_bringup.launch.py` で起動したシミュレータとcontrolが必要で、`python3` で直接実行します。
+このフォルダには、シミュレータを動かして手で確認するためのスクリプトを置きます。pytestのテストではないので、`colcon test`では実行されません。
+実行するには、シミュレータと、`gnc_bringup.launch.py`（制御のノードを含む）が動いている必要があります。スクリプトは `python3` で直接実行します。
 
 ```sh
 export PYTHONPATH="/root/colcon_ws/src/sobits_intball2_gnc/gnc_py:$PYTHONPATH"
 python3 test/manual/<script>.py --help
 ```
 
-各スクリプトの目的・引数・出力は、先頭のdocstringと `--help` を見てください。ここには一覧を書きません。
+各スクリプトの目的・引数・出力は、先頭のdocstringと `--help` を見てください。このREADMEには、スクリプトの一覧は書きません。
 
 ## 目的別の入口
 
-- `move_to` の検証: `move_to_full_analysis.py`（追従誤差・ファンの飽和・指令と実現のwrenchを1回で出す）
+- `move_to` の検証: `move_to_full_analysis.py`（追従誤差、ファンの飽和、指令したwrenchと実際に出たwrenchを、1回でまとめて出す）
 - 自己位置の確認: `get_pose.py`
 - 障害物の配置: `spawn_obstacle.py`、`virtual_obstacle.py`
 - ホバー・姿勢の安定性: `measure_*`、`log_pose_drift.py`、`analyze_pose_drift.py`

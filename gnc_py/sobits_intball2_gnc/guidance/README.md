@@ -1,6 +1,6 @@
 # Guidance
 
-waypoint列から、時間の関数としての滑らかな目標軌道（位置・速度・加速度・目標姿勢）を生成し、`/gnc/move_to`アクションとしてgoal駆動で機体を動かすモジュールです。軌道はファンで出せる力・トルクの範囲（wrench envelope）に収まるように作ります: TOPP-RA（`static_toppra`、既定）またはMINCO（`static_minco`・`replan_minco`）。比較用に、速度・加速度の上限だけを考えるminimum snap（`static_min_snap`）もあります。軌道を作れないときはgoalをabortし、その場で止まります。
+Guidanceは、waypointの列から、時間の関数としての滑らかな目標軌道（位置・速度・加速度・目標姿勢）を作り、`/gnc/move_to`アクションのgoalに従って機体を動かすモジュールです。軌道は、ファンで出せる力・トルクの範囲（wrench envelope）に収まるように作ります。作り方は、TOPP-RA（`static_toppra`、既定）か、MINCO（`static_minco`・`replan_minco`）です。比較用に、速度・加速度の上限だけを考えるminimum snap（`static_min_snap`）もあります。軌道を作れないときは、goalをabortして、その場で止まります。
 
 ## 目次
 
@@ -32,7 +32,7 @@ guidance/
 └── utils/                 # 数学の小道具
 ```
 
-cancel後の制動プロファイルは`guidance/`の外、`common/utils/stopping_profile.py`（ROS非依存、JAXA `ctl_only`の`stoppingProfile()`の移植）にある。将来Control側からも使うため共通の場所に置いている。
+cancelしたあとの制動のプロファイルは、`guidance/`の外の`common/utils/stopping_profile.py`にあります（ROSに依存しない。JAXA `ctl_only`の`stoppingProfile()`を移植したもの）。将来はControl側からも使うので、共通の場所に置いています。
 
 [↑ 目次に戻る](#目次)
 
@@ -43,7 +43,7 @@ cancel後の制動プロファイルは`guidance/`の外、`common/utils/stoppin
 
 ### 1. 起動
 
-2つを別々に起動します。起動前に`ros2 node list`で、既に動いているノードがないか確認してください（多重起動すると機体が暴れます）。
+2つのlaunchを別々に起動します。起動する前に、`ros2 node list`で、すでに動いているノードがないかを確かめてください（同じノードを重ねて起動すると、機体が暴れます）。
 
 ```sh
 ros2 launch sobits_intball2_gnc gnc_bringup.launch.py   # 制御・TF・機体モデル・RViz・名前付き地点のTF配信
@@ -52,23 +52,23 @@ ros2 launch sobits_intball2_gnc guidance.launch.py      # guidance_node（gnc_pa
 
 ### 2. goalを送る
 
-名前付き地点（`maps/iss_location.yaml`のTFフレーム名、例: `nav_entry`・`inspection_entry_1`・`above_dock_2`）を指定します。
+行き先には、名前の付いた地点（`maps/iss_location.yaml`のTFフレーム名。例: `nav_entry`・`inspection_entry_1`・`above_dock_2`）を指定します。
 
 ```sh
 ros2 run sobits_intball2_gnc move_to_client nav_entry
 ```
 
-その地点の位置・姿勢をTFで解決してgoalを送り、完了まで`time_to_go`・`pose_to_go`を表示します。`pose_to_go`は計画上の残りで、実際に着いたかどうかは分かりません（次の「3. 結果を確かめる」で確認します）。
+`move_to_client`は、その地点の位置・姿勢をTFから求めてgoalを送り、完了するまで`time_to_go`と`pose_to_go`を表示します。`pose_to_go`は計画の上での残りなので、実際に着いたかどうかは分かりません（次の「3. 結果を確かめる」で確かめます）。
 
-今いる位置からの相対移動（機体座標系、intball2_commonの`move_relative`と同じ引数）は`move_relative_client`で送ります。移動量は`-x -y -z`[m]、回転は`-r -p -w`（roll/pitch/yaw）[deg]:
+今いる位置から相対的に移動させるには、`move_relative_client`でgoalを送ります（機体座標系。引数はintball2_commonの`move_relative`と同じ）。移動量は`-x`・`-y`・`-z`[m]、回転は`-r`・`-p`・`-w`（ロール・ピッチ・ヨー）[deg]で指定します。
 
 ```sh
 ros2 run sobits_intball2_gnc move_relative_client -x 0.3 -w 90
 ```
 
-goalを受けた時点のTFの位置・姿勢を基準に絶対のgoalへ変換します。簡単なテレオペ用なので、move_toの設定（姿勢モード・追従モード・経由地・障害物回避など）に関係なく、開始時の姿勢のまま直進し、着いてから回転します（`static_toppra`固定）。移動量が`guidance.relative_move_max_distance`を超えるgoalは拒否します。障害物回避はしないので、壁との距離は操作者が確認してください。
+Guidanceは、goalを受け取った時点のTFの位置・姿勢を基準にして、相対のgoalを絶対のgoalに変換します。簡単なテレオペのための機能なので、move_toの設定（姿勢のモード・追従のモード・経由地・障害物回避など）に関係なく、開始時の姿勢のまま直進し、着いてから回転します（`static_toppra`に固定）。移動量が`guidance.relative_move_max_distance`を超えるgoalは拒否します。障害物は避けないので、壁との距離は操作者が確かめてください。
 
-任意の座標へ送る場合は標準の`ros2 action`を使います:
+任意の座標へ送るには、標準の`ros2 action`を使います。
 
 ```sh
 ros2 action send_goal /gnc/move_to ib2_msgs/action/CtlCommand \
@@ -78,7 +78,7 @@ ros2 action send_goal /gnc/move_to ib2_msgs/action/CtlCommand \
     type: {type: 40}}" --feedback
 ```
 
-`--feedback`付きで`Ctrl-C`するとgoalがキャンセルされます。結果（canceled）はすぐ返り、そのあとGuidanceが現在の速度・角速度から止まれる地点を計算して減速し、止まった地点で静止保持します（下の「実行の流れ」4）。制動中に送ったgoalは拒否されます。
+`--feedback`を付けて実行中に`Ctrl-C`を押すと、goalがキャンセルされます。結果（canceled）はすぐに返ります。そのあとGuidanceは、今の速度・角速度から止まれる地点を計算して減速し、止まった地点で静止を保ちます（下の「実行の流れ」の4）。制動中に送ったgoalは拒否されます。
 
 ### 3. 結果を確かめる
 
@@ -88,14 +88,14 @@ python3 gnc_py/test/manual/move_to_full_analysis.py nav_entry   # goalを送り�
 python3 gnc_py/test/manual/move_to_cancel_brake_test.py inspection_entry_2   # 途中でcancelし、止まり方（行き過ぎ・戻り・静定時間）を表示
 ```
 
-`move_to_full_analysis.py`は`move_to_client`の代わりにgoalを送り、走行中の記録からレポートとCSVを出します（詳細: `gnc_py/test/manual/README.md`）。
+`move_to_full_analysis.py`は、`move_to_client`の代わりにgoalを送り、走行中の記録からレポートとCSVを出します（詳しくは`gnc_py/test/manual/README.md`）。
 
 [↑ 目次に戻る](#目次)
 
 <a id="common-settings"></a>
 ## よく使う設定
 
-通常は`guidance.motion_profile`だけを設定します。値は次に送るgoalから効き、走行中のgoalには影響しません。
+普段は`guidance.motion_profile`だけを設定します。設定した値は次に送るgoalから効き、走行中のgoalには影響しません。
 
 | profile | 用途 | goalごとの実効設定 |
 |---|---|---|
@@ -108,29 +108,30 @@ python3 gnc_py/test/manual/move_to_cancel_brake_test.py inspection_entry_2   # �
 ros2 param set /guidance_node guidance.motion_profile avoidance
 ```
 
-`jaxa_rrt` の RRT*・B スプライン補間・衝突確認・追従点は `gnc_cpp/src/guidance/jaxa/local_planner.cpp` で計算します。再試行を含む計画は1つの地図 snapshot を読み、計算中は GIL を解放して depth 更新と setpoint の処理を進めます。Python 版は `gnc_py/test/jaxa_python_reference.py` に比較用として残しています。
+`jaxa_rrt` の RRT*・B スプライン補間・衝突確認・追従点は、`gnc_cpp/src/guidance/jaxa/local_planner.cpp` で計算します。再試行を含む計画では、地図の snapshot を1つだけ読み、計算している間は GIL を解放して、depth の更新と setpoint の処理を進めます。Python 版は、比較用として `gnc_py/test/jaxa_python_reference.py` に残しています。
 
-`jaxa_baseline`は両手法とも JAXA 制御器（`jaxa_control_node`）で比べる前提です。速度を変えるときは`jaxa_lookahead_m`だけを`ros2 param set`します（0.15 m/s 相当は 0.27、0.20 m/s 相当は 0.36）。計画に失敗するとgoalを`planning_failed`で終えます。
+`jaxa_baseline`は、両方の手法を JAXA の制御器（`jaxa_control_node`）で比べることを前提にしています。速度を変えるときは、`jaxa_lookahead_m`だけを`ros2 param set`で変えます（0.15 m/s に相当するのは 0.27、0.20 m/s に相当するのは 0.36）。計画に失敗すると、goalを`planning_failed`で終えます。
 
-`avoidance`には、起動時に`guidance.obstacle_source: depth`または`boxes`を設定する必要があります。`depth`では新鮮な深度フレームをまだ受け取っていない場合、goalをabortします。回避なしで移動するよう自動的に切り替わることはありません。
+`avoidance`を使うには、起動時に`guidance.obstacle_source`を`depth`か`boxes`にしておく必要があります。`depth`のときに新しい深度のフレームをまだ受け取っていなければ、goalをabortします。障害物を避けない移動に、自動で切り替わることはありません。
 
+<a id="execution-flow"></a>
 ## 実行の流れ（`GuidanceExecutor.execute()`）
 
-経由点がなく並進が1cm未満のgoal（その場での回転）は、1・2を飛ばして3だけ行う（長さ0の経路はTOPP-RAで扱えないため）。
+経由点がなく、並進が1cm未満のgoal（その場での回転）では、1と2を飛ばして3だけを行う（長さ0の経路はTOPP-RAで扱えないため）。
 
-1. **出発前の姿勢合わせ**（`pre_align`、`attitude_reference_mode=face_travel`のとき）: 最初の進行方向へ向きを合わせる。`/gnc/checkpoints`で静止保持、最大`align_timeout`秒
-2. **軌道の追従**: `/gnc/trajectory_setpoint`へ参照を出す。方式は`motion_profile`で決まる
-   - `static_toppra`: 力・トルクの制約付きで一度だけ計画した軌道（TOPP-RA）
+1. **出発前の姿勢合わせ**（`pre_align`、`attitude_reference_mode=face_travel`のとき）: 最初の進行方向へ向きを合わせる。その間は`/gnc/checkpoints`で静止を保つ。最長`align_timeout`秒
+2. **軌道の追従**: `/gnc/trajectory_setpoint`へ目標を出す。方式は`motion_profile`で決まる
+   - `static_toppra`: 力・トルクの制約を付けて、一度だけ計画した軌道（TOPP-RA）
    - `static_minco`: MINCOで一度だけ計画した軌道
-   - `static_min_snap`: minimum snap（Mellinger & Kumar 2011）で一度だけ計画した軌道。区間時間を区間の長さに比例して決め、比を最適化し（`min_snap_optimize_segment_times`）、速度`target_speed`・加速度（`trajectory_controller.max_force`の最小値÷質量）のどちらかが上限ちょうどになるよう全体を伸び縮みさせる。wrench envelope（トルクを含む）は考えない。移動中の姿勢は出発時のまま（`face_travel`は無視）
-   - `replan_minco`: ゴールまでのglobal軌道を一度だけ作り、そこから先読み距離先までのlocal軌道を1秒ごとに作り直す（EGO-Planner v2と同じ構成）。最初のglobal軌道を作れなければ`static_toppra`で作り直す
-   - `jaxa_rrt`: JAXA手法ベースライン。RRT*→Bスプライン補間の経路を作り、論文の追従点（`v_des = a_des = 0`）を出す。残りの経路が衝突したら別スレッドで再計画し、終わるまで古い経路を追う。時間で決まる軌道がないので、追従点がゴールに達してから下の位置の収束を待つ
-   - 軌道を作れないとき（TOPP-RA・MINCOが解けない、wrench envelope・質量・慣性・`max_angular_rate`が未設定）はgoalを`TERMINATE_ABORTED`で返し、下の4と同じ制動で止まる
-   - 計画時間が過ぎても、位置誤差が`align_pos_tolerance_m`以下に`align_pos_settle_time`秒続くまで待つ（最大`align_pos_timeout`秒）
-3. **到着時の姿勢合わせ**（`align_at_arrival`）: 目標姿勢へ合わせる。`/gnc/checkpoints`で静止保持、最大`align_timeout`秒
-4. **cancelされたとき・軌道を作れなかったとき**（`GuidanceExecutor.brake()`）: 結果を返したあと別スレッドで実行する。JAXA `ctl_only`と同じく、先に回転を止め（その間の並進は等速）、次に並進を一定の減速度で止める軌道を`/gnc/trajectory_setpoint`へ出す。減速度はファン1基あたり`wrench_envelope_safety_margin`倍までの推力で出せる値で、さらに各軸`hover_control.max_force`以下に抑える。軌道を最後まで出し、停止点から`stopping.tolerance_pos`・`stopping.tolerance_att`以内に`stopping.duration_goal`秒いたら（最大は軌道時間＋`stopping.wait_cancel`秒）、停止点を`/gnc/checkpoints`で静止保持にする。停止距離は速度の2乗に比例する（0.5 m/sから3〜6 m）。
+   - `static_min_snap`: minimum snap（Mellinger & Kumar 2011）で一度だけ計画した軌道。区間の時間は、まず区間の長さに比例させて決め、その比を最適化する（`min_snap_optimize_segment_times`）。そのうえで、速度（`target_speed`）か加速度（`trajectory_controller.max_force`の最小値÷質量）のどちらかがちょうど上限になるように、全体を伸び縮みさせる。wrench envelope（トルクを含む）は考えない。移動中の姿勢は、出発したときのまま（`face_travel`は無視する）
+   - `replan_minco`: ゴールまでのglobalの軌道を一度だけ作り、そこから先読み距離だけ先までのlocalの軌道を、1秒ごとに作り直す（EGO-Planner v2と同じ構成）。最初のglobalの軌道を作れなければ、`static_toppra`で作り直す
+   - `jaxa_rrt`: JAXAの手法のベースライン。RRT*→Bスプライン補間で経路を作り、論文の追従点（`v_des = a_des = 0`）を出す。残りの経路が衝突するようになったら、別のスレッドで計画し直し、それが終わるまでは古い経路を追う。時間で決まる軌道がないので、追従点がゴールに着いてから、下の位置の収束を待つ
+   - 軌道を作れないとき（TOPP-RA・MINCOが解けない、wrench envelope・質量・慣性・`max_angular_rate`が設定されていない）は、goalを`TERMINATE_ABORTED`で返し、下の4と同じ制動で止まる
+   - 計画した時間が過ぎても、位置の誤差が`align_pos_tolerance_m`以下の状態が`align_pos_settle_time`秒続くまで待つ（最長`align_pos_timeout`秒）
+3. **到着時の姿勢合わせ**（`align_at_arrival`）: 目標の姿勢へ合わせる。その間は`/gnc/checkpoints`で静止を保つ。最長`align_timeout`秒
+4. **cancelされたとき・軌道を作れなかったとき**（`GuidanceExecutor.brake()`）: 結果を返したあと、別のスレッドで実行する。JAXA `ctl_only`と同じく、先に回転を止め（その間、並進は等速のまま）、次に並進を一定の減速度で止める軌道を、`/gnc/trajectory_setpoint`へ出す。減速度は、ファン1基あたり`wrench_envelope_safety_margin`倍までの推力で出せる値とし、さらに各軸で`hover_control.max_force`以下に抑える。軌道を最後まで出したあと、停止点から`stopping.tolerance_pos`・`stopping.tolerance_att`以内に`stopping.duration_goal`秒いたら（最長で、軌道の時間＋`stopping.wait_cancel`秒）、停止点を`/gnc/checkpoints`で保持する。停止距離は速度の2乗に比例する（0.5 m/sからだと3〜6 m）。
 
-`CtlCommand.action`にはオプションを渡すフィールドが無いため、goalごとの設定はすべてROSパラメータで渡す。
+`CtlCommand.action`にはオプションを渡すフィールドがないので、goalごとの設定は、すべてROSパラメータで渡す。
 
 [↑ 目次に戻る](#目次)
 
@@ -162,14 +163,14 @@ ros2 param set /guidance_node guidance.motion_profile avoidance
 |---|---|---|
 | `/gnc/move_to` | `ib2_msgs/action/CtlCommand` | 目標姿勢へのgoal駆動move-to（`GuidanceExecutor`が実行）。`MOVE_TO_ABSOLUTE_TARGET`（`iss_body`）と`MOVE_TO_RELATIVE_TARGET`（`body`）を受ける |
 
-`path_publisher`（`/gnc/trajectory_path`、`nav_msgs/Path`）は`console_scripts`登録済みの単体デバッグ用ラッパのみで、`guidance_node`本体からは配線されていない。
+`path_publisher`（`/gnc/trajectory_path`、`nav_msgs/Path`）は、`console_scripts`に登録した単体のデバッグ用のラッパで、`guidance_node`本体にはつながっていない。
 
 [↑ 目次に戻る](#目次)
 
 <a id="parameters"></a>
 ## パラメータ一覧（参照用）
 
-普段は[よく使う設定](#common-settings)だけで足ります。
+普段は、[よく使う設定](#common-settings)だけで足ります。
 
 ### goalごとの設定（参照用）
 
@@ -210,18 +211,18 @@ ros2 param set /guidance_node guidance.motion_profile avoidance
 
 ### minimum snap（`static_min_snap`）
 
-`min_snap` profileが両方とも既定値に設定します。profileを選んだ後に`ros2 param set`すると、その値が優先されます。
+`min_snap` profileを選ぶと、この2つの両方に既定値が設定されます。profileを選んだあとに`ros2 param set`すると、その値が優先されます。
 
 | パラメータ名 | 役割 | デフォルト値 |
 |---|---|---|
 | `guidance.min_snap_order` | 2乗積分を最小にする微分の階数。`4` = snap（論文）、`3` = jerk、`2` = 加速度（`2`は端点で加速度が0にならず、止まり際の指令が段差になる）。`2`〜`4`以外は拒否 | `4` |
 | `guidance.min_snap_optimize_segment_times` | 合計時間を変えずに区間時間の比を最適化する（論文V-C (14)）。経由点がない（1区間）ときは効果なし | `true` |
 
-制限: wrench envelopeを考えないので`fast`（TOPP-RA）より安全側ではない。経由点（`guidance.via_waypoints`）がないと直線1区間になる。相対移動のgoalは`static_toppra`になる。
+制限: wrench envelopeを考えないので、`fast`（TOPP-RA）ほど安全側ではない。経由点（`guidance.via_waypoints`）がないと、直線の1区間になる。相対移動のgoalは、`static_toppra`になる。
 
 ### JAXA手法（`jaxa_rrt`）
 
-`jaxa_baseline` profileが`jaxa_rrt_bounds`以外をまとめて設定する。局所経路はOMPL `RRTstar`→`partialShortcutPath`→`smoothBSpline`（OMPLの既定値）で作り、最終経路を半ボクセル刻みで確認して衝突ならやり直す。論文に値がないものはOMPLの既定値を使う。
+`jaxa_baseline` profileは、`jaxa_rrt_bounds`以外をまとめて設定する。局所経路は、OMPLの`RRTstar`→`partialShortcutPath`→`smoothBSpline`（OMPLの既定値）で作る。最終的な経路を半ボクセルの刻みで確かめ、衝突していればやり直す。論文に値がないものは、OMPLの既定値を使う。
 
 | パラメータ名 | 役割 | デフォルト値 |
 |---|---|---|
@@ -293,11 +294,11 @@ ros2 param set /guidance_node guidance.motion_profile avoidance
 | `thrust_allocator.*` | ファンの配置・推力上限（`kj`・`fj_max`・`cg`・`fan_positions`・`fan_vectors`など）。wrenchの範囲の算出と、cancel後の制動の最大減速度の算出に使う | `gnc_params.yaml`の`thrust_allocator`セクション |
 | `hover_control.max_force` | Control側の出力の各軸上限[N]。cancel後の制動の減速度をこれ以下に抑える | `0.1` |
 
-`gnc_cpp`の`wrench_envelope.hpp`（MINCO）の質量・慣性はC++の定数（3.216 kg・0.0136 kg·m²）で、上の`trajectory_controller.*`の影響は受けない。
+`gnc_cpp`の`wrench_envelope.hpp`（MINCO）の質量・慣性はC++の定数（3.216 kg・0.0136 kg·m²）なので、上の`trajectory_controller.*`の影響は受けない。
 
 
 ### その他のROS I/Oラッパ
 
-`path_publisher`・`multi_dof_joint_trajectory_publisher`・`checkpoint_publisher`・`ctl_command_action_server`は`console_scripts`登録済みだが、通常は`guidance_node`から利用するライブラリとしての位置づけで、単体`ros2 run`はデバッグ用途のみ（各ファイルの`main()`docstring参照）。
+`path_publisher`・`multi_dof_joint_trajectory_publisher`・`checkpoint_publisher`・`ctl_command_action_server`は、`console_scripts`に登録してあるが、普段は`guidance_node`が使うライブラリという位置づけである。単体で`ros2 run`するのは、デバッグのときだけ（各ファイルの`main()`のdocstringを参照）。
 
 [↑ 目次に戻る](#目次)
