@@ -12,7 +12,7 @@ from sobits_intball2_gnc.control.utils.quat_math import (
     rotvec_rates_to_body_rates,
 )
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.trajectory.toppra_trajectory import ToppraTrajectory
+from sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory import ToppraTrajectory
 from sobits_intball2_gnc.guidance.trajectory_tracking.static_trajectory_tracker import (
     StaticTrajectoryTracker,
 )
@@ -109,7 +109,7 @@ def test_toppra_sample_body_angular_matches_sampled_quaternion():
 
 def test_minco_sample_body_angular_matches_sampled_quaternion():
     pytest.importorskip("sobits_intball2_gnc_cpp")
-    from sobits_intball2_gnc.guidance.trajectory.minco_trajectory import MincoTrajectory
+    from sobits_intball2_gnc.guidance.planners.minco.minco_trajectory import MincoTrajectory
 
     traj = MincoTrajectory(TURNING_ROUTE, IDENTITY_QUAT.copy())
     omega_err, omega_dot_err, omega_peak, omega_dot_peak = _errors_vs_sampled_quat(traj)

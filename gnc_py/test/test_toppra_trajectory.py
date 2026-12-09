@@ -15,14 +15,14 @@ from sobits_intball2_gnc.guidance.utils.attitude_reference import (
     IDENTITY_QUAT,
     compute_q_des,
 )
-from sobits_intball2_gnc.guidance.trajectory.toppra_trajectory import (
+from sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory import (
     ToppraTrajectory,
     TrajectoryInfeasibleError,
     _SAMPLES_PER_SEGMENT,
     _WRENCH_DOF,
     _dense_travel_rotvecs,
 )
-from sobits_intball2_gnc.guidance.trajectory.generation.hermite_spline_trajectory_generator import (
+from sobits_intball2_gnc.guidance.planners.toppra.hermite_spline_trajectory_generator import (
     HermiteSplineTrajectoryGenerator,
 )
 from sobits_intball2_gnc.guidance.utils.polynomial import evaluate_vector
@@ -221,7 +221,7 @@ def test_raises_when_toppra_reports_infeasible(monkeypatch):
     # that trigger it -- TOPP-RA can generally always find *some* feasible
     # (if very slow) time-parameterization for a well-posed path, so genuine
     # infeasibility is not a reliable thing to provoke with plain inputs.
-    import sobits_intball2_gnc.guidance.trajectory.toppra_trajectory as mod
+    import sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory as mod
 
     monkeypatch.setattr(
         mod.algo.TOPPRA, "compute_trajectory", lambda self, *a, **kw: None

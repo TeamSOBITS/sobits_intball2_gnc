@@ -43,7 +43,7 @@ from sobits_intball2_gnc.guidance.guidance_params import (
     declare_guidance_params,
     goal_motion_profile,
 )
-from sobits_intball2_gnc.guidance.local_planner.obstacle_map import ObstacleMap
+from sobits_intball2_gnc.guidance.search.obstacle_map import ObstacleMap
 from sobits_intball2_gnc.guidance.ros.checkpoint_publisher import CheckpointPublisher
 from sobits_intball2_gnc.guidance.ros.ctl_command_action_server import (
     TERMINATE_ABORTED,
@@ -60,7 +60,7 @@ from sobits_intball2_gnc.guidance.ros.depth_image_subscriber import DepthImageSu
 from sobits_intball2_gnc.guidance.ros.path_publisher import PathPublisher
 from sobits_intball2_gnc.guidance.ros.point_marker_publisher import PointMarkerPublisher
 from sobits_intball2_gnc.guidance.ros.speed_path_publisher import SpeedPathPublisher
-from sobits_intball2_gnc.guidance.trajectory.min_snap_trajectory import MIN_SNAP_ORDERS
+from sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory import MIN_SNAP_ORDERS
 from sobits_intball2_gnc.guidance.executor.tracker_builder import (
     TRAJECTORY_TRACKING_MODES,
 )

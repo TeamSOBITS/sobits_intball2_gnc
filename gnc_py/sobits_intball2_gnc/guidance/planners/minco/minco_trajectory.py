@@ -7,7 +7,7 @@ Phase 1（``docs/archive/achieved/2026-08-30_minco_attitude_torque_status_and_ne
 叩く（Phase 2でIPC呼び出しに差し替える際、この呼び出し部分だけを局所変更
 すれば済むようにするための設計、同docの「開発の2段階」節参照）。
 
-:class:`~sobits_intball2_gnc.guidance.trajectory.toppra_trajectory.
+:class:`~sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory.
 ToppraTrajectory` と同じ ``sample(t) -> (p, v, a, q)`` 契約で返す
 （同docの「MINCOも同じ型を踏襲する」節）。位置だけでなく姿勢もMINCOの
 最適化対象に含める6-DOF軌道であり、``replan_minco`` のglobal/local両方で使う。

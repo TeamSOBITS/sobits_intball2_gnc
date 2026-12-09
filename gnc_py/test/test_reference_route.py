@@ -8,7 +8,7 @@ from sobits_intball2_gnc.guidance.search.reference_route import (
     plan_reference_route,
     route_is_free,
 )
-from sobits_intball2_gnc.guidance.trajectory.reference_polynomial import MinJerkReference
+from sobits_intball2_gnc.guidance.planners.minco.reference_polynomial import MinJerkReference
 
 core = pytest.importorskip("sobits_intball2_gnc_cpp")
 

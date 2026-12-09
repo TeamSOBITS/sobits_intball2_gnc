@@ -18,7 +18,7 @@ from the measured pose) to a look-ahead point on the global. That local *is*
 the tracked trajectory -- the closed-form quintic Hermite connector layer v2
 has is dropped entirely. How the global and each local are built (look-ahead
 target, face travel two-solve, multi-piece seeds, obstacle rebound) lives in
-:class:`~sobits_intball2_gnc.guidance.local_planner.minco_local_planner.
+:class:`~sobits_intball2_gnc.guidance.planners.minco.minco_local_planner.
 MincoLocalPlanner` (EGO-Planner v2 ``planner_manager``); this class is the
 ``ego_replan_fsm`` side: when to replan, collision checks, emergency stop.
 
@@ -77,8 +77,8 @@ import numpy as np
 
 from sobits_intball2_gnc.control.utils.quat_math import quat_conj, quat_log, quat_mul, quat_rotate
 from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_usage
-from sobits_intball2_gnc.guidance.local_planner.minco_local_planner import MincoLocalPlanner
-from sobits_intball2_gnc.guidance.trajectory.minco_trajectory import MincoInfeasibleError
+from sobits_intball2_gnc.guidance.planners.minco.minco_local_planner import MincoLocalPlanner
+from sobits_intball2_gnc.guidance.planners.minco.minco_trajectory import MincoInfeasibleError
 
 DEFAULT_LOCAL_REPLAN_PERIOD_S = 1.0
 DEFAULT_PLANNING_HORIZON_M = 2.0

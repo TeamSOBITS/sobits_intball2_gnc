@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from sobits_intball2_gnc.guidance.trajectory.min_snap_trajectory import (
+from sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory import (
     MinSnapInfeasibleError,
     MinSnapTrajectory,
 )
@@ -59,7 +59,7 @@ def test_respects_the_limits_and_reaches_one(order, optimize):
 
 
 def test_optimizing_segment_times_keeps_the_ratio_free_but_lowers_snap_cost():
-    from sobits_intball2_gnc.guidance.trajectory.generation.min_snap_trajectory_generator import (
+    from sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory_generator import (
         solve_min_snap,
     )
     plain = MinSnapTrajectory(WAYPOINTS, Q0, V_MAX, A_MAX, optimize_segment_times=False)

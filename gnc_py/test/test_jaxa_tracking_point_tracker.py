@@ -3,8 +3,8 @@ import numpy as np
 import pytest
 
 from sobits_intball2_gnc.control.utils.quat_math import geodesic_angle, quat_rotate
-from sobits_intball2_gnc.guidance.local_planner.jaxa_rrt_local_planner import JaxaPlannerConfig
-from sobits_intball2_gnc.guidance.trajectory_tracking import jaxa_tracking_point_tracker as jt
+from sobits_intball2_gnc.guidance.planners.rrt_star.jaxa_rrt_local_planner import JaxaPlannerConfig
+from sobits_intball2_gnc.guidance.planners.rrt_star import jaxa_tracking_point_tracker as jt
 from test_jaxa_rrt_local_planner import BOUNDS, make_grid
 
 GOAL = np.array([3.5, 0.0, 0.0])

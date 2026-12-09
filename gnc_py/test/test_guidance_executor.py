@@ -959,7 +959,7 @@ def test_execute_replan_minco_mode_passes_via_waypoints_to_the_tracker(monkeypat
     Trajectory (covered by
     test_execute_via_waypoints_routes_the_planned_curve_through_the_relay_points)."""
     pytest.importorskip("sobits_intball2_gnc_cpp")
-    import sobits_intball2_gnc.guidance.executor.tracker_builder as ge_module
+    import sobits_intball2_gnc.guidance.planners.minco.replan_minco_tracker as ge_module
 
     captured = {}
     real_tracker_cls = ge_module.ReplanMincoTracker
@@ -989,7 +989,7 @@ def test_execute_replan_minco_mode_passes_via_waypoints_to_the_tracker(monkeypat
 
 def test_execute_replan_minco_mode_passes_local_replan_params_to_the_tracker(monkeypatch):
     pytest.importorskip("sobits_intball2_gnc_cpp")
-    import sobits_intball2_gnc.guidance.executor.tracker_builder as ge_module
+    import sobits_intball2_gnc.guidance.planners.minco.replan_minco_tracker as ge_module
 
     captured = {}
     real_tracker_cls = ge_module.ReplanMincoTracker
@@ -1021,7 +1021,7 @@ def test_execute_replan_minco_mode_passes_local_replan_params_to_the_tracker(mon
 def test_execute_replan_minco_mode_passes_face_travel_speed_cap_and_async_to_the_tracker(
         monkeypatch):
     pytest.importorskip("sobits_intball2_gnc_cpp")
-    import sobits_intball2_gnc.guidance.executor.tracker_builder as ge_module
+    import sobits_intball2_gnc.guidance.planners.minco.replan_minco_tracker as ge_module
 
     captured = []
     real_tracker_cls = ge_module.ReplanMincoTracker
@@ -1062,7 +1062,7 @@ def test_execute_replan_minco_with_production_settings_faces_travel_under_speed_
     pytest.importorskip("sobits_intball2_gnc_cpp")
     import threading
 
-    import sobits_intball2_gnc.guidance.trajectory_tracking.replan_minco_tracker as tracker_module
+    import sobits_intball2_gnc.guidance.planners.minco.replan_minco_tracker as tracker_module
 
     class ZeroSimTimeSolveThread(threading.Thread):
         # A real solve's wall time maps to an arbitrary amount of this fake clock.
@@ -1220,15 +1220,12 @@ def test_execute_static_mode_fails_planning_without_toppra_constraints(missing):
 
 
 def test_execute_static_mode_fails_planning_when_toppra_is_infeasible(monkeypatch):
-    from sobits_intball2_gnc.guidance.trajectory.toppra_trajectory import (
-        TrajectoryInfeasibleError,
-    )
-    from sobits_intball2_gnc.guidance.executor import tracker_builder
+    from sobits_intball2_gnc.guidance.planners.toppra import toppra_trajectory
 
     def infeasible(*_a, **_k):
-        raise TrajectoryInfeasibleError("test")
+        raise toppra_trajectory.TrajectoryInfeasibleError("test")
 
-    monkeypatch.setattr(tracker_builder, "ToppraTrajectory", infeasible)
+    monkeypatch.setattr(toppra_trajectory, "ToppraTrajectory", infeasible)
     logger = FakeLogger()
     executor = _make_executor(
         FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
@@ -1272,15 +1269,12 @@ def test_execute_static_minco_with_production_settings_pins_via_and_faces_travel
 
 
 def test_execute_static_minco_mode_fails_planning_when_infeasible(monkeypatch):
-    from sobits_intball2_gnc.guidance.trajectory.minco_trajectory import (
-        MincoInfeasibleError,
-    )
-    from sobits_intball2_gnc.guidance.executor import tracker_builder
+    from sobits_intball2_gnc.guidance.planners.minco import minco_trajectory
 
     def infeasible(*_a, **_k):
-        raise MincoInfeasibleError("test")
+        raise minco_trajectory.MincoInfeasibleError("test")
 
-    monkeypatch.setattr(tracker_builder, "MincoTrajectory", infeasible)
+    monkeypatch.setattr(minco_trajectory, "MincoTrajectory", infeasible)
     logger = FakeLogger()
     executor = _make_executor(
         FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
@@ -1350,15 +1344,15 @@ def test_execute_static_min_snap_fails_planning_on_coincident_waypoints():
 
 
 def test_execute_static_min_snap_forwards_order_and_time_optimization(monkeypatch):
-    from sobits_intball2_gnc.guidance.executor import tracker_builder
+    from sobits_intball2_gnc.guidance.planners.min_snap import min_snap_trajectory
 
     seen = {}
 
     def fake(*_a, **kwargs):
         seen.update(kwargs)
-        raise tracker_builder.MinSnapInfeasibleError("stop here")
+        raise min_snap_trajectory.MinSnapInfeasibleError("stop here")
 
-    monkeypatch.setattr(tracker_builder, "MinSnapTrajectory", fake)
+    monkeypatch.setattr(min_snap_trajectory, "MinSnapTrajectory", fake)
     executor = _make_executor(
         FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
         FakeCheckpointPublisher(), *_make_clock(), FakeLogger(), target_speed=0.4,

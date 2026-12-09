@@ -89,7 +89,7 @@ from sobits_intball2_gnc.control.utils.quat_math import (
     rotvec_rates_to_body_rates,
     unwrap_rotvec,
 )
-from sobits_intball2_gnc.guidance.trajectory.generation.hermite_spline_trajectory_generator import (
+from sobits_intball2_gnc.guidance.planners.toppra.hermite_spline_trajectory_generator import (
     HermiteSplineTrajectoryGenerator,
 )
 from sobits_intball2_gnc.guidance.utils.attitude_reference import compute_q_des

@@ -36,7 +36,7 @@ from sobits_intball2_gnc.guidance.search.reference_route import (
     plan_reference_route,
     route_is_free,
 )
-from sobits_intball2_gnc.guidance.trajectory_tracking.replan_minco_tracker import (
+from sobits_intball2_gnc.guidance.planners.minco.replan_minco_tracker import (
     DEFAULT_LOCAL_REPLAN_PERIOD_S,
     DEFAULT_PLANNING_HORIZON_M,
 )

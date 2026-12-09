@@ -6,9 +6,9 @@ polynomial coefficients (``docs/minimum_snap/min_snap_interface_contract.md`` 2 
 ``coeffs`` layout). Package-ized
 per ``docs/arch/architecture_guidelines.md`` 2 節: a min-snap solver (Mellinger &
 Kumar 2011,
-:mod:`sobits_intball2_gnc.guidance.trajectory.generation.min_snap_trajectory_generator`,
+:mod:`sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory_generator`,
 used by ``static_min_snap`` through
-:mod:`sobits_intball2_gnc.guidance.trajectory.min_snap_trajectory`) and a
+:mod:`sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory`) and a
 Hermite spline (the path shape ``ToppraTrajectory`` re-times) are the two
 implementations.
 

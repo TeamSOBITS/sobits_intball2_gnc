@@ -6,7 +6,7 @@ import pytest
 
 sobits_intball2_gnc_cpp = pytest.importorskip("sobits_intball2_gnc_cpp")
 
-from sobits_intball2_gnc.guidance.local_planner.obstacle_map import ObstacleMap
+from sobits_intball2_gnc.guidance.search.obstacle_map import ObstacleMap
 
 MAP = os.path.join(os.path.dirname(__file__), "..", "maps", "jem_octomap.bt")
 DEPTH_PARAMS = dict(p_hit=0.65, p_miss=0.35, p_min=0.12, p_max=0.90, p_occ=0.80,
@@ -82,7 +82,7 @@ def test_box_mode_unchanged():
 def test_first_local_through_a_depth_seen_obstacle_is_safe_or_held(renderer):
     """A depth-only front face must never be flown through at the first local."""
     from scipy.spatial.transform import Rotation
-    from sobits_intball2_gnc.guidance.trajectory_tracking.replan_minco_tracker import (
+    from sobits_intball2_gnc.guidance.planners.minco.replan_minco_tracker import (
         ReplanMincoTracker,
     )
 

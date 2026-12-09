@@ -9,10 +9,10 @@ import pytest
 pytest.importorskip("sobits_intball2_gnc_cpp")
 
 from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
-from sobits_intball2_gnc.guidance.trajectory.minco_trajectory import (
+from sobits_intball2_gnc.guidance.planners.minco.minco_trajectory import (
     MincoInfeasibleError,
 )
-from sobits_intball2_gnc.guidance.trajectory_tracking.replan_minco_tracker import (
+from sobits_intball2_gnc.guidance.planners.minco.replan_minco_tracker import (
     ReplanMincoTracker,
 )
 
@@ -794,7 +794,7 @@ def test_failed_local_retries_straight_then_random_seed(monkeypatch):
 
 def _reference_route_planner(route, **kwargs):
     import sobits_intball2_gnc_cpp as core
-    from sobits_intball2_gnc.guidance.local_planner.minco_local_planner import MincoLocalPlanner
+    from sobits_intball2_gnc.guidance.planners.minco.minco_local_planner import MincoLocalPlanner
     return MincoLocalPlanner(
         route[0], np.zeros(3), route[-1], Q0, None, None, kwargs.pop("route_waypoints", None),
         4.0, 0.3, 1.0, None, True, (1.0, 0.0, 0.0), 0.15, 1.5,
@@ -808,7 +808,7 @@ def test_a_reference_route_makes_the_global_a_min_jerk_through_it():
     """docs/minco_astar_reference_global.md 2: the global follows the shared
     A* route instead of the chord, so the local target is already clear of the
     obstacles seen before departure."""
-    from sobits_intball2_gnc.guidance.trajectory.reference_polynomial import MinJerkReference
+    from sobits_intball2_gnc.guidance.planners.minco.reference_polynomial import MinJerkReference
 
     planner = _reference_route_planner(_L_ROUTE, reference_route=_L_ROUTE)
     assert isinstance(planner.global_trajectory, MinJerkReference)
@@ -851,7 +851,7 @@ def test_the_route_ends_are_taken_from_the_actual_start_and_goal():
 
 
 def test_without_a_reference_route_the_global_is_still_minco():
-    from sobits_intball2_gnc.guidance.trajectory.minco_trajectory import MincoTrajectory
+    from sobits_intball2_gnc.guidance.planners.minco.minco_trajectory import MincoTrajectory
 
     planner = _reference_route_planner(_L_ROUTE)
     assert isinstance(planner.global_trajectory, MincoTrajectory)

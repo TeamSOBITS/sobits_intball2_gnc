@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import yaml
 
-from sobits_intball2_gnc.guidance.local_planner.jaxa_rrt_local_planner import (
+from sobits_intball2_gnc.guidance.planners.rrt_star.jaxa_rrt_local_planner import (
     JaxaPlanError,
     JaxaPlannerConfig,
     RRTStar,

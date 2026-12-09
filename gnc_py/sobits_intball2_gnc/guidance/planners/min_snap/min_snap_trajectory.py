@@ -7,7 +7,7 @@
 でそのまま最後まで追う（``static_minco`` と同じ形）．
 
 位置は Mellinger & Kumar (2011) の多区間 minimum snap
-（:mod:`~sobits_intball2_gnc.guidance.trajectory.generation.min_snap_trajectory_generator`）:
+（:mod:`~sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory_generator`）:
     1. 区間時間を区間の長さに比例して決める（``T_i = |Δp_i| / v_max``）
     2. ``optimize`` なら合計時間を変えずに比を最適化（論文 V-C (14)）
     3. 全区間を同じ倍率で伸び縮みさせ，``max|v| = v_max`` か
@@ -24,7 +24,7 @@ import time
 
 import numpy as np
 
-from sobits_intball2_gnc.guidance.trajectory.generation.min_snap_trajectory_generator import (
+from sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory_generator import (
     plan_segment_times,
     solve_min_snap,
 )

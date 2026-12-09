@@ -53,11 +53,11 @@ from sobits_intball2_gnc.guidance.search.reference_route import (
     densify,
     plan_reference_route,
 )
-from sobits_intball2_gnc.guidance.trajectory.minco_trajectory import (
+from sobits_intball2_gnc.guidance.planners.minco.minco_trajectory import (
     MincoInfeasibleError,
     MincoTrajectory,
 )
-from sobits_intball2_gnc.guidance.trajectory.reference_polynomial import MinJerkReference
+from sobits_intball2_gnc.guidance.planners.minco.reference_polynomial import MinJerkReference
 
 # Resolution for the internal forward-scan of the (already-solved, analytic)
 # global trajectory in _get_local_target -- not a control-loop timing

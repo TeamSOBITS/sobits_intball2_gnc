@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tracking-point tracker of the JAXA Int-Ball2 baseline (ROS-agnostic).
 
-Drives :mod:`~sobits_intball2_gnc.guidance.local_planner.jaxa_rrt_local_planner`
+Drives :mod:`~sobits_intball2_gnc.guidance.planners.rrt_star.jaxa_rrt_local_planner`
 (IAC-22-D1.6.2 3.1-3.2) behind the ``BaseTrajectoryTracker`` contract:
 ``sample(t)`` returns the paper's tracking point as ``p_des`` with
 ``v_des = a_des = 0`` (feedback only), so there is no timed trajectory.
@@ -49,7 +49,7 @@ import time
 
 import numpy as np
 
-from sobits_intball2_gnc.guidance.local_planner.jaxa_rrt_local_planner import (
+from sobits_intball2_gnc.guidance.planners.rrt_star.jaxa_rrt_local_planner import (
     JaxaPlanError,
     path_is_free,
     plan_local_path,
