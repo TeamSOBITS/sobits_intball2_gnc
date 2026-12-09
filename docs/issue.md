@@ -163,6 +163,9 @@ JAXAは`ki`と飽和付き積分器（`fi_max=0.02`）が配線済み（現状`k
 ### [運用] 単体テストの点検で残った項目
 kdの符号（速度誤差≠0）、本番のminimax重み、HoverControllerの上限、setpointの`_callback`、打ち切り300秒、ROSなし環境でのtest collection失敗など（10・16は対応済み）。詳細: `docs/archive/achieved/2026-09-26_unit_test_audit.md`（未完了）
 
+### [運用] gnc_cpp を `-DBUILD_TESTING=ON` でビルドすると、実験用の実行ファイルでコンパイルエラーになる
+テストを付けてビルドすると gnc_cpp が通らない。`test/experiment_firi_jem_corridor.cpp`・`test/experiment_gcopter_free_internal_points.cpp` が、GCOPTER の `geo_utils.hpp`（113行目の `std::set<Eigen::Vector3d, filterLess>`）で止まる（GCC 11 の `static assertion failed: comparison object must be invocable as const`。`filterLess::operator()` に `const` がないため）。READMEの手順（テストなし）では起きない。GCOPTER は `install.sh` で取得しリポジトリに入っていないので、実験用の実行ファイルを `BUILD_TESTING` とは別のオプションに分けるか、取得後に修正を当てるかを決める（2026-12-09 に確認）。
+
 ### [運用] ROS1↔ROS2ブリッジの本番トピック構成方針
 GNC最小構成（`/clock`・`/tf`・`/tf_static`・`/imu/imu`・`/gnc/body_pose_raw`等）に絞るだけで`/tf`の負荷耐性が大幅改善することは確証済み。これを正式運用にするか、`bridge_topics.yaml`を用途別複数用意する仕組みにするか、方針を固める必要がある。詳細: `docs/archive/achieved/2026-08-19_recording_cpu_load_control_degradation.md`
 
