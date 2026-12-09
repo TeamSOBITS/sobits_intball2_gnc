@@ -32,7 +32,7 @@ def test_fast_profile_overrides_low_level_settings_from_before_selection():
 
     assert profile == "fast"
     assert attitude_mode == "fixed"
-    assert kwargs["trajectory_tracking_mode"] == "static_toppra"
+    assert kwargs["trajectory_tracking_mode"] == "static_minco"
     assert kwargs["pre_align"] is False
     assert kwargs["align_at_arrival"] is False
     assert kwargs["minco_obstacle_avoidance"] is False

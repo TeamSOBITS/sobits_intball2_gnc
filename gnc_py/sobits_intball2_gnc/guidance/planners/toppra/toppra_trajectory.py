@@ -21,7 +21,7 @@ design rationale and the open questions this implementation resolves:
   （2026-08-28 その2）"): even a planned path's feedforward-only wrench
   (zero tracking error) exceeded the true achievable region at ~92% of
   sampled points despite respecting each axis's own independent max. A
-  :class:`~sobits_intball2_gnc.guidance.constraints.wrench_envelope_constraint.
+  :class:`~sobits_intball2_gnc.guidance.planners.toppra.wrench_envelope_constraint.
   WrenchEnvelopeConstraint` wired to ``inv_dyn(q, qd, qdd) = M @ qdd``
   (``M = diag(mass, mass, mass, inertia, inertia, inertia)``) plus the exact
   half-space representation of that achievable region
@@ -94,7 +94,7 @@ from sobits_intball2_gnc.guidance.planners.toppra.hermite_spline_trajectory_gene
 )
 from sobits_intball2_gnc.guidance.utils.attitude_reference import compute_q_des
 from sobits_intball2_gnc.guidance.utils.polynomial import evaluate_vector
-from sobits_intball2_gnc.guidance.constraints.wrench_envelope_constraint import (
+from sobits_intball2_gnc.guidance.planners.toppra.wrench_envelope_constraint import (
     WrenchEnvelopeConstraint,
 )
 

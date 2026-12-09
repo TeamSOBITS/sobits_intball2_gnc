@@ -64,7 +64,7 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.minco_attitude_resample_spacing_m": 0.3,
     "guidance.align_at_arrival_camera": "main",
     # Expert setting; the selected motion_profile overrides it per goal.
-    "guidance.trajectory_tracking_mode": "static_toppra",
+    "guidance.trajectory_tracking_mode": "static_minco",
     # q_des rate limit (docs/archive/achieved/
     # 2026-08-24_trajectory_state_carryover_design.md 3-4節). First-cut
     # default, not yet tuned against real tracking performance.
@@ -226,7 +226,7 @@ CAMERA_NAMES = frozenset({"main", "stereo"})
 MOTION_PROFILES = {
     "fast": {
         "attitude_reference_mode": "fixed",
-        "trajectory_tracking_mode": "static_toppra",
+        "trajectory_tracking_mode": "static_minco",
         "pre_align": False,
         "align_at_arrival": False,
         "minco_obstacle_avoidance": False,
@@ -335,7 +335,7 @@ _GOAL_EXECUTE_PARAMS = {
 # move_to options are (docs/archive/achieved/2026-09-29_move_relative_design.md). face_travel is
 # forced off separately; replan_minco's obstacle avoidance requires it.
 RELATIVE_GOAL_OVERRIDES = {
-    "trajectory_tracking_mode": "static_toppra",
+    "trajectory_tracking_mode": "static_minco",
     "pre_align": False,
     "align_at_arrival": True,
     "align_at_arrival_camera": "main",

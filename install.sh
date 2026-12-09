@@ -10,9 +10,6 @@ sudo apt-get install -y \
     ros-humble-gazebo-msgs  # virtual_camera_node (/gazebo/model_states)
 # ros-humble-ompl: sobits_intball2_gnc_cpp の jaxa_rrt（RRT*、gnc_cpp/CMakeLists.txt の find_package(ompl)）
 
-# 力/トルク制約付き軌道の時間割当（TOPP-RA）用
-pip3 install toppra
-
 # C++実装パッケージ（sobits_intball2_gnc_cpp、本リポジトリ直下のgnc_cpp/に
 # gnc_py/と並ぶ別colconパッケージとして配置）のMINCO軌道最適化用gcopterヘッダ取得
 # MITライセンス（Copyright Zhepei Wang, Fei Gao）、colcon buildには含めずここで取得のみ行う

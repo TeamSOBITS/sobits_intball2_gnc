@@ -1,9 +1,6 @@
-"""Unit tests for guidance/utils/toppra_trajectory.py (plain-value, no ROS)."""
+"""Unit tests for guidance/planners/toppra/toppra_trajectory.py (plain-value, no ROS)."""
 import numpy as np
 import pytest
-import toppra as ta
-import toppra.algorithm as algo
-import toppra.constraint as constraint
 from scipy.spatial.transform import Rotation
 
 from sobits_intball2_gnc.control.utils.quat_math import geodesic_angle, quat_rotate
@@ -15,17 +12,27 @@ from sobits_intball2_gnc.guidance.utils.attitude_reference import (
     IDENTITY_QUAT,
     compute_q_des,
 )
-from sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory import (
-    ToppraTrajectory,
-    TrajectoryInfeasibleError,
-    _SAMPLES_PER_SEGMENT,
-    _WRENCH_DOF,
-    _dense_travel_rotvecs,
-)
-from sobits_intball2_gnc.guidance.planners.toppra.hermite_spline_trajectory_generator import (
-    HermiteSplineTrajectoryGenerator,
-)
 from sobits_intball2_gnc.guidance.utils.polynomial import evaluate_vector
+
+try:
+    import toppra as ta
+    import toppra.algorithm as algo
+    import toppra.constraint as constraint
+    from sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory import (
+        ToppraTrajectory,
+        TrajectoryInfeasibleError,
+        _SAMPLES_PER_SEGMENT,
+        _WRENCH_DOF,
+        _dense_travel_rotvecs,
+    )
+    from sobits_intball2_gnc.guidance.planners.toppra.hermite_spline_trajectory_generator import (
+        HermiteSplineTrajectoryGenerator,
+    )
+    _HAS_TOPPRA = True
+except ImportError:
+    _HAS_TOPPRA = False
+
+pytestmark = pytest.mark.skipif(not _HAS_TOPPRA, reason="toppra is not installed")
 
 FORWARD = (1.0, 0.0, 0.0)
 MASS = 3.216

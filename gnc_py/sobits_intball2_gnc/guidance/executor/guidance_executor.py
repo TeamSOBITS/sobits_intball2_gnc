@@ -312,8 +312,8 @@ class GuidanceExecutor:
                 face_travel=True, attitude_mode=None, look_at_camera="main",
                 align_at_arrival=True, pre_align=True, look_at_target_frame="",
                 look_at_target_position=None, look_at_target_fn=None,
-                align_at_arrival_camera="main", trajectory_tracking_mode="static_toppra",
-                via_waypoints=None, minco_via_half_width=0.3,
+                align_at_arrival_camera="main", trajectory_tracking_mode="static_minco",
+                via_waypoints=None, minco_via_half_width=0.0,
                 minco_attitude_resample_spacing_m=None,
                 minco_wrench_safety_margin=1.0, minco_freetime=False,
                 minco_local_replan_period=DEFAULT_LOCAL_REPLAN_PERIOD_S,
@@ -351,8 +351,9 @@ class GuidanceExecutor:
         only -- forwarded to ``MincoTrajectory``'s ``via_half_width`` (see
         that class's docstring and ``docs/
         2026-08-30_static_minco_face_travel_gap.md`` 追記3). ``0.0`` pins
-        each via point exactly (TOPPRA-style hard pass-through); the
-        default ``0.3`` matches the box MINCO originally hardcoded. Ignored
+        each via point exactly (TOPPRA-style hard pass-through, default,
+        matching ``GUIDANCE_PARAM_DEFAULTS["guidance.minco_via_half_width"]``).
+        Ignored
         by every other mode.
 
         ``minco_attitude_resample_spacing_m``: ``"static_minco"``/
@@ -376,7 +377,7 @@ class GuidanceExecutor:
         times optimized jointly with waypoints, not fixed by a heuristic +
         analytic stretch) instead of this executor's configured
         ``target_speed``/``max_accel``. Bypasses the mode's own
-        ``max_accel``-required fallback-to-``"static_toppra"`` check (that check
+        ``max_accel``-required fallback-to-``"static_min_snap"`` check (that check
         exists for the heuristic-time path, which needs ``max_accel`` to
         size its initial guess -- free-time doesn't). Ignored by every
         other mode. ``False`` (default) reproduces prior behavior.
@@ -385,7 +386,7 @@ class GuidanceExecutor:
         ``"replan_minco"`` only -- forwarded to
         ``ReplanMincoTracker``'s ``local_replan_period``/
         ``planning_horizon_m``. Non-positive values fall back to
-        ``"static_toppra"``. Ignored by every other mode.
+        ``"static_min_snap"``. Ignored by every other mode.
 
         ``minco_local_max_vel``: ``"replan_minco"`` only -- speed cap [m/s]
         when ``attitude_mode="face_travel"``.
@@ -415,13 +416,13 @@ class GuidanceExecutor:
         camera_relative_quat`), i.e. "show me through a different camera
         whatever the main camera would have seen".
 
-        ``trajectory_tracking_mode``: ``"static_toppra"`` (default) samples a single
-        open-loop TOPP-RA trajectory generated at goal start (needs
-        ``wrench_envelope``/``mass``/``inertia``/``max_angular_rate``).
+        ``trajectory_tracking_mode``: ``"static_minco"`` (default) samples a single
+        open-loop MINCO trajectory generated at goal start (no TF-driven
+        re-planning).
 
-        ``"static_minco"`` is like ``"static_toppra"`` (single open-loop trajectory,
-        no TF-driven re-planning) but backed by ``MincoTrajectory`` instead
-        of TOPP-RA.
+        ``"static_toppra"`` is an optional single open-loop TOPP-RA trajectory
+        (requires optional ``toppra`` via ``install_scripts/toppra.sh`` and
+        ``wrench_envelope``/``mass``/``inertia``/``max_angular_rate``).
 
         ``"static_min_snap"`` is also a single open-loop trajectory, backed by
         ``MinSnapTrajectory`` (Mellinger & Kumar 2011): the position path
@@ -441,7 +442,7 @@ class GuidanceExecutor:
         local trajectory's reference state, that *is* the tracked
         trajectory. Attitude is out of scope for this mode (always commands
         ``q0``). Needs no ``velocity_fn``; needs ``max_accel`` unless
-        ``minco_freetime=True``. Falls back to ``"static_toppra"`` if ``max_accel``
+        ``minco_freetime=True``. Falls back to ``"static_min_snap"`` if ``max_accel``
         is missing or the initial global/local solve is infeasible.
 
         Returns ``STATUS_PLANNING_FAILED`` (the caller brakes) when no

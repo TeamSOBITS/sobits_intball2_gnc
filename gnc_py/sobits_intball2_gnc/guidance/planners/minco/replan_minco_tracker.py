@@ -41,7 +41,7 @@ fallback rather than inventing new latch/hard-stop machinery):
 - First-ever local build failing (in the constructor, no previous trajectory
   to fall back to): raises ``MincoInfeasibleError``, same as the global
   build failing -- the caller (``GuidanceExecutor``) already handles this
-  uniformly (falls back to ``"static_toppra"``).
+  uniformly (falls back to ``"static_min_snap"``).
 - Replans keep going after the local target reaches ``p_target``
   (``touch_goal``) until the goal-touching local has played out, which is
   also ``total_duration`` (EGO-Planner v2 ``EXEC_TRAJ``: replan once the

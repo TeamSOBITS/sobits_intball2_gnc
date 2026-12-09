@@ -107,11 +107,11 @@ def test_tracker_builder_unknown_mode_raises():
         builder.build_from_context("nonexistent_mode", ctx)
 
 
-def test_replan_minco_fallback_uses_registered_static_toppra():
+def test_replan_minco_fallback_uses_registered_static_min_snap():
     logger = _DummyLogger()
     fallback_called = {}
 
-    def spy_toppra(ctx, options):
+    def spy_min_snap(ctx, options):
         fallback_called["waypoints"] = ctx.waypoints
         return "fallback_tracker", "fallback_traj"
 
@@ -126,7 +126,7 @@ def test_replan_minco_fallback_uses_registered_static_toppra():
         mass=3.2,
         inertia=None,
     )
-    builder.register("static_toppra", spy_toppra)
+    builder.register("static_min_snap", spy_min_snap)
 
     tracker, traj = builder.build(
         [0.0, 0.0, 0.0],
@@ -139,7 +139,7 @@ def test_replan_minco_fallback_uses_registered_static_toppra():
     )
     assert (tracker, traj) == ("fallback_tracker", "fallback_traj")
     assert len(fallback_called["waypoints"]) == 2
-    assert any("falling back to 'static_toppra'" in w for w in logger.warnings)
+    assert any("falling back to 'static_min_snap'" in w for w in logger.warnings)
 
 
 def test_default_camera_forward_axis_remains_importable_for_virtual_obstacle():

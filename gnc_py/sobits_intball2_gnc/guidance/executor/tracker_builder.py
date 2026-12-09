@@ -9,7 +9,7 @@ inside their builders so optional dependencies remain isolated.
 
 ``jaxa_rrt`` is the JAXA IAC-22 baseline (docs/jaxa_baseline_gazebo_port_plan.md):
 it has no timed trajectory, so ``build`` returns ``traj=None`` for it.
-``replan_minco`` falls back to ``static_toppra`` on failure; any other failure
+``replan_minco`` falls back to ``static_min_snap`` on failure; any other failure
 raises :class:`TrajectoryBuildError` and the goal is aborted.
 """
 from dataclasses import replace
@@ -64,7 +64,15 @@ def _obstacle_tracker_kwargs(ctx: PlanningContext, options: Mapping[str, Any]) -
 def _build_static_toppra(ctx: PlanningContext, _options: Dict[str, Any]) -> Tuple[Any, Any]:
     if ctx.reference_route is not None:
         raise TrajectoryBuildError("reference_route requires replan_minco")
-    from sobits_intball2_gnc.guidance.planners.toppra import toppra_trajectory
+    try:
+        import toppra  # noqa: F401
+        from sobits_intball2_gnc.guidance.planners.toppra import toppra_trajectory
+    except ImportError as exc:
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode='static_toppra' requires optional "
+            "dependency 'toppra' (%s); install it with "
+            "install_scripts/toppra.sh" % exc
+        ) from exc
 
     missing = [
         name
@@ -196,7 +204,7 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
         replan_minco_tracker,
     )
 
-    fallback_builder: BuilderFn = options.get("_fallback_builder", _build_static_toppra)
+    fallback_builder: BuilderFn = options.get("_fallback_builder", _build_static_min_snap)
     freetime = bool(options.get("freetime", False))
     if ctx.max_accel is None and not freetime:
         # Only the (one-time) global build's heuristic-time path needs
@@ -205,7 +213,7 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
             ctx.logger.warn(
                 "[TrackerBuilder] trajectory_tracking_mode='replan_minco' "
                 "requires max_accel to be configured (unless minco_freetime=True) "
-                "-- falling back to 'static_toppra'"
+                "-- falling back to 'static_min_snap'"
             )
         return fallback_builder(ctx, {})
 
@@ -273,7 +281,7 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
         if ctx.logger is not None:
             ctx.logger.warn(
                 "[TrackerBuilder] replan_minco tracker "
-                "construction failed (%s) -- falling back to 'static_toppra'" % exc
+                "construction failed (%s) -- falling back to 'static_min_snap'" % exc
             )
         fallback_ctx = replace(ctx, reference_route=None)
         return fallback_builder(fallback_ctx, {})
@@ -450,7 +458,7 @@ class TrackerBuilder:
         self._obstacle_tracker = None
         opts = dict(options or {})
         if mode == "replan_minco" and "_fallback_builder" not in opts:
-            fallback = self._registry.get("static_toppra")
+            fallback = self._registry.get("static_min_snap")
             if fallback is not None:
                 opts["_fallback_builder"] = fallback
         return builder(ctx, opts)

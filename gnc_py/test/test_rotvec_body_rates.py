@@ -12,7 +12,6 @@ from sobits_intball2_gnc.control.utils.quat_math import (
     rotvec_rates_to_body_rates,
 )
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory import ToppraTrajectory
 from sobits_intball2_gnc.guidance.trajectory_tracking.static_trajectory_tracker import (
     StaticTrajectoryTracker,
 )
@@ -88,6 +87,10 @@ def _errors_vs_sampled_quat(traj):
 
 
 def _toppra_turning():
+    pytest.importorskip("toppra")
+    from sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory import (
+        ToppraTrajectory,
+    )
     alloc = ThrustAllocator()
     return ToppraTrajectory(
         TURNING_ROUTE, IDENTITY_QUAT.copy(),
