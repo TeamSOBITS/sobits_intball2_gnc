@@ -139,7 +139,7 @@
       # below `rate` to avoid coupling two feedback loops reading the same TF.
       velocity_estimate_rate: 10.0  # [Hz]
       velocity_estimate_alpha: 0.3  # EMA blend weight (1.0 = no filtering)
-      motion_profile: fast                 # fast / avoidance / min_snap / jaxa_baseline; latched when a goal is accepted
+      motion_profile: fast                 # fast / avoidance / custom; latched when a goal is accepted
       # Expert defaults overridden by motion_profile. They remain available for
       # future profiles and direct planner experiments.
       attitude_reference_mode: face_travel
@@ -158,7 +158,7 @@
       minco_envelope: true     # replan_minco keeps the plan inside the fan wrench envelope; false = envelope off, only the two limits below
       minco_accel_limit: 0.0563          # [m/s^2] |acceleration| limit while the envelope is off (largest per-axis force 0.181 N / 3.216 kg)
       minco_ang_accel_limit: 0.602   # [rad/s^2] |angular acceleration| limit while the envelope is off (0.00819 N*m / 0.0136)
-      # static_min_snap (Mellinger & Kumar 2011); the min_snap profile sets both
+      # static_min_snap (Mellinger & Kumar 2011); used when motion_profile=custom and trajectory_tracking_mode=static_min_snap
       min_snap_order: 4                      # minimized derivative: 4 = snap (paper), 3 = jerk, 2 = acceleration
       min_snap_optimize_segment_times: true  # optimize the segment-time ratio (paper V-C (14)) before scaling to the limits
       # replan_minco obstacle avoidance (docs/archive/achieved/2026-09-24_obstacle_avoidance_production_integration_plan.md)
@@ -169,17 +169,16 @@
       minco_obstacle_clearance: 0.1          # [m] hard clearance, the enforced floor; must stay below _soft
       minco_report_wrench_use: true          # log wrench_use per adopted local (computed in the background solve thread); false skips it
       minco_obstacle_lbfgs_delta: 1.0e-3     # L-BFGS stop of the avoiding local solve; smaller = slower solves (replan lag), larger = may pass closer
-      # jaxa_rrt (JAXA IAC-22 baseline, docs/jaxa_baseline_gazebo_port_plan.md); the
-      # jaxa_baseline profile sets these except jaxa_rrt_bounds
-      jaxa_lookahead_m: 0.11                 # [m] tracking-point lookahead d = v*kd/kp (JAXA gains): 0.11=0.06 m/s (paper), 0.27=0.15, 0.36=0.20
-      jaxa_ompl_solve_time_s: 0.1            # [s] OMPL RRTstar solve time per attempt
-      jaxa_max_attempts: 50                  # attempts until the smoothed path passes the half-voxel check
-      jaxa_collision_check_period: 0.05      # [s]
-      jaxa_goal_facing_hold_m: 0.3           # [m] hold attitude this close to the goal
-      jaxa_attitude_mode: path               # path = face the path ahead (as replan_minco does, default) / goal = face the goal (paper, no shooting target)
-      jaxa_path_facing_ahead_m: 0.5          # [m] path mode: look this far along the path
-      jaxa_path_facing_max_rate_deg: 20.0    # [deg/s] path mode: turn rate limit (provisional, untuned)
-      jaxa_rrt_bounds: [9.6, -11.9, 3.6, 12.3, -2.4, 6.0]  # RRT* sampling box [xmin, ymin, zmin, xmax, ymax, zmax] (JEM)
+      # replan_rrt_star (Nishishita et al., IAC 2022); requires optional OMPL (install_scripts/ompl_rrt.sh).
+      # Attitude mode uses the shared guidance.attitude_reference_mode (fixed / face_travel / look_at).
+      rrt_star_lookahead_m: 0.11                 # [m] tracking-point lookahead d = v*kd/kp: 0.11=0.06 m/s (paper), 0.27=0.15, 0.36=0.20
+      rrt_star_ompl_solve_time_s: 0.1            # [s] OMPL RRTstar solve time per attempt
+      rrt_star_max_attempts: 50                  # attempts until the smoothed path passes the half-voxel check
+      rrt_star_collision_check_period: 0.05      # [s]
+      rrt_star_goal_facing_hold_m: 0.3           # [m] hold attitude this close to the goal
+      rrt_star_path_facing_ahead_m: 0.5          # [m] face_travel mode: look this far along the path
+      rrt_star_path_facing_max_rate_deg: 20.0    # [deg/s] turn rate limit
+      rrt_star_bounds: [9.6, -11.9, 3.6, 12.3, -2.4, 6.0]  # RRT* sampling box [xmin, ymin, zmin, xmax, ymax, zmax] (JEM)
       obstacle_map_file: jem_octomap.bt      # static map, relative = share/maps/; "" = boxes only (read-only)
       obstacle_grid_resolution: 0.05         # [m] = jem_octomap.bt; 0.1 closed gaps in JAXA layout1 (read-only)
       obstacle_grid_inflation: 0.2           # [m] robot radius 0.1 + 0.1 margin, whole cells (read-only)

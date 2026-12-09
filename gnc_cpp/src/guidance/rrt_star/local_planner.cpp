@@ -1,5 +1,5 @@
-#include "sobits_intball2_gnc_cpp/guidance/jaxa/local_planner.hpp"
-#include "sobits_intball2_gnc_cpp/guidance/jaxa/ompl_planner.hpp"
+#include "sobits_intball2_gnc_cpp/guidance/rrt_star/local_planner.hpp"
+#include "sobits_intball2_gnc_cpp/guidance/rrt_star/ompl_planner.hpp"
 
 #include <Eigen/LU>
 #include <algorithm>
@@ -8,7 +8,7 @@
 #include <random>
 #include <string>
 
-namespace sobits_intball2_gnc::guidance::jaxa
+namespace sobits_intball2_gnc::guidance::rrt_star
 {
 namespace
 {
@@ -33,7 +33,7 @@ void validateConfig(const PlannerConfig &c)
         !std::isfinite(c.waypoint_spacing_m) || c.waypoint_spacing_m <= 0 || c.max_attempts <= 0 ||
         (c.planner != "ompl" && c.planner != "rrt") ||
         !std::isfinite(c.ompl_solve_time_s) || c.ompl_solve_time_s <= 0)
-        throw std::invalid_argument("invalid JAXA planner configuration");
+        throw std::invalid_argument("invalid RRT* planner configuration");
 }
 bool point_free(const V& p, const Grid& grid, const V& lo, const V& hi) {
   return (p.array() >= lo.array()).all() && (p.array() <= hi.array()).all()
@@ -263,4 +263,4 @@ std::pair<Eigen::Vector3d, int> trackingPoint(const Path &path, const Eigen::Vec
     if (i == static_cast<int>(path.size()) - 2 && (t - rn).dot(unit) > 0) t = rn;
     return {p + t, i};
 }
-}  // namespace sobits_intball2_gnc::guidance::jaxa
+}  // namespace sobits_intball2_gnc::guidance::rrt_star

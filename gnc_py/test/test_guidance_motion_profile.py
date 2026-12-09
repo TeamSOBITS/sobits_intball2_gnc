@@ -5,6 +5,7 @@ import pytest
 
 from sobits_intball2_gnc.guidance.guidance_params import (
     GUIDANCE_PARAM_DEFAULTS,
+    MOTION_PROFILES,
     goal_motion_profile,
 )
 
@@ -22,6 +23,11 @@ def _node(profile, **overrides):
     values["guidance.motion_profile"] = profile
     values.update({"guidance." + key: value for key, value in overrides.items()})
     return FakeNode(values)
+
+
+def test_motion_profiles_are_strictly_three_choices():
+    assert set(MOTION_PROFILES.keys()) == {"fast", "avoidance", "custom"}
+    assert MOTION_PROFILES["custom"] == {}
 
 
 def test_fast_profile_overrides_low_level_settings_from_before_selection():
@@ -61,14 +67,14 @@ def test_avoidance_profile_selects_replanning_and_obstacle_settings():
     assert kwargs["minco_local_max_vel"] == 0.15
 
 
-def test_unknown_motion_profile_is_rejected():
+@pytest.mark.parametrize("invalid_profile", ["unknown", "min_snap", "jaxa_baseline"])
+def test_unknown_or_removed_motion_profile_is_rejected(invalid_profile):
     with pytest.raises(ValueError, match="motion_profile"):
-        goal_motion_profile(_node("unknown"))
+        goal_motion_profile(_node(invalid_profile))
 
 
-@pytest.mark.parametrize("profile", ["avoidance", "jaxa_baseline"])
-def test_the_avoiding_profiles_select_the_shared_astar_global(profile):
-    _profile, _mode, kwargs = goal_motion_profile(_node(profile))
+def test_avoidance_profile_selects_the_shared_astar_global():
+    _profile, _mode, kwargs = goal_motion_profile(_node("avoidance"))
     assert kwargs["global_planner"] == "astar"
 
 
@@ -101,17 +107,91 @@ def test_the_hard_clearance_can_be_raised_per_goal():
     assert kwargs["minco_obstacle_clearance"] == 0.15
 
 
-def test_jaxa_baseline_faces_the_path_unless_the_attitude_mode_is_overridden():
-    _profile, _mode, kwargs = goal_motion_profile(_node("jaxa_baseline"))
-    assert kwargs["jaxa_attitude_mode"] == "path"
-    assert kwargs["jaxa_path_facing_ahead_m"] == 0.5
-    assert kwargs["jaxa_path_facing_max_rate_deg"] == 20.0
+def test_custom_profile_passes_through_static_min_snap_and_individual_settings():
+    profile, attitude_mode, kwargs = goal_motion_profile(_node(
+        "custom",
+        attitude_reference_mode="fixed",
+        trajectory_tracking_mode="static_min_snap",
+        pre_align=False,
+        align_at_arrival=True,
+        minco_obstacle_avoidance=False,
+        global_planner="straight",
+        min_snap_order=3,
+        min_snap_optimize_segment_times=False,
+    ))
+    assert profile == "custom"
+    assert attitude_mode == "fixed"
+    assert kwargs["trajectory_tracking_mode"] == "static_min_snap"
+    assert kwargs["pre_align"] is False
+    assert kwargs["align_at_arrival"] is True
+    assert kwargs["minco_obstacle_avoidance"] is False
+    assert kwargs["global_planner"] == "straight"
+    assert kwargs["min_snap_order"] == 3
+    assert kwargs["min_snap_optimize_segment_times"] is False
 
-    node = _node("jaxa_baseline", jaxa_attitude_mode="goal", jaxa_path_facing_max_rate_deg=40.0)
-    _profile, _mode, kwargs = goal_motion_profile(
-        node, {"jaxa_attitude_mode", "jaxa_path_facing_max_rate_deg"})
-    assert kwargs["jaxa_attitude_mode"] == "goal"
-    assert kwargs["jaxa_path_facing_max_rate_deg"] == 40.0
+
+def test_custom_profile_passes_through_replan_rrt_star_and_look_at_settings():
+    profile, attitude_mode, kwargs = goal_motion_profile(_node(
+        "custom",
+        attitude_reference_mode="look_at",
+        look_at_target_position=[1.0, 2.0, 3.0],
+        trajectory_tracking_mode="replan_rrt_star",
+        global_planner="astar",
+        rrt_star_lookahead_m=0.27,
+        rrt_star_path_facing_max_rate_deg=40.0,
+    ))
+    assert profile == "custom"
+    assert attitude_mode == "look_at"
+    assert kwargs["trajectory_tracking_mode"] == "replan_rrt_star"
+    assert kwargs["global_planner"] == "astar"
+    assert kwargs["align_at_arrival"] is False
+    assert kwargs["rrt_star_lookahead_m"] == 0.27
+    assert kwargs["rrt_star_path_facing_max_rate_deg"] == 40.0
+
+
+def test_rrt_star_parameters_reach_execute_with_matching_defaults():
+    import inspect
+    from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
+    from sobits_intball2_gnc.guidance.executor.tracker_builder import TRAJECTORY_TRACKING_MODES
+    from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
+
+    assert "replan_rrt_star" in TRAJECTORY_TRACKING_MODES
+    assert "jaxa_rrt" not in TRAJECTORY_TRACKING_MODES
+
+    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    rrt_params = (
+        "rrt_star_lookahead_m",
+        "rrt_star_ompl_solve_time_s",
+        "rrt_star_max_attempts",
+        "rrt_star_collision_check_period",
+        "rrt_star_goal_facing_hold_m",
+        "rrt_star_path_facing_ahead_m",
+        "rrt_star_path_facing_max_rate_deg",
+        "rrt_star_bounds",
+    )
+    for name in rrt_params:
+        assert name in _GOAL_EXECUTE_PARAMS
+        assert "guidance." + name in GUIDANCE_PARAM_DEFAULTS
+        assert name in accepted
+        if name == "rrt_star_bounds":
+            assert list(accepted[name].default) == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
+        else:
+            assert accepted[name].default == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
+
+    for removed in (
+        "jaxa_lookahead_m",
+        "jaxa_ompl_solve_time_s",
+        "jaxa_max_attempts",
+        "jaxa_collision_check_period",
+        "jaxa_goal_facing_hold_m",
+        "jaxa_attitude_mode",
+        "jaxa_path_facing_ahead_m",
+        "jaxa_path_facing_max_rate_deg",
+        "jaxa_rrt_bounds",
+    ):
+        assert "guidance." + removed not in GUIDANCE_PARAM_DEFAULTS
+        assert removed not in _GOAL_EXECUTE_PARAMS
+        assert removed not in accepted
 
 
 def test_envelope_off_parameters_reach_execute():
@@ -150,48 +230,22 @@ def test_avoidance_profile_brings_the_envelope_back_on_unless_overridden():
     assert kwargs["minco_envelope"] is False
 
 
-def test_min_snap_profile_selects_the_paper_defaults_and_a_fixed_attitude():
-    profile, attitude_mode, kwargs = goal_motion_profile(_node(
-        "min_snap", trajectory_tracking_mode="replan_minco", pre_align=True,
-        align_at_arrival=False, minco_obstacle_avoidance=True, global_planner="astar",
-        min_snap_order=2, min_snap_optimize_segment_times=False,
-    ))
-    assert profile == "min_snap"
-    assert attitude_mode == "fixed"
-    assert kwargs["trajectory_tracking_mode"] == "static_min_snap"
-    assert kwargs["pre_align"] is False
-    assert kwargs["align_at_arrival"] is True
-    assert kwargs["minco_obstacle_avoidance"] is False
-    assert kwargs["global_planner"] == "straight"
-    assert kwargs["min_snap_order"] == 4
-    assert kwargs["min_snap_optimize_segment_times"] is True
-
-
-def test_min_snap_options_set_after_the_profile_override_it():
-    _profile, _mode, kwargs = goal_motion_profile(
-        _node("min_snap", min_snap_order=3, min_snap_optimize_segment_times=False),
-        overrides=("min_snap_order", "min_snap_optimize_segment_times"))
-    assert kwargs["min_snap_order"] == 3
-    assert kwargs["min_snap_optimize_segment_times"] is False
-
-
 def test_min_snap_parameters_reach_execute_with_matching_defaults():
     import inspect
     from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
     from sobits_intball2_gnc.guidance.executor.tracker_builder import TRAJECTORY_TRACKING_MODES
-    from sobits_intball2_gnc.guidance.guidance_params import MOTION_PROFILES, _GOAL_EXECUTE_PARAMS
+    from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
     accepted = inspect.signature(GuidanceExecutor.execute).parameters
     for name in ("min_snap_order", "min_snap_optimize_segment_times"):
         assert name in _GOAL_EXECUTE_PARAMS
         assert accepted[name].default == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
-        assert MOTION_PROFILES["min_snap"][name] == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
-    assert MOTION_PROFILES["min_snap"]["trajectory_tracking_mode"] in TRAJECTORY_TRACKING_MODES
+    assert "static_min_snap" in TRAJECTORY_TRACKING_MODES
 
 
 def test_deprecated_face_travel_params_are_removed():
     import inspect
     from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
-    from sobits_intball2_gnc.guidance.guidance_params import MOTION_PROFILES, _GOAL_EXECUTE_PARAMS
+    from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
 
     accepted = inspect.signature(GuidanceExecutor.execute).parameters
     for removed in ("minco_replan_face_travel", "face_travel_camera"):

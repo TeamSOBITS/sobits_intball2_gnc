@@ -1,9 +1,9 @@
 #pragma once
 
-#include "sobits_intball2_gnc_cpp/guidance/jaxa/local_planner.hpp"
+#include "sobits_intball2_gnc_cpp/guidance/rrt_star/local_planner.hpp"
 #include <string>
 
-namespace sobits_intball2_gnc::guidance::jaxa
+namespace sobits_intball2_gnc::guidance::rrt_star
 {
 // OMPL RRTstar through SimpleSetup with every OMPL default (range, goal bias, rewiring,
 // path-length objective, validity resolution). Only the solve time and the post-processing
@@ -37,4 +37,4 @@ OmplResult omplPlanUnlocked(const mapping::OccupancyGrid &snapshot, const Eigen:
 // OMPL PathSimplifier on a given valid path (e.g. a reconstructed figure path), same space setup.
 Path omplSimplify(const mapping::OccupancyGrid &grid, const Path &path, const Eigen::Vector3d &lower,
                   const Eigen::Vector3d &upper, const std::string &simplify);
-}  // namespace sobits_intball2_gnc::guidance::jaxa
+}  // namespace sobits_intball2_gnc::guidance::rrt_star

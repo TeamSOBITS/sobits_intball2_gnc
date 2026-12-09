@@ -79,8 +79,8 @@ ACTION_NAME = "/gnc/move_to"
 TRAJECTORY_SPEED_PATH_TOPIC = "/gnc/trajectory_path_speed"
 LOCAL_TRAJECTORY_SPEED_PATH_TOPIC = "/gnc/trajectory_path_speed_local"
 GLOBAL_ASTAR_PATH_TOPIC = "/gnc/global_corridor_astar"
-JAXA_LOCAL_PATH_TOPIC = "/gnc/jaxa_local_path"
-JAXA_TRACKING_POINT_TOPIC = "/gnc/jaxa_tracking_point"
+RRT_STAR_LOCAL_PATH_TOPIC = "/gnc/rrt_star_local_path"
+RRT_STAR_TRACKING_POINT_TOPIC = "/gnc/rrt_star_tracking_point"
 TF_STARTUP_TIMEOUT = 5.0
 # Separate lock file from control_node's: a leftover process once survived
 # kill as a child and answered /gnc/move_to alongside the new one,
@@ -181,10 +181,10 @@ class GuidanceNode(Node):
         )
         self._astar_path_pub = PathPublisher(
             self, GLOBAL_ASTAR_PATH_TOPIC, reference_frame=reference_frame)
-        self._jaxa_path_pub = PathPublisher(
-            self, JAXA_LOCAL_PATH_TOPIC, reference_frame=reference_frame)
-        self._jaxa_tracking_point_pub = PointMarkerPublisher(
-            self, JAXA_TRACKING_POINT_TOPIC, reference_frame=reference_frame)
+        self._rrt_star_path_pub = PathPublisher(
+            self, RRT_STAR_LOCAL_PATH_TOPIC, reference_frame=reference_frame)
+        self._rrt_star_tracking_point_pub = PointMarkerPublisher(
+            self, RRT_STAR_TRACKING_POINT_TOPIC, reference_frame=reference_frame)
 
         # Guidance-side TF velocity estimate (docs/
         # guidance_velocity_estimator_design.md): driven by its own low-rate
@@ -255,8 +255,8 @@ class GuidanceNode(Node):
             },
             speed_path_publisher=self._speed_path_pub,
             local_speed_path_publisher=self._local_speed_path_pub,
-            jaxa_path_publisher=self._jaxa_path_pub,
-            jaxa_tracking_point_publisher=self._jaxa_tracking_point_pub,
+            rrt_star_path_publisher=self._rrt_star_path_pub,
+            rrt_star_tracking_point_publisher=self._rrt_star_tracking_point_pub,
             max_accel=trajectory_max_force / trajectory_mass,
             wrench_envelope=wrench_envelope,
             mass=trajectory_mass,
@@ -524,8 +524,8 @@ class GuidanceNode(Node):
 
     def _clear_goal_visualization(self) -> None:
         for pub in (self._speed_path_pub, self._local_speed_path_pub,
-                    self._astar_path_pub, self._jaxa_path_pub,
-                    self._jaxa_tracking_point_pub):
+                    self._astar_path_pub, self._rrt_star_path_pub,
+                    self._rrt_star_tracking_point_pub):
             pub.clear()
 
     def _execute_goal(self, p_target, q_target, feedback_cb, is_cancel_requested,

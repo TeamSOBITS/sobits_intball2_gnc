@@ -125,27 +125,24 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.minco_envelope": True,
     "guidance.minco_accel_limit": 0.0563,
     "guidance.minco_ang_accel_limit": 0.602,
-    # "static_min_snap" only (Mellinger & Kumar 2011, guidance/trajectory/
-    # min_snap_trajectory.py); the min_snap profile sets both. Defaults are the
-    # paper's: minimize snap (order 4; 3 = jerk, 2 = acceleration) and optimize the
-    # segment-time ratio (paper V-C (14)). Latched per goal.
+    # "static_min_snap" only (Mellinger & Kumar 2011, guidance/planners/min_snap/
+    # min_snap_trajectory.py). Defaults are the paper's: minimize snap (order 4;
+    # 3 = jerk, 2 = acceleration) and optimize the segment-time ratio (paper V-C (14)).
+    # Latched per goal.
     "guidance.min_snap_order": 4,
     "guidance.min_snap_optimize_segment_times": True,
-    # "jaxa_rrt" only (JAXA IAC-22 baseline, docs/jaxa_baseline_gazebo_port_plan.md 5 節,
-    # planner: docs/jaxa_baseline_ompl_reproduction.md);
-    # the jaxa_baseline profile sets all but jaxa_rrt_bounds. lookahead d = v * kd/kp
-    # with JAXA position gains (kd/kp = 1.793): 0.11 = 0.06 m/s (paper), 0.27 = 0.15, 0.36 = 0.20.
-    "guidance.jaxa_lookahead_m": 0.11,
-    "guidance.jaxa_ompl_solve_time_s": 0.1,
-    "guidance.jaxa_max_attempts": 50,
-    "guidance.jaxa_collision_check_period": 0.05,
-    "guidance.jaxa_goal_facing_hold_m": 0.3,
-    # "goal": face the goal (the paper's no-target attitude); "path" (default): face the point
-    # jaxa_path_facing_ahead_m along the path, at most jaxa_path_facing_max_rate_deg/s.
-    "guidance.jaxa_attitude_mode": "path",
-    "guidance.jaxa_path_facing_ahead_m": 0.5,
-    "guidance.jaxa_path_facing_max_rate_deg": 20.0,
-    "guidance.jaxa_rrt_bounds": [9.6, -11.9, 3.6, 12.3, -2.4, 6.0],  # RRT* sampling box (JEM)
+    # "replan_rrt_star" only (Nishishita et al., IAC 2022; optional OMPL via
+    # install_scripts/ompl_rrt.sh). Attitude uses the shared
+    # guidance.attitude_reference_mode. lookahead d = v * kd/kp:
+    # 0.11 = 0.06 m/s (paper), 0.27 = 0.15, 0.36 = 0.20.
+    "guidance.rrt_star_lookahead_m": 0.11,
+    "guidance.rrt_star_ompl_solve_time_s": 0.1,
+    "guidance.rrt_star_max_attempts": 50,
+    "guidance.rrt_star_collision_check_period": 0.05,
+    "guidance.rrt_star_goal_facing_hold_m": 0.3,
+    "guidance.rrt_star_path_facing_ahead_m": 0.5,
+    "guidance.rrt_star_path_facing_max_rate_deg": 20.0,
+    "guidance.rrt_star_bounds": [9.6, -11.9, 3.6, 12.3, -2.4, 6.0],  # RRT* sampling box (JEM)
     # replan_minco obstacle avoidance (docs/2026-09-24_obstacle_avoidance_
     # production_integration_plan.md). The map/grid ones are read once at startup;
     # the minco_* ones latch per goal like the rest.
@@ -251,39 +248,9 @@ MOTION_PROFILES = {
         "minco_envelope": True,
         "global_planner": "astar",
     },
-    # Same as fast but the minimum snap trajectory (Mellinger & Kumar 2011) and
-    # the arrival alignment. The attitude stays fixed in flight (static_min_snap
-    # does not face travel), so pre_align would do nothing.
-    "min_snap": {
-        "attitude_reference_mode": "fixed",
-        "trajectory_tracking_mode": "static_min_snap",
-        "pre_align": False,
-        "align_at_arrival": True,
-        "minco_obstacle_avoidance": False,
-        "global_planner": "straight",
-        "min_snap_optimize_segment_times": True,
-        "min_snap_order": 4,
-    },
-    # face_travel only drives pre_align here (the goal chord, then the A* route's
-    # first leg); in flight the jaxa_rrt tracker sets the attitude.
-    "jaxa_baseline": {
-        "attitude_reference_mode": "face_travel",
-        "trajectory_tracking_mode": "jaxa_rrt",
-        "pre_align": True,
-        "align_at_arrival": True,
-        "minco_obstacle_avoidance": False,
-        # Same pre-departure A* route as replan_minco (docs/
-        # 2026-10-05_jaxa_astar_global_corner_offline.md).
-        "global_planner": "astar",
-        "jaxa_lookahead_m": 0.11,
-        "jaxa_ompl_solve_time_s": 0.1,
-        "jaxa_max_attempts": 50,
-        "jaxa_collision_check_period": 0.05,
-        "jaxa_goal_facing_hold_m": 0.3,
-        "jaxa_attitude_mode": "path",
-        "jaxa_path_facing_ahead_m": 0.5,
-        "jaxa_path_facing_max_rate_deg": 20.0,
-    },
+    # Disables profile overrides so individual guidance.* parameters
+    # (static_min_snap, replan_rrt_star, look_at, etc.) take effect directly.
+    "custom": {},
 }
 MOTION_PROFILE_FIELDS = frozenset(
     field for profile in MOTION_PROFILES.values() for field in profile
@@ -319,15 +286,14 @@ _GOAL_EXECUTE_PARAMS = {
     "minco_obstacle_clearance": ("minco_obstacle_clearance", float),
     "minco_obstacle_lbfgs_delta": ("minco_obstacle_lbfgs_delta", float),
     "minco_report_wrench_use": ("minco_report_wrench_use", bool),
-    "jaxa_lookahead_m": ("jaxa_lookahead_m", float),
-    "jaxa_ompl_solve_time_s": ("jaxa_ompl_solve_time_s", float),
-    "jaxa_max_attempts": ("jaxa_max_attempts", int),
-    "jaxa_collision_check_period": ("jaxa_collision_check_period", float),
-    "jaxa_goal_facing_hold_m": ("jaxa_goal_facing_hold_m", float),
-    "jaxa_attitude_mode": ("jaxa_attitude_mode", str),
-    "jaxa_path_facing_ahead_m": ("jaxa_path_facing_ahead_m", float),
-    "jaxa_path_facing_max_rate_deg": ("jaxa_path_facing_max_rate_deg", float),
-    "jaxa_rrt_bounds": ("jaxa_rrt_bounds", lambda v: [float(x) for x in v]),
+    "rrt_star_lookahead_m": ("rrt_star_lookahead_m", float),
+    "rrt_star_ompl_solve_time_s": ("rrt_star_ompl_solve_time_s", float),
+    "rrt_star_max_attempts": ("rrt_star_max_attempts", int),
+    "rrt_star_collision_check_period": ("rrt_star_collision_check_period", float),
+    "rrt_star_goal_facing_hold_m": ("rrt_star_goal_facing_hold_m", float),
+    "rrt_star_path_facing_ahead_m": ("rrt_star_path_facing_ahead_m", float),
+    "rrt_star_path_facing_max_rate_deg": ("rrt_star_path_facing_max_rate_deg", float),
+    "rrt_star_bounds": ("rrt_star_bounds", lambda v: [float(x) for x in v]),
 }
 
 
@@ -438,16 +404,16 @@ def goal_motion_profile(node, overrides=()):
     kwargs["minco_attitude_resample_spacing_m"] = spacing if spacing > 0.0 else None
     profile_values = dict(selected_values)
     direct_overrides = frozenset(overrides)
+    attitude_mode = profile_values.pop(
+        "attitude_reference_mode",
+        str(node.get_parameter("guidance.attitude_reference_mode").value),
+    )
+    if "attitude_reference_mode" in direct_overrides:
+        attitude_mode = str(node.get_parameter("guidance.attitude_reference_mode").value)
     for key in direct_overrides:
-        if key == "attitude_reference_mode":
-            profile_values[key] = str(node.get_parameter("guidance." + key).value)
-        elif key in kwargs:
+        if key != "attitude_reference_mode" and key in kwargs:
             profile_values[key] = kwargs[key]
-    if (
-        profile_values["attitude_reference_mode"] == "look_at"
-        and "align_at_arrival" not in direct_overrides
-    ):
-        profile_values["align_at_arrival"] = False
-    kwargs.update({key: value for key, value in profile_values.items()
-                   if key != "attitude_reference_mode"})
-    return profile, profile_values["attitude_reference_mode"], kwargs
+    kwargs.update(profile_values)
+    if attitude_mode == "look_at" and "align_at_arrival" not in direct_overrides:
+        kwargs["align_at_arrival"] = False
+    return profile, attitude_mode, kwargs

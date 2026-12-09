@@ -1,4 +1,4 @@
-#include "sobits_intball2_gnc_cpp/guidance/jaxa/ompl_planner.hpp"
+#include "sobits_intball2_gnc_cpp/guidance/rrt_star/ompl_planner.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -8,7 +8,7 @@
 #include <ompl/geometric/planners/rrt/RRTstar.h>
 #include <ompl/util/Console.h>
 
-namespace sobits_intball2_gnc::guidance::jaxa
+namespace sobits_intball2_gnc::guidance::rrt_star
 {
 namespace
 {
@@ -137,4 +137,4 @@ Path omplSimplify(const mapping::OccupancyGrid &grid, const Path &input, const E
     applySimplify(*ss.getPathSimplifier(), path, simplify);
     return toPath(path);
 }
-}  // namespace sobits_intball2_gnc::guidance::jaxa
+}  // namespace sobits_intball2_gnc::guidance::rrt_star

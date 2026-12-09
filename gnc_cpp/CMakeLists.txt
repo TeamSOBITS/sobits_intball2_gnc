@@ -28,7 +28,7 @@ find_package(pybind11 REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(OpenMP REQUIRED)
 find_package(octomap REQUIRED)
-find_package(ompl REQUIRED)
+find_package(ompl QUIET)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(gazebo_msgs REQUIRED)
@@ -51,12 +51,10 @@ configure_file(
   @ONLY
 )
 
-add_library(gnc_cpp_core STATIC
+set(GNC_CPP_CORE_SOURCES
   src/control/jaxa_attitude_controller.cpp
   src/control/jaxa_position_controller.cpp
   src/control/jaxa_thrust_allocator.cpp
-  src/guidance/jaxa/local_planner.cpp
-  src/guidance/jaxa/ompl_planner.cpp
   src/guidance/minco/constraint_points.cpp
   src/guidance/minco/minco_planner.cpp
   src/guidance/minco/objective.cpp
@@ -71,6 +69,24 @@ add_library(gnc_cpp_core STATIC
   src/perception/depth_renderer.cpp
   src/perception/mesh_voxels.cpp
 )
+set(GNC_PYBIND_SOURCES
+  python/bindings.cpp
+)
+
+if(ompl_FOUND)
+  message(STATUS "OMPL found: enabling replan_rrt_star (OMPL RRT*) C++ bindings")
+  list(APPEND GNC_CPP_CORE_SOURCES
+    src/guidance/rrt_star/local_planner.cpp
+    src/guidance/rrt_star/ompl_planner.cpp
+  )
+  list(APPEND GNC_PYBIND_SOURCES
+    python/rrt_star_planner_bindings.cpp
+  )
+else()
+  message(STATUS "OMPL not found: building without replan_rrt_star (run install_scripts/ompl_rrt.sh to enable)")
+endif()
+
+add_library(gnc_cpp_core STATIC ${GNC_CPP_CORE_SOURCES})
 # pybind11モジュール（共有ライブラリ）にリンクするためPICが必要。LTOはpybind11_add_module
 # と揃える（分割前は全TUがモジュール内でLTOされていた）
 set_target_properties(gnc_cpp_core PROPERTIES
@@ -86,13 +102,19 @@ target_include_directories(gnc_cpp_core
     ${GCOPTER_INCLUDE_DIR}
     ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${OCTOMAP_INCLUDE_DIRS}
-    ${OMPL_INCLUDE_DIRS}
 )
-target_link_libraries(gnc_cpp_core PRIVATE OpenMP::OpenMP_CXX ${OCTOMAP_LIBRARIES} ${OMPL_LIBRARIES} tinyxml2::tinyxml2)
+target_link_libraries(gnc_cpp_core PRIVATE OpenMP::OpenMP_CXX ${OCTOMAP_LIBRARIES} tinyxml2::tinyxml2)
+if(ompl_FOUND)
+  target_include_directories(gnc_cpp_core PRIVATE ${OMPL_INCLUDE_DIRS})
+  target_link_libraries(gnc_cpp_core PRIVATE ${OMPL_LIBRARIES})
+endif()
 
-pybind11_add_module(sobits_intball2_gnc_cpp python/bindings.cpp python/jaxa_planner_bindings.cpp)
+pybind11_add_module(sobits_intball2_gnc_cpp ${GNC_PYBIND_SOURCES})
 target_include_directories(sobits_intball2_gnc_cpp PRIVATE ${GCOPTER_INCLUDE_DIR})
 target_link_libraries(sobits_intball2_gnc_cpp PRIVATE gnc_cpp_core)
+if(ompl_FOUND)
+  target_compile_definitions(sobits_intball2_gnc_cpp PRIVATE GNC_HAS_OMPL)
+endif()
 
 ament_get_python_install_dir(PYTHON_INSTALL_DIR)
 # ament_python_install_package()相当のPYTHONPATH環境フックを、コンパイル済み

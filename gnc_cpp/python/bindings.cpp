@@ -22,7 +22,9 @@
 
 namespace py = pybind11;
 
-void registerJaxaPlanner(py::module_ &m);
+#ifdef GNC_HAS_OMPL
+void registerRrtStarPlanner(py::module_ &m);
+#endif
 
 namespace
 {
@@ -419,7 +421,12 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
         "via_half_width/wrench_safety_margin: same meaning as plan_minco. "
         "Returns (success, error_code, segment_times, coeffs_flat, duration).");
 
-  registerJaxaPlanner(m);
+#ifdef GNC_HAS_OMPL
+  m.attr("HAS_OMPL") = true;
+  registerRrtStarPlanner(m);
+#else
+  m.attr("HAS_OMPL") = false;
+#endif
 
   namespace control = sobits_intball2_gnc::control;
   py::class_<control::JaxaPositionController>(m, "JaxaPositionController",

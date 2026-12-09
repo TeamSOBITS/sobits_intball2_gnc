@@ -139,8 +139,8 @@ class GuidanceExecutor:
                  align_tolerance_deg=3.0, align_timeout=60.0,
                  align_settle_time=0.5, rate=50.0,
                  camera_forward_axis=None, speed_path_publisher=None,
-                 local_speed_path_publisher=None, jaxa_path_publisher=None,
-                 jaxa_tracking_point_publisher=None,
+                 local_speed_path_publisher=None, rrt_star_path_publisher=None,
+                 rrt_star_tracking_point_publisher=None,
                  path_preview_points=20, max_accel=None,
                  align_pos_tolerance_m=0.05, align_pos_settle_time=0.5,
                  align_pos_timeout=10.0, tf_staleness_timeout=1.0,
@@ -208,10 +208,10 @@ class GuidanceExecutor:
         # docstring.
         self._speed_path_pub = speed_path_publisher
         self._local_speed_path_pub = local_speed_path_publisher
-        # Optional RViz-only views of the jaxa_rrt tracker: its waypoint path
+        # Optional RViz-only views of the replan_rrt_star tracker: its waypoint path
         # (PathPublisher, on every new path) and tracking point (PointMarkerPublisher).
-        self._jaxa_path_pub = jaxa_path_publisher
-        self._jaxa_tracking_point_pub = jaxa_tracking_point_publisher
+        self._rrt_star_path_pub = rrt_star_path_publisher
+        self._rrt_star_tracking_point_pub = rrt_star_tracking_point_publisher
         self._path_preview_points = int(path_preview_points)
         # Real actuator-derived budget for the static/TOPP-RA path (docs/
         # 2026-08-28_constrained_trajectory_generation_research.md,
@@ -326,15 +326,15 @@ class GuidanceExecutor:
                 minco_accel_limit=0.0563, minco_ang_accel_limit=0.602,
                 global_planner="straight",
                 min_snap_order=4, min_snap_optimize_segment_times=True,
-                jaxa_lookahead_m=0.11,
-                jaxa_ompl_solve_time_s=0.1, jaxa_max_attempts=50,
-                jaxa_collision_check_period=0.05, jaxa_goal_facing_hold_m=0.3,
-                jaxa_attitude_mode="path", jaxa_path_facing_ahead_m=0.5,
-                jaxa_path_facing_max_rate_deg=20.0,
-                jaxa_rrt_bounds=(9.6, -11.9, 3.6, 12.3, -2.4, 6.0)):
+                rrt_star_lookahead_m=0.11,
+                rrt_star_ompl_solve_time_s=0.1, rrt_star_max_attempts=50,
+                rrt_star_collision_check_period=0.05, rrt_star_goal_facing_hold_m=0.3,
+                rrt_star_path_facing_ahead_m=0.5,
+                rrt_star_path_facing_max_rate_deg=20.0,
+                rrt_star_bounds=(9.6, -11.9, 3.6, 12.3, -2.4, 6.0)):
         """Run one move-to-target goal; returns a ``STATUS_*`` constant.
 
-        ``jaxa_*``: ``"jaxa_rrt"`` only (docs/jaxa_baseline_gazebo_port_plan.md 5 節).
+        ``rrt_star_*``: ``"replan_rrt_star"`` only (Nishishita et al., IAC 2022).
 
         ``via_waypoints``: an optional ordered list of interior relay points
         (already TF-resolved to ``[x, y, z]`` positions by the caller, e.g.
@@ -585,13 +585,13 @@ class GuidanceExecutor:
                 reference_route=reference_route,
                 attitude_mode=mode,
                 look_at_target_fn=look_at_target_fn,
-                jaxa_options=dict(
-                    lookahead_m=jaxa_lookahead_m, ompl_solve_time_s=jaxa_ompl_solve_time_s,
-                    max_attempts=int(jaxa_max_attempts),
-                    collision_check_period=jaxa_collision_check_period,
-                    goal_facing_hold_m=jaxa_goal_facing_hold_m, bounds=list(jaxa_rrt_bounds),
-                    attitude_mode=jaxa_attitude_mode, path_facing_ahead_m=jaxa_path_facing_ahead_m,
-                    path_facing_max_rate_deg=jaxa_path_facing_max_rate_deg),
+                rrt_star_options=dict(
+                    lookahead_m=rrt_star_lookahead_m, ompl_solve_time_s=rrt_star_ompl_solve_time_s,
+                    max_attempts=int(rrt_star_max_attempts),
+                    collision_check_period=rrt_star_collision_check_period,
+                    goal_facing_hold_m=rrt_star_goal_facing_hold_m, bounds=list(rrt_star_bounds),
+                    path_facing_ahead_m=rrt_star_path_facing_ahead_m,
+                    path_facing_max_rate_deg=rrt_star_path_facing_max_rate_deg),
             )
         except TrajectoryBuildError as exc:
             self._log.error("[GuidanceExecutor] %s, aborting" % exc)
@@ -600,7 +600,7 @@ class GuidanceExecutor:
         if self._speed_path_pub is not None and traj is not None:
             self._publish_speed_path_preview(traj)
         self._publish_local_speed_path_preview(tracker)
-        self._publish_jaxa_path(tracker)
+        self._publish_rrt_star_path(tracker)
 
         status = self._run_trajectory(tracker, p_target, feedback_cb, is_cancel_requested)
         if status != STATUS_SUCCESS:
@@ -804,11 +804,11 @@ class GuidanceExecutor:
             return
         self._publish_speed_path_preview(local_traj, self._local_speed_path_pub)
 
-    def _publish_jaxa_path(self, tracker):
+    def _publish_rrt_star_path(self, tracker):
         path = getattr(tracker, "path", None)
-        if self._jaxa_path_pub is None or path is None:
+        if self._rrt_star_path_pub is None or path is None:
             return
-        self._jaxa_path_pub.publish([(point, (0.0, 0.0, 0.0, 1.0)) for point in path])
+        self._rrt_star_path_pub.publish([(point, (0.0, 0.0, 0.0, 1.0)) for point in path])
 
     def _publish_speed_path_preview(self, traj, publisher=None):
         """Publish ``traj``'s current shape to ``self._speed_path_pub``, for
@@ -869,9 +869,9 @@ class GuidanceExecutor:
                 if self._speed_path_pub is not None and getattr(tracker, "trajectory", None) is not None:
                     self._publish_speed_path_preview(tracker.trajectory)
                 self._publish_local_speed_path_preview(tracker)
-                self._publish_jaxa_path(tracker)
-            if self._jaxa_tracking_point_pub is not None and hasattr(tracker, "path"):
-                self._jaxa_tracking_point_pub.publish(p)
+                self._publish_rrt_star_path(tracker)
+            if self._rrt_star_tracking_point_pub is not None and hasattr(tracker, "path"):
+                self._rrt_star_tracking_point_pub.publish(p)
             fallback_events = getattr(tracker, "fallback_events", None)
             if fallback_events is not None:
                 new_reasons = fallback_events[fallbacks_logged:]
@@ -895,12 +895,12 @@ class GuidanceExecutor:
                         % (reason, sample_t)
                     )
 
-            # jaxa_rrt: no timed trajectory; a failed plan ends the goal.
+            # replan_rrt_star: no timed trajectory; a failed plan ends the goal.
             if getattr(tracker, "failed", None) is not None:
                 self._log.error("[GuidanceExecutor] planning failed mid-goal (%s), aborting"
                                 % tracker.failed)
                 return STATUS_PLANNING_FAILED
-            # jaxa_rrt's total_duration is inf until its tracking point reaches the
+            # replan_rrt_star's total_duration is inf until its tracking point reaches the
             # goal; the action's Duration feedback cannot carry inf, so report 0 (unknown).
             time_to_go = max(0.0, tracker.total_duration - elapsed)
             if not np.isfinite(time_to_go):

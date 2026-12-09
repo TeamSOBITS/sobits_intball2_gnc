@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Single-point sphere marker for RViz (visualization only).
 
-ROS I/O wrapper (does not subclass Node). Used for the jaxa_rrt tracking point
-(``/gnc/jaxa_tracking_point``): its ``p_des`` goes out on
+ROS I/O wrapper (does not subclass Node). Used for the replan_rrt_star tracking point
+(``/gnc/rrt_star_tracking_point``): its ``p_des`` goes out on
 ``/gnc/trajectory_setpoint``, which RViz cannot display.
 """
 from rclpy.node import Node

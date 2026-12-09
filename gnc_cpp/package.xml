@@ -13,7 +13,7 @@
   <depend>pybind11-dev</depend>
   <depend>eigen</depend>
   <depend>liboctomap-dev</depend>
-  <depend>ompl</depend>
+  <!-- Optional: ompl (installed via install_scripts/ompl_rrt.sh for replan_rrt_star) -->
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
   <depend>gazebo_msgs</depend>

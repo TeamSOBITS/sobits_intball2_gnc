@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace sobits_intball2_gnc::guidance::jaxa
+namespace sobits_intball2_gnc::guidance::rrt_star
 {
 using Path = std::vector<Eigen::Vector3d>;
 
@@ -54,4 +54,4 @@ bool pathIsFree(const Path &path, const mapping::OccupancyGrid &grid,
                 const Eigen::Vector3d &lower, const Eigen::Vector3d &upper);
 std::pair<Eigen::Vector3d, int> trackingPoint(const Path &path, const Eigen::Vector3d &position,
                                            double lookahead);
-}  // namespace sobits_intball2_gnc::guidance::jaxa
+}  // namespace sobits_intball2_gnc::guidance::rrt_star

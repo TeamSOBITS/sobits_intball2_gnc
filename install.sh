@@ -6,9 +6,8 @@ echo "Updating package list..."
 sudo apt-get install -y \
     zenity \
     pybind11-dev \
-    ros-humble-ompl \
     ros-humble-gazebo-msgs  # virtual_camera_node (/gazebo/model_states)
-# ros-humble-ompl: sobits_intball2_gnc_cpp の jaxa_rrt（RRT*、gnc_cpp/CMakeLists.txt の find_package(ompl)）
+# Optional planners: install_scripts/toppra.sh (static_toppra), install_scripts/ompl_rrt.sh (replan_rrt_star)
 
 # C++実装パッケージ（sobits_intball2_gnc_cpp、本リポジトリ直下のgnc_cpp/に
 # gnc_py/と並ぶ別colconパッケージとして配置）のMINCO軌道最適化用gcopterヘッダ取得

@@ -1,76 +1,63 @@
 #!/usr/bin/env python3
-"""Tracking-point tracker of the JAXA Int-Ball2 baseline (ROS-agnostic).
+"""Tracking-point RRT* replanning tracker (``replan_rrt_star``, ROS-agnostic).
 
-Drives :mod:`~sobits_intball2_gnc.guidance.planners.rrt_star.jaxa_rrt_local_planner`
-(IAC-22-D1.6.2 3.1-3.2) behind the ``BaseTrajectoryTracker`` contract:
-``sample(t)`` returns the paper's tracking point as ``p_des`` with
-``v_des = a_des = 0`` (feedback only), so there is no timed trajectory.
+Re-implements T. Nishishita et al., "Dynamic Motion Planning of FPV Camera
+Free-Flyers for Autonomous Crew Tracking and Collision Avoidance", IAC-22-D1.6.2
+(2022), Sec. 3.1-3.2 behind the ``BaseTrajectoryTracker`` contract:
+:mod:`~sobits_intball2_gnc.guidance.planners.rrt_star.rrt_star_local_planner`
+plans collision-free RRT* + B-spline local paths, and ``sample(t)`` returns the
+paper's tracking point as ``p_des`` with ``v_des = a_des = 0`` (feedback only).
 
-- The global path is the straight line from the start to the goal, or, with
-  ``reference_route``, the shared pre-departure route (A* shortcut polyline,
-  the one the MINCO tracker gets) with its ends set to the start and the goal
-  and densified to ``REFERENCE_SPACING_M``: the tracking point takes the
-  nearest vertex's segment, so a sparse polyline cuts every corner from far
-  before it (docs/archive/2026-10-05_jaxa_astar_global_corner_offline.md). The shape is
-  not changed and corners are not rounded. It is followed as is while it is
-  free; the local planner runs only
-  when it is blocked (paper Sec. 3: a local path is generated "when obstacles
-  exist on the predefined global path"). The local path rejoins the global
-  path (paper Fig. 2(a)): RRT* runs from the vehicle to the point
-  ``_REJOIN_MARGIN_M`` past the last blocked stretch of the global path ahead
-  of the vehicle (the goal if that is beyond it), and
-  the global path continues from there to the goal. The rejoin rule is ours;
-  with nothing blocked on the global path ahead (only the current path
-  collides) the local path goes to the goal.
+- Global path: straight line from start to goal, or the shared pre-departure
+  ``reference_route`` (A* shortcut polyline) densified to
+  ``REFERENCE_SPACING_M``. Followed as-is while collision-free; local RRT*
+  runs only when blocked and rejoins ``_REJOIN_MARGIN_M`` past the last blocked
+  stretch ahead.
 - Replans when the remaining path collides (checked every
   ``collision_check_period``). With ``async_replan`` the solve runs in a
-  background thread and the old path is followed until it finishes, since a
-  solve must not stall the 50 Hz setpoint loop. Native planning releases the
-  GIL and reads a snapshot so depth integration can continue.
-- Attitude: the paper's shot orientation planner points the camera at a target
-  independently of the path, keeping the image level; with no shooting target
-  the goal is the target (``attitude_mode="goal"``). The camera axis
-  is pointed with ``compute_q_des``, which keeps the current roll (as pre_align
-  and face travel do), so a level start stays level whichever way up the vehicle
-  is. ``attitude_mode="path"`` (ours, the default; not in the paper) points it at the point
-  ``path_facing_ahead_m`` along the current path instead, as replan_minco's face
-  travel does, turning at most ``path_facing_max_rate_deg`` per second. Within
-  ``goal_facing_hold_m`` of the goal the last attitude is held in both modes,
-  since the direction flips when the vehicle passes the goal (ours; not in the
-  paper).
-- ``total_duration`` is ``inf`` until the tracking point has reached the goal,
-  then that time, so the executor's position-convergence check starts there.
+  background thread while the old path is followed.
+- Attitude: unified with ``guidance.attitude_reference_mode``:
+  - ``"fixed"``: hold ``q0`` in flight.
+  - ``"face_travel"`` (default): point ``forward_axis`` at the point
+    ``path_facing_ahead_m`` along the current path, rate-limited to
+    ``path_facing_max_rate_deg`` [deg/s] and held within ``goal_facing_hold_m``
+    of the goal.
+  - ``"look_at"``: point ``forward_axis`` at ``look_at_target_fn()`` (falling
+    back to the goal position when ``look_at_target_fn`` is ``None``) via
+    :func:`compute_look_at_q_des` with roll preservation, rate limiting, and
+    singularity/TF-dropout hold.
+- ``total_duration`` is ``inf`` until the tracking point reaches the goal, then
+  that time, so the executor's position-convergence check starts there.
 - A failed plan sets ``failed`` (reason); the executor ends the goal.
-
-Design: docs/jaxa_baseline_gazebo_port_plan.md.
 """
 import threading
 import time
 
 import numpy as np
 
-from sobits_intball2_gnc.guidance.planners.rrt_star.jaxa_rrt_local_planner import (
-    JaxaPlanError,
+from sobits_intball2_gnc.guidance.planners.rrt_star.rrt_star_local_planner import (
+    RrtStarPlanError,
     path_is_free,
     plan_local_path,
     tracking_point,
 )
 from sobits_intball2_gnc.guidance.search.reference_route import densify
-from sobits_intball2_gnc.control.utils.quat_math import geodesic_angle, slerp
-from sobits_intball2_gnc.guidance.utils.attitude_reference import compute_q_des
+from sobits_intball2_gnc.guidance.utils.attitude_reference import (
+    DEFAULT_LOOK_AT_MIN_DISTANCE,
+    compute_look_at_q_des,
+    compute_q_des,
+    resolve_attitude_mode,
+)
 
 _ZERO3 = np.zeros(3)
 # Same spacing the MINCO tracker densifies the shared route to.
 REFERENCE_SPACING_M = 0.25
 # Rejoin this far past the last blocked sample of the global path: with depth only the seen
-# face of an obstacle is occupied, so the first free sample can lie inside it (ours, not in
-# the paper; 0.6 m box depth + 2 x 0.2 m inflation).
+# face of an obstacle is occupied, so the first free sample can lie inside it
+# (0.6 m box depth + 2 x 0.2 m inflation).
 _REJOIN_MARGIN_M = 1.0
 # Each replan draws fresh RRT* seeds (attempts use seed .. seed + max_attempts - 1).
 _SEED_STRIDE = 100
-
-
-ATTITUDE_MODES = ("goal", "path")
 
 
 def point_ahead(path, p, ahead):
@@ -95,42 +82,43 @@ def point_ahead(path, p, ahead):
     return np.asarray(path[-1], dtype=float)
 
 
-class JaxaTrackingPointTracker:
-    """See module docstring.
+class ReplanRrtStarTracker:
+    """Tracking-point RRT* replanning tracker (Nishishita et al., IAC 2022).
 
     Args:
         p0, p_target: start and goal positions.
         pose_fn: ``() -> (pos, quat, stamp)`` or ``None`` (TF).
         tf_fresh_fn: ``(stamp) -> bool``; stale poses hold the last setpoint.
         q0: current attitude (its roll is kept).
-        forward_axis: body camera axis pointed at the goal.
+        forward_axis: body camera axis pointed toward travel or look-at target.
         obstacle_grid: inflated occupancy grid (``inflated_occupied``).
         bounds: ``(lower, upper)`` RRT* sampling box.
         lookahead_m: the paper's ``d``.
-        config: :class:`JaxaPlannerConfig`.
+        config: :class:`RrtStarPlannerConfig`.
         collision_check_period, goal_facing_hold_m: see module docstring.
         async_replan: solve replans in a background thread.
         reference_route: shared route polyline (>= 2 points) used as the global
             path in place of the start-goal line; its ends are replaced by
             ``p0`` and ``p_target``, as the MINCO tracker does.
         seed: first RRT* seed.
-        attitude_mode: ``"goal"`` faces the goal, ``"path"`` faces the path ahead
-            (see the module docstring).
-        path_facing_ahead_m, path_facing_max_rate_deg: ``"path"`` only; how far
-            along the path to look and the turn rate limit [deg/s].
+        attitude_mode: unified ``"fixed"`` | ``"face_travel"`` | ``"look_at"``.
+        look_at_target_fn: optional ``() -> np.ndarray | None`` callback used
+            in ``"look_at"`` mode (defaults to ``p_target`` when ``None``).
+        path_facing_ahead_m, path_facing_max_rate_deg: look-ahead distance along
+            the path (``"face_travel"``) and turn rate limit [deg/s].
 
-    Raises :class:`JaxaPlanError` if the initial plan fails.
+    Raises :class:`RrtStarPlanError` if the initial plan fails.
     """
 
     def __init__(self, p0, p_target, pose_fn, tf_fresh_fn, q0, obstacle_grid, bounds,
                  lookahead_m, config, collision_check_period, goal_facing_hold_m,
                  forward_axis=(1.0, 0.0, 0.0), async_replan=True, seed=0, reference_route=None,
-                 attitude_mode="path", path_facing_ahead_m=0.5, path_facing_max_rate_deg=20.0):
-        if attitude_mode not in ATTITUDE_MODES:
-            raise ValueError("attitude_mode must be one of %s, got %r" % (ATTITUDE_MODES, attitude_mode))
+                 attitude_mode="face_travel", look_at_target_fn=None,
+                 path_facing_ahead_m=0.5, path_facing_max_rate_deg=20.0):
+        self._attitude_mode = resolve_attitude_mode(attitude_mode)
         if path_facing_ahead_m <= 0.0 or path_facing_max_rate_deg <= 0.0:
             raise ValueError("path_facing_ahead_m and path_facing_max_rate_deg must be positive")
-        self._attitude_mode = attitude_mode
+        self._look_at_target_fn = look_at_target_fn
         self._facing_ahead = float(path_facing_ahead_m)
         self._facing_max_rate = np.radians(float(path_facing_max_rate_deg))
         self._goal = np.asarray(p_target, dtype=float)
@@ -145,8 +133,10 @@ class JaxaTrackingPointTracker:
         self._async = bool(async_replan)
         self._seed = int(seed)
         self._forward_axis = np.asarray(forward_axis, dtype=float)
-        self._q = self._facing_goal(np.asarray(p0, dtype=float), np.asarray(q0, dtype=float))
-        self._p_hold = np.asarray(p0, dtype=float)
+        p0_arr = np.asarray(p0, dtype=float)
+        q0_arr = np.asarray(q0, dtype=float)
+        self._q = q0_arr.copy()
+        self._p_hold = p0_arr.copy()
         self._last_t = None
         self._since_check = np.inf
         self._goal_reached_t = None
@@ -164,22 +154,24 @@ class JaxaTrackingPointTracker:
         self.last_replan_attempts = None
         self.plans = []
         if reference_route is None:
-            self._global_path = np.array([p0, self._goal], dtype=float)
+            self._global_path = np.array([p0_arr, self._goal], dtype=float)
         else:
             route = np.asarray(reference_route, dtype=float).reshape(-1, 3)
             if len(route) < 2:
                 raise ValueError("reference_route needs at least a start and a goal")
-            route = np.vstack((np.asarray(p0, dtype=float), route[1:-1], self._goal))
+            route = np.vstack((p0_arr, route[1:-1], self._goal))
             self._global_path = np.asarray(densify(route, REFERENCE_SPACING_M), dtype=float)
         legs = np.linalg.norm(np.diff(self._global_path, axis=0), axis=1)
         self._global_s = np.concatenate(([0.0], np.cumsum(legs)))
         if path_is_free(self._global_path, self._grid, self._bounds):
             path, info = self._global_path.copy(), {"plan_s": 0.0, "attempts": 0}
         else:
-            path, info = self._solve(p0)
+            path, info = self._solve(p0_arr)
         self._path = path
-        if self._attitude_mode == "path":
-            self._q = self._facing_path(np.asarray(p0, dtype=float), self._q, rate_limited=False)
+        if self._attitude_mode == "face_travel":
+            self._q = self._facing_path(p0_arr, self._q, rate_limited=False)
+        elif self._attitude_mode == "look_at":
+            self._q = self._facing_look_at(p0_arr, self._q, rate_limited=False)
         self.plans.append(info)
         self.last_replan_solve_seconds = info["plan_s"]
 
@@ -199,27 +191,47 @@ class JaxaTrackingPointTracker:
     def replanning_stopped(self):
         return self.failed is not None
 
-    def _facing_goal(self, p, q_prev):
-        return np.asarray(compute_q_des(self._goal - p, q_prev, 0.0, self._forward_axis), dtype=float)
+    def _facing_look_at(self, p, q_prev, rate_limited, dt=0.0):
+        if self._look_at_target_fn is not None:
+            target = self._look_at_target_fn()
+            min_dist = DEFAULT_LOOK_AT_MIN_DISTANCE
+        else:
+            target = self._goal
+            min_dist = max(self._hold_m, DEFAULT_LOOK_AT_MIN_DISTANCE)
+        return np.asarray(
+            compute_look_at_q_des(
+                p,
+                target,
+                q_prev,
+                forward_axis=self._forward_axis,
+                min_distance=min_dist,
+                dt=(dt if rate_limited else None),
+                max_angular_rate=(self._facing_max_rate if rate_limited else None),
+            ),
+            dtype=float,
+        )
 
     def _facing_path(self, p, q_prev, rate_limited, dt=0.0):
         direction = point_ahead(self._path, p, self._facing_ahead) - p
-        if np.linalg.norm(direction) < 1e-6:
-            return np.asarray(q_prev, dtype=float)
-        q_new = np.asarray(compute_q_des(direction, q_prev, 0.0, self._forward_axis), dtype=float)
-        if not rate_limited:
-            return q_new
-        step = self._facing_max_rate * dt
-        angle = geodesic_angle(q_prev, q_new)
-        if angle <= step or angle < 1e-9:
-            return q_new
-        return np.asarray(slerp(q_prev, q_new, step / angle), dtype=float)
+        return np.asarray(
+            compute_q_des(
+                direction,
+                q_prev,
+                1e-6,
+                forward_axis=self._forward_axis,
+                dt=(dt if rate_limited else None),
+                max_angular_rate=(self._facing_max_rate if rate_limited else None),
+            ),
+            dtype=float,
+        )
 
     def _next_attitude(self, p, dt):
+        if self._attitude_mode == "fixed":
+            return self._q
+        if self._attitude_mode == "look_at":
+            return self._facing_look_at(p, self._q, rate_limited=True, dt=dt)
         if np.linalg.norm(self._goal - p) <= self._hold_m:
             return self._q
-        if self._attitude_mode == "goal":
-            return self._facing_goal(p, self._q)
         return self._facing_path(p, self._q, rate_limited=True, dt=dt)
 
     def set_obstacle_grid(self, grid):
@@ -280,7 +292,7 @@ class JaxaTrackingPointTracker:
     def _solve_in_background(self, start):
         try:
             self._pending_result = self._solve(start)
-        except JaxaPlanError as error:
+        except RrtStarPlanError as error:
             self._pending_result = error
 
     def _start_replan(self, p):
@@ -288,7 +300,7 @@ class JaxaTrackingPointTracker:
             t0 = time.perf_counter()
             try:
                 result = self._solve(p)
-            except JaxaPlanError as error:
+            except RrtStarPlanError as error:
                 result = error
             self._adopt(result, 0.0, "sync", time.perf_counter() - t0)
             return
@@ -299,7 +311,7 @@ class JaxaTrackingPointTracker:
         self._pending_thread.start()
 
     def _adopt(self, result, lag, source, wall_s=None):
-        if isinstance(result, JaxaPlanError):
+        if isinstance(result, RrtStarPlanError):
             self.failed = str(result)
             self.plans.append({"plan_s": float("nan") if wall_s is None else wall_s, "attempts": 0})
             return

@@ -7,7 +7,7 @@ registry where every builder receives a unified
 and a mode-specific ``options`` dict. Planner implementations are imported lazily
 inside their builders so optional dependencies remain isolated.
 
-``jaxa_rrt`` is the JAXA IAC-22 baseline (docs/jaxa_baseline_gazebo_port_plan.md):
+``replan_rrt_star`` is the RRT* tracking-point replanner (Nishishita et al., IAC 2022):
 it has no timed trajectory, so ``build`` returns ``traj=None`` for it.
 ``replan_minco`` falls back to ``static_min_snap`` on failure; any other failure
 raises :class:`TrajectoryBuildError` and the goal is aborted.
@@ -287,22 +287,30 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
         return fallback_builder(fallback_ctx, {})
 
 
-def _build_jaxa_rrt(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+def _build_replan_rrt_star(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
     """``options``: ``lookahead_m``, ``bounds`` ([xmin, ymin, zmin, xmax, ymax, zmax]),
     ``collision_check_period``, ``goal_facing_hold_m``, the optional
-    ``attitude_mode``, ``path_facing_ahead_m``, ``path_facing_max_rate_deg``
-    and the :class:`JaxaPlannerConfig` fields."""
+    ``path_facing_ahead_m``, ``path_facing_max_rate_deg``, and
+    :class:`RrtStarPlannerConfig` fields. Attitude uses ``ctx.attitude_mode``
+    and ``ctx.look_at_target_fn``."""
     if ctx.reference_route is not None and ctx.via_waypoints:
         raise TrajectoryBuildError("reference_route and via_waypoints are exclusive")
     if ctx.obstacle_map is None:
-        raise TrajectoryBuildError("jaxa_rrt needs an obstacle map")
+        raise TrajectoryBuildError("replan_rrt_star needs an obstacle map")
     if ctx.via_waypoints:
-        raise TrajectoryBuildError("jaxa_rrt does not take via_waypoints")
+        raise TrajectoryBuildError("replan_rrt_star does not take via_waypoints")
 
-    from sobits_intball2_gnc.guidance.planners.rrt_star import (
-        jaxa_rrt_local_planner,
-        jaxa_tracking_point_tracker,
-    )
+    try:
+        from sobits_intball2_gnc.guidance.planners.rrt_star import (
+            replan_rrt_star_tracker,
+            rrt_star_local_planner,
+        )
+    except ImportError as exc:
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode='replan_rrt_star' requires optional "
+            "OMPL C++ bindings (%s); install OMPL with "
+            "install_scripts/ompl_rrt.sh and rebuild sobits_intball2_gnc_cpp" % exc
+        ) from exc
 
     opts = dict(options)
     bounds = [float(x) for x in opts.pop("bounds")]
@@ -313,12 +321,13 @@ def _build_jaxa_rrt(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any,
     tracker_kwargs.update(
         {
             key: opts.pop(key)
-            for key in ("attitude_mode", "path_facing_ahead_m", "path_facing_max_rate_deg")
+            for key in ("path_facing_ahead_m", "path_facing_max_rate_deg")
             if key in opts
         }
     )
+    attitude_mode = opts.pop("attitude_mode", ctx.attitude_mode)
     try:
-        tracker = jaxa_tracking_point_tracker.JaxaTrackingPointTracker(
+        tracker = replan_rrt_star_tracker.ReplanRrtStarTracker(
             ctx.p0,
             ctx.p_target,
             pose_fn=ctx.pose_fn,
@@ -326,21 +335,23 @@ def _build_jaxa_rrt(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any,
             q0=ctx.q0,
             obstacle_grid=ctx.obstacle_map.grid,
             bounds=(bounds[:3], bounds[3:]),
-            config=jaxa_rrt_local_planner.JaxaPlannerConfig(**opts),
+            config=rrt_star_local_planner.RrtStarPlannerConfig(**opts),
             forward_axis=ctx.forward_axis,
             async_replan=True,
             reference_route=ctx.reference_route,
+            attitude_mode=attitude_mode,
+            look_at_target_fn=ctx.look_at_target_fn,
             **tracker_kwargs,
         )
     except ValueError as exc:
-        raise TrajectoryBuildError("jaxa_rrt: %s" % exc) from exc
-    except jaxa_rrt_local_planner.JaxaPlanError as exc:
-        raise TrajectoryBuildError("jaxa_rrt initial plan failed (%s)" % exc) from exc
+        raise TrajectoryBuildError("replan_rrt_star: %s" % exc) from exc
+    except rrt_star_local_planner.RrtStarPlanError as exc:
+        raise TrajectoryBuildError("replan_rrt_star initial plan failed (%s)" % exc) from exc
     if ctx.register_obstacle_tracker is not None:
         ctx.register_obstacle_tracker(tracker)
     if ctx.logger is not None:
         ctx.logger.info(
-            "[TrackerBuilder] jaxa_rrt initial plan took %.2fs (%d attempt(s), %d waypoints)"
+            "[TrackerBuilder] replan_rrt_star initial plan took %.2fs (%d attempt(s), %d waypoints)"
             % (tracker.last_replan_solve_seconds, tracker.plans[0]["attempts"], len(tracker.path))
         )
     return tracker, None
@@ -351,7 +362,7 @@ DEFAULT_TRACKER_BUILDERS: Dict[str, BuilderFn] = {
     "static_minco": _build_static_minco,
     "static_min_snap": _build_static_min_snap,
     "replan_minco": _build_replan_minco,
-    "jaxa_rrt": _build_jaxa_rrt,
+    "replan_rrt_star": _build_replan_rrt_star,
 }
 
 TRAJECTORY_TRACKING_MODES = frozenset(DEFAULT_TRACKER_BUILDERS.keys())
@@ -363,7 +374,7 @@ class TrackerBuilder:
     Args mirror ``GuidanceExecutor``'s of the same names; ``tf_fresh_fn`` is its
     TF-liveness check, ``stop_profile_fn(p, v, q, omega)`` the emergency-stop
     profile for obstacle avoidance (``None`` = no emergency stop). While an
-    obstacle-avoiding ``replan_minco`` or ``jaxa_rrt`` goal runs, grids rebuilt
+    obstacle-avoiding ``replan_minco`` or ``replan_rrt_star`` goal runs, grids rebuilt
     by ``obstacle_map`` are handed to its tracker.
     """
 
@@ -489,14 +500,14 @@ class TrackerBuilder:
         minco_report_wrench_use=True,
         min_snap_order=4,
         min_snap_optimize_segment_times=True,
-        jaxa_options=None,
+        rrt_star_options=None,
         reference_route=None,
         attitude_mode=None,
         look_at_target_fn=None,
         mode_options=None,
     ):
         """Returns ``(tracker, traj)``: ``traj`` is the trajectory to preview (the
-        tracked one, the global one for ``replan_minco``, ``None`` for ``jaxa_rrt``).
+        tracked one, the global one for ``replan_minco``, ``None`` for ``replan_rrt_star``).
         ``forward_axis`` must already be resolved (never ``None``).
         Raises :class:`TrajectoryBuildError` if no trajectory can be built."""
         ctx = self.make_context(
@@ -542,8 +553,8 @@ class TrackerBuilder:
                 "order": min_snap_order,
                 "optimize_segment_times": min_snap_optimize_segment_times,
             }
-        elif mode == "jaxa_rrt":
-            options = dict(jaxa_options or {})
+        elif mode == "replan_rrt_star":
+            options = dict(rrt_star_options or {})
         else:
             options = {}
         return self.build_from_context(mode, ctx, options)

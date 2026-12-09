@@ -1,4 +1,4 @@
-"""Unit tests for the JAXA IAC-22 baseline local planner (jaxa_rrt_local_planner)."""
+"""Unit tests for the RRT* local planner (Nishishita et al., IAC 2022)."""
 import os
 from dataclasses import dataclass
 
@@ -6,15 +6,21 @@ import numpy as np
 import pytest
 import yaml
 
-from sobits_intball2_gnc.guidance.planners.rrt_star.jaxa_rrt_local_planner import (
-    JaxaPlanError,
-    JaxaPlannerConfig,
-    RRTStar,
-    bspline_waypoints,
-    path_is_free,
-    plan_local_path,
-    tracking_point,
-)
+try:
+    from sobits_intball2_gnc.guidance.planners.rrt_star.rrt_star_local_planner import (
+        RrtStarPlanError,
+        RrtStarPlannerConfig,
+        RRTStar,
+        bspline_waypoints,
+        path_is_free,
+        plan_local_path,
+        tracking_point,
+    )
+    _HAS_OMPL = True
+except ImportError:
+    _HAS_OMPL = False
+
+pytestmark = pytest.mark.skipif(not _HAS_OMPL, reason="OMPL RRT* bindings are not built")
 
 BOUNDS = ([0.0, -1.0, -1.0], [4.0, 1.0, 1.0])
 
@@ -94,7 +100,7 @@ def test_rrt_star_avoids_a_wall_and_raises_on_occupied_start():
     grid = make_grid([([2.0, 0.0, 0.0], [0.2, 0.6, 1.0])])  # gap only at |y| > 0.6
     path = RRTStar(grid, BOUNDS, seed=0).plan([0.5, 0.0, 0.0], [3.5, 0.0, 0.0])
     assert path_is_free(path, grid, BOUNDS)
-    with pytest.raises(JaxaPlanError, match="start occupied"):
+    with pytest.raises(RrtStarPlanError, match="start occupied"):
         RRTStar(grid, BOUNDS, seed=0).plan([2.0, 0.0, 0.0], [3.5, 0.0, 0.0])
 
 
@@ -102,7 +108,7 @@ def test_plan_local_path_returns_collision_free_waypoints():
     grid = make_grid([([2.0, 0.0, 0.0], [0.2, 0.4, 1.0])])
     for planner in ("ompl", "rrt"):
         path, info = plan_local_path(np.array([0.5, 0., 0.]), np.array([3.5, 0., 0.]), grid, BOUNDS,
-                                     seed=0, config=JaxaPlannerConfig(planner=planner))
+                                     seed=0, config=RrtStarPlannerConfig(planner=planner))
         assert path_is_free(path, grid, BOUNDS)
         np.testing.assert_allclose(path[0], [0.5, 0., 0.])
         np.testing.assert_allclose(path[-1], [3.5, 0., 0.])
@@ -110,13 +116,13 @@ def test_plan_local_path_returns_collision_free_waypoints():
 
 
 def test_ompl_plan_is_the_default_and_raises_after_max_attempts():
-    assert JaxaPlannerConfig().planner == "ompl"
+    assert RrtStarPlannerConfig().planner == "ompl"
     wall = make_grid([([2.0, 0.0, 0.0], [0.2, 1.5, 1.5])])  # no way around inside BOUNDS
-    with pytest.raises(JaxaPlanError, match="after 3 attempts"):
+    with pytest.raises(RrtStarPlanError, match="after 3 attempts"):
         plan_local_path([.5, 0, 0], [3.5, 0, 0], wall, BOUNDS, 0,
-                        JaxaPlannerConfig(max_attempts=3, ompl_solve_time_s=0.02))
-    with pytest.raises(JaxaPlanError, match="start occupied"):
-        plan_local_path([2.0, 0, 0], [3.5, 0, 0], wall, BOUNDS, 0, JaxaPlannerConfig())
+                        RrtStarPlannerConfig(max_attempts=3, ompl_solve_time_s=0.02))
+    with pytest.raises(RrtStarPlanError, match="start occupied"):
+        plan_local_path([2.0, 0, 0], [3.5, 0, 0], wall, BOUNDS, 0, RrtStarPlannerConfig())
 
 
 @pytest.mark.parametrize("count", [2, 3, 4, 5, 10, 30])
@@ -159,12 +165,12 @@ def test_native_full_plan_matches_reference_across_paper_layouts(layout, seed):
     scenario = _paper_scenario(layout)
     for center, half in scenario.boxes:
         grid.add_box(center.tolist(), half.tolist())
-    config = JaxaPlannerConfig(planner="rrt", max_attempts=5)
+    config = RrtStarPlannerConfig(planner="rrt", max_attempts=5)
     try:
         expected, ref_info = reference.plan_local_path(
             scenario.start, scenario.goal, grid, _JEM_BOUNDS, seed, config)
     except reference.JaxaPlanError as error:
-        with pytest.raises(JaxaPlanError) as native_error:
+        with pytest.raises(RrtStarPlanError) as native_error:
             plan_local_path(scenario.start, scenario.goal, grid, _JEM_BOUNDS, seed, config)
         assert str(native_error.value) == str(error)
     else:
@@ -182,7 +188,7 @@ def test_native_forwards_nondefault_configuration(options):
     import jaxa_python_reference as reference
 
     grid = make_grid()
-    config = JaxaPlannerConfig(planner="rrt", **options)
+    config = RrtStarPlannerConfig(planner="rrt", **options)
     start, goal = np.array([.5, 0, 0]), np.array([3.5, 0, 0])
     actual, info = plan_local_path(start, goal, grid, BOUNDS, 0, config)
     expected, ref_info = reference.plan_local_path(start, goal, grid, BOUNDS, 0, config)
@@ -198,12 +204,12 @@ def test_native_forwards_nondefault_configuration(options):
 ])
 def test_invalid_config_is_rejected(options):
     with pytest.raises(ValueError, match="configuration"):
-        plan_local_path([.5, 0, 0], [3.5, 0, 0], make_grid(), BOUNDS, 0, JaxaPlannerConfig(**options))
+        plan_local_path([.5, 0, 0], [3.5, 0, 0], make_grid(), BOUNDS, 0, RrtStarPlannerConfig(**options))
 
 
 def test_same_start_and_goal_returns_stationary_path():
     point = [.5, 0, 0]
-    path, info = plan_local_path(point, point, make_grid(), BOUNDS, 0, JaxaPlannerConfig())
+    path, info = plan_local_path(point, point, make_grid(), BOUNDS, 0, RrtStarPlannerConfig())
     np.testing.assert_allclose(path, [point, point])
     assert info["attempts"] == 1
     target, index = tracking_point(path, point, .3)
@@ -218,4 +224,4 @@ def test_same_start_and_goal_returns_stationary_path():
 ])
 def test_invalid_coordinates_are_rejected(start, goal, bounds):
     with pytest.raises(ValueError):
-        plan_local_path(start, goal, make_grid(), bounds, 0, JaxaPlannerConfig())
+        plan_local_path(start, goal, make_grid(), bounds, 0, RrtStarPlannerConfig())

@@ -52,7 +52,7 @@ def test_default_registry_matches_trajectory_tracking_modes():
         "static_minco",
         "static_min_snap",
         "replan_minco",
-        "jaxa_rrt",
+        "replan_rrt_star",
     }
     assert TRAJECTORY_TRACKING_MODES == frozenset(DEFAULT_TRACKER_BUILDERS.keys())
 

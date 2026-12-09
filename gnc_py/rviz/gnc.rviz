@@ -318,7 +318,7 @@ Visualization Manager:
       Length: 0.30000001192092896
       Line Style: Billboards
       Line Width: 0.029999999329447746
-      Name: "Guidance: JAXA local path"
+      Name: "Guidance: RRT* local path"
       Offset:
         X: 0
         Y: 0
@@ -334,11 +334,11 @@ Visualization Manager:
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /gnc/jaxa_local_path
+        Value: /gnc/rrt_star_local_path
       Value: true
     - Class: rviz_default_plugins/Marker
       Enabled: true
-      Name: "Guidance: JAXA tracking point"
+      Name: "Guidance: RRT* tracking point"
       Namespaces:
         point: true
       Topic:
@@ -347,7 +347,7 @@ Visualization Manager:
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /gnc/jaxa_tracking_point
+        Value: /gnc/rrt_star_tracking_point
       Value: true
     - Alpha: 1
       Buffer Length: 1

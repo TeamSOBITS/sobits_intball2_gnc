@@ -1590,7 +1590,7 @@ def test_execute_aligns_at_arrival_on_the_trackers_moved_goal(monkeypatch):
 
 
 class _UntimedTracker(_MovedGoalTracker):
-    """jaxa_rrt-like: total_duration is inf until the goal is reached."""
+    """replan_rrt_star-like: total_duration is inf until the goal is reached."""
 
     def __init__(self, goal_position):
         super().__init__(goal_position)
@@ -1644,19 +1644,19 @@ class _Recorder:
         self.published.append(value)
 
 
-def test_run_trajectory_publishes_the_jaxa_tracking_point_and_path():
+def test_run_trajectory_publishes_the_rrt_star_tracking_point_and_path():
     goal = [0.55, 0.0, 0.0]
     path_pub, point_pub = _Recorder(), _Recorder()
     executor = _make_executor(
         FakeTf(goal, [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
         FakeCheckpointPublisher(), *_make_clock(dt_per_spin=0.05), FakeLogger(),
         target_speed=1.0, align_pos_tolerance_m=0.05, align_pos_settle_time=0.2,
-        align_pos_timeout=5.0, jaxa_path_publisher=path_pub,
-        jaxa_tracking_point_publisher=point_pub,
+        align_pos_timeout=5.0, rrt_star_path_publisher=path_pub,
+        rrt_star_tracking_point_publisher=point_pub,
     )
     tracker = _UntimedTracker(goal)
     tracker.path = np.array([[0.0, 0.0, 0.0], goal])
-    executor._publish_jaxa_path(tracker)
+    executor._publish_rrt_star_path(tracker)
     status = executor._run_trajectory(tracker, goal, feedback_cb=lambda *a: None,
                                       is_cancel_requested=lambda: False)
     assert status == STATUS_SUCCESS
