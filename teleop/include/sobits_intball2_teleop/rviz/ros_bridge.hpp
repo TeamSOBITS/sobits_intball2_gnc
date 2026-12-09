@@ -35,6 +35,11 @@ public:
   bool freeDrift() const {return free_drift_;}
   double freeDriftSeconds() const;
   bool requestFreeDrift(bool on);
+  // Shared control (wall approach limit) in teleop_node, as the last state reports it. Turning it on or
+  // off calls the backend's service; the state then shows the result (false: service not available).
+  bool sharedControl() const {return state_["shared_control"].toBool();}
+  bool sharedControlReady() const {return state_["shared_control_ready"].toBool();}
+  bool requestSharedControl(bool on);
 Q_SIGNALS:
   void stateChanged();
   void freeDriftChanged();
@@ -54,7 +59,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr source_publisher_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr source_sub_, rotation_mode_sub_;
   QString rotation_mode_;
-  rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr free_drift_client_;
+  rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr free_drift_client_, shared_control_client_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr free_drift_sub_;
   rclcpp::Time free_drift_since_;
   bool free_drift_ = false;

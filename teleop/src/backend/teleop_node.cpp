@@ -1,5 +1,7 @@
 #include "sobits_intball2_teleop/backend/teleop_node.hpp"
 
+#include <ament_index_cpp/get_package_share_directory.hpp>
+
 #include <algorithm>
 #include <cmath>
 
@@ -50,11 +52,17 @@ std::array<double, 4> status_color(Status status)
     default: return {1.0, 0.2, 0.2, 0.8};   // StallStopped
   }
 }
+
+rclcpp::NodeOptions with_sim_time(const rclcpp::NodeOptions & options)
+{
+  auto overrides = options.parameter_overrides();   // keep the caller's (tests set shared_control.*)
+  overrides.emplace_back("use_sim_time", true);
+  return rclcpp::NodeOptions(options).parameter_overrides(overrides);
+}
 }  // namespace
 
 TeleopNode::TeleopNode(const rclcpp::NodeOptions & options)
-: rclcpp::Node("teleop_node", rclcpp::NodeOptions(options).parameter_overrides(
-      {rclcpp::Parameter("use_sim_time", true)})),
+: rclcpp::Node("teleop_node", with_sim_time(options)),
   link_(param(*this, "teleop.key_timeout", 0.5)), lease_(link_)
 {
   rate_ = param(*this, "teleop.rate", 50.0);
@@ -94,6 +102,7 @@ TeleopNode::TeleopNode(const rclcpp::NodeOptions & options)
   limits_ = limits_for(speed_level_, accel_level_);
   ref_ = std::make_unique<TeleopReference>(limits_, mass_, Vec3::Constant(inertia_),
     zonotope_envelope(A, fj_max, margin));
+  load_shared_control();
 
   // /tf only (not /tf_static): the vehicle pose is published dynamically, and a latched static
   // identity for the same edge must not win.
@@ -144,6 +153,9 @@ TeleopNode::TeleopNode(const rclcpp::NodeOptions & options)
   // Transport liveness uses the steady clock; simulation motion still uses the node's ROS clock.
   wire_timer_ = create_wall_timer(std::chrono::milliseconds(33), [this]() {publish_wire_state();});
   timer_ = rclcpp::create_timer(this, get_clock(), rclcpp::Duration::from_seconds(1.0 / rate_), [this]() {tick();});
+  shared_control_srv_ = create_service<std_srvs::srv::SetBool>(kSharedControlService,
+    [this](const std_srvs::srv::SetBool::Request::SharedPtr request,
+    std_srvs::srv::SetBool::Response::SharedPtr response) {on_set_shared_control(request, response);});
 
   RCLCPP_INFO(get_logger(),
     "TeleopNode up: vmax=%.3f m/s wmax=%.3f rad/s err=%.3f m/%.1f deg, frames %s <- %s, use_sim_time=%d",
@@ -237,6 +249,10 @@ void TeleopNode::publish_state(Status status)
   s.fan_duties = duties;
   s.fan_status = fan_status;
   s.fan_positions = fan_positions_;
+  s.shared_control = shared_control_on_;
+  s.shared_control_ready = esdf_ != nullptr;
+  s.assist = assist_;
+  s.wall_distance = wall_distance_;
   link_.set_state(s);
 }
 
@@ -326,6 +342,8 @@ void TeleopNode::tick()
   const double now = now_seconds();
   const double dt = last_t_ ? std::clamp(now - *last_t_, kMinDt, kMaxDt) : 1.0 / rate_;
   last_t_ = now;
+  assist_ = 0.0;            // set again below while the filter changes a command
+  wall_distance_ = -1.0;
   const KeyState key = link_.take_key();
   apply_levels(key);
   // The latch (set by an estop or a stall stop) ends once the key has been released. The input side
@@ -339,6 +357,7 @@ void TeleopNode::tick()
   if (!ctl_idle(now)) {return go_idle(Status::ControlBusy);}
   const Vec3 & p_meas = current->p;
   const Quat & q_meas = current->q;
+  if (esdf_ && esdf_->inside(p_meas)) {wall_distance_ = esdf_->distance(p_meas);}   // shown while idle too
 
   if (key.estop && (phase_ == Phase::Run || phase_ == Phase::Stopping)) {
     // Brake at the measured pose: the controller sees a small error and zero reference speed.
@@ -368,6 +387,7 @@ void TeleopNode::tick()
   if (phase_ == Phase::Run) {
     for (int i = 0; i < 6; ++i) {axes[i] = key.axes[i];}
   }
+  axes.head<3>() = shared_control(axes.head<3>(), p_meas, q_meas);
   const Setpoint sp = ref_->step(dt, axes, p_meas, q_meas);
   publish_setpoint(sp);
   if (phase_ == Phase::Stopping && ref_->at_rest()) {return go_idle(off);}
@@ -400,6 +420,71 @@ void TeleopNode::tick()
     RCLCPP_INFO(get_logger(), "teleop: %s", status_name(status).c_str());
     last_logged_ = status;
   }
+}
+
+void TeleopNode::load_shared_control()
+{
+  shared_control_on_ = param(*this, "shared_control.enabled", false);
+  cbf_params_.alpha = param(*this, "shared_control.alpha", cbf_params_.alpha);
+  cbf_params_.robot_radius = param(*this, "shared_control.robot_radius", cbf_params_.robot_radius);
+  cbf_params_.margin = param(*this, "shared_control.margin", cbf_params_.margin);
+  cbf_params_.lag_time = param(*this, "shared_control.lag_time", cbf_params_.lag_time);
+  cbf_params_.validate();
+  std::string path = param<std::string>(*this, "shared_control.esdf_file", "jem_esdf.json");
+  try {
+    if (path.empty() || path.front() != '/') {
+      path = ament_index_cpp::get_package_share_directory("sobits_intball2_gnc") + "/maps/" + path;
+    }
+    esdf_ = std::make_unique<EsdfMap>(EsdfMap::load(path));
+  } catch (const std::exception & e) {
+    // Teleop still works without the map; only the shared control is unavailable.
+    RCLCPP_WARN(get_logger(), "shared control unavailable (no distance map): %s", e.what());
+    esdf_.reset();
+    shared_control_on_ = false;
+  }
+  RCLCPP_INFO(get_logger(), "shared control %s: alpha=%.2f /s radius=%.3f m margin=%.3f m lag=%.2f s, map %s",
+    shared_control_on_ ? "ON" : "off", cbf_params_.alpha, cbf_params_.robot_radius, cbf_params_.margin,
+    cbf_params_.lag_time, esdf_ ? path.c_str() : "(none)");
+}
+
+// The operator's translation (body frame, fraction of the speed cap) after the shared control. The
+// distance is computed while off as well, for the state; the command changes only while on.
+Vec3 TeleopNode::shared_control(const Vec3 & linear, const Vec3 & p_meas, const Quat & q_meas)
+{
+  if (!esdf_) {return linear;}
+  // Braking: the weakest axis at the current acceleration level (the reference's own caps).
+  const CbfResult r = filter_linear(*esdf_, p_meas, q_meas, linear, limits_.vmax, limits_.acc.minCoeff(),
+    cbf_params_);
+  wall_distance_ = std::isfinite(r.distance) ? r.distance : -1.0;
+  if (!shared_control_on_) {return linear;}
+  if (r.reason != last_cbf_reason_) {   // log a change only, not every tick
+    last_cbf_reason_ = r.reason;
+    if (r.reason == CbfReason::None) {
+      RCLCPP_INFO(get_logger(), "shared control: distance available");
+    } else {
+      RCLCPP_WARN(get_logger(), "shared control: distance unknown (%s), translation stopped",
+        cbf_reason_name(r.reason));
+    }
+  }
+  assist_ = r.assist;
+  return r.linear;
+}
+
+void TeleopNode::on_set_shared_control(
+  const std_srvs::srv::SetBool::Request::SharedPtr request, std_srvs::srv::SetBool::Response::SharedPtr response)
+{
+  if (request->data && !esdf_) {
+    response->success = false;
+    response->message = "no distance map loaded (see the start-up log)";
+    return;
+  }
+  if (shared_control_on_ != request->data) {
+    shared_control_on_ = request->data;
+    last_cbf_reason_ = CbfReason::None;
+    RCLCPP_INFO(get_logger(), "shared control %s", shared_control_on_ ? "ON" : "off");
+  }
+  response->success = true;
+  response->message = shared_control_on_ ? "shared control on" : "shared control off";
 }
 
 void TeleopNode::on_key(const std_msgs::msg::String & msg)

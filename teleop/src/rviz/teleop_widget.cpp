@@ -165,6 +165,10 @@ void TeleopWidget::setRosState(const QJsonObject & data, bool connected)
   for (const auto & value : data["speed_values"].toArray()) {speeds_.append(value.toDouble());}
   for (const auto & value : data["accel_values"].toArray()) {accels_.append(value.toDouble());}
   speed_level_ = data["speed_level"].toInt(); accel_level_ = data["accel_level"].toInt();
+  state_.shared_control = data["shared_control"].toBool();
+  state_.shared_control_ready = data["shared_control_ready"].toBool();
+  state_.assist = data["assist"].toDouble(0.0);
+  state_.wall_distance = data["wall_distance"].toDouble(-1.0);
   state_.fan_status = data["fan_status"].toString().toUpper();
   const auto duties = data["fan_duties"].toArray();
   for (int i = 0; i < duties.size(); ++i) {state_.duties[i] = qRound(duties[i].toDouble() * 100);}
@@ -211,9 +215,26 @@ void TeleopWidget::paintEvent(QPaintEvent *)
   drawTranslation(p); drawRotation(p); drawLevels(p); drawErrors(p); drawFans(p);
 }
 
+QString TeleopWidget::sharedControlText() const
+{
+  if (!ros_connected_) {return {};}
+  if (!state_.shared_control_ready) {return "SHARED CTRL: NO MAP";}
+  if (!state_.shared_control) {return "SHARED CTRL OFF";}
+  const QString wall = state_.wall_distance < 0 ? QString("--") : QString::number(state_.wall_distance, 'f', 2);
+  return QString("SHARED CTRL ON · wall %1 m · assist %2%").arg(wall)
+         .arg(qRound(state_.assist * 100));
+}
+
 void TeleopWidget::drawTranslation(QPainter & p) const
 {
   section(p, 78, 192, "TRANSLATION  /  BODY FRAME");
+  // Shared control acts on the translation only, so it is shown here (like the rotation mode below).
+  const QString shared = sharedControlText();
+  if (!shared.isEmpty()) {
+    const bool on = state_.shared_control && state_.shared_control_ready;
+    const QColor color = !on ? muted : state_.assist > 0 ? yellow : QColor("#80c995");
+    label(p, 608, 102, shared, 12, color, Qt::AlignRight, true);
+  }
   label(p, 83, 128, "HORIZONTAL", 11, muted, Qt::AlignHCenter);
   label(p, 491, 120, "VERTICAL", 11, muted, Qt::AlignHCenter);
   line(p, {393, 114}, {393, 257}, border);

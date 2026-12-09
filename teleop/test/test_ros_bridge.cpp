@@ -6,6 +6,7 @@
 #include <QPushButton>
 #include <QWidget>
 #include <std_msgs/msg/string.hpp>
+#include <std_srvs/srv/set_bool.hpp>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QKeyEvent>
@@ -118,7 +119,8 @@ protected:
     const std::string tag = "/teleop_source_test_" + std::to_string(counter_++);
     auto options = rclcpp::NodeOptions().arguments({"--ros-args",
       "-r", "/gnc/teleop/state:=" + tag + "/state", "-r", "/gnc/teleop/key_state:=" + tag + "/key_state",
-      "-r", "/gnc/teleop/input_source:=" + tag + "/input_source"});
+      "-r", "/gnc/teleop/input_source:=" + tag + "/input_source",
+      "-r", "/gnc/teleop/set_shared_control:=" + tag + "/set_shared_control"});
     panel_node = std::make_shared<rclcpp::Node>("source_test_panel" + std::to_string(counter_), options);
     backend = std::make_shared<rclcpp::Node>("source_test_backend" + std::to_string(counter_), options);
     state_pub = backend->create_publisher<std_msgs::msg::String>(tag + "/state", rclcpp::QoS(1).reliable());
@@ -133,6 +135,13 @@ protected:
     source_sub = backend->create_subscription<std_msgs::msg::String>(tag + "/input_source",
       rclcpp::QoS(1).reliable().transient_local(),
       [this](std_msgs::msg::String::ConstSharedPtr m) {sources.push_back(m->data);});
+    // Fake shared control service: records the request and answers like teleop_node.
+    shared_srv = backend->create_service<std_srvs::srv::SetBool>(tag + "/set_shared_control",
+      [this](const std_srvs::srv::SetBool::Request::SharedPtr req, std_srvs::srv::SetBool::Response::SharedPtr res) {
+        shared_requests.push_back(req->data);
+        res->success = shared_ready || !req->data;
+        if (res->success) {shared_on = req->data;}
+      });
     executor.add_node(panel_node); executor.add_node(backend);
     viewport = std::make_unique<QWidget>(); KeyboardInput::instance().activate(viewport.get());
   }
@@ -161,6 +170,8 @@ protected:
   void sendState()
   {
     auto data = snapshot(); data["active_client_id"] = active_id;
+    data["shared_control"] = shared_on; data["shared_control_ready"] = shared_ready;
+    data["assist"] = shared_on ? assist : 0.0; data["wall_distance"] = 0.42;
     std_msgs::msg::String msg; msg.data = QJsonDocument(data).toJson().toStdString(); state_pub->publish(msg);
   }
   void setSource(const char * value)
@@ -177,6 +188,10 @@ protected:
     int n = 0; for (const auto & f : frames) {if (f["estop"].toBool()) {++n;}} return n;
   }
   bool keep_state = true;
+  bool shared_on = false, shared_ready = true;
+  double assist = 0.0;
+  std::vector<bool> shared_requests;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr shared_srv;
   QString active_id;
   static inline int counter_ = 0;
   std::shared_ptr<rclcpp::Node> panel_node, backend;
@@ -349,4 +364,74 @@ TEST(TeleopWidgetSource, LabelsAndHintFollowTheSource)
   widget.resize(640, 972); QImage image(widget.size(), QImage::Format_ARGB32); QPainter p(&image); widget.render(&p); p.end();
   QDir().mkpath("preview_images"); EXPECT_TRUE(image.save("preview_images/ros_state_joycon.png"));
   widget.setInputSource("keyboard"); EXPECT_TRUE(widget.hintText().startsWith("Enter on/off"));
+}
+
+// ---- Shared control button ---------------------------------------------------------------------
+TEST_F(SourceTest, SharedControlButtonCallsTheServiceAndFollowsTheBackendState)
+{
+  sobits_intball2_teleop::TeleopPanel disabled;
+  auto * off0 = disabled.findChild<QPushButton *>("shared_control");
+  ASSERT_NE(off0, nullptr);
+  EXPECT_FALSE(off0->isEnabled());                       // ROS disabled: grey
+
+  sobits_intball2_teleop::TeleopPanel panel;
+  bridge.reset(); auto * b = new RosBridge(panel_node, &panel); panel.setBridge(b);
+  sendState(); pump(300);
+  auto * button = panel.findChild<QPushButton *>("shared_control");
+  ASSERT_TRUE(button->isEnabled());
+  EXPECT_FALSE(button->isChecked());                     // off at start (the backend says so)
+  button->click(); pump(300);
+  ASSERT_EQ(shared_requests.size(), 1u);
+  EXPECT_TRUE(shared_requests[0]);
+  EXPECT_TRUE(button->isChecked());                      // on once the state says so
+  EXPECT_TRUE(b->sharedControl());
+  assist = 0.4; pump(200);
+  panel.resize(640, 1000); panel.show(); pump(100);
+  QDir().mkpath("preview_images"); EXPECT_TRUE(panel.grab().save("preview_images/panel_shared_control_on.png"));
+  button->click(); pump(300);
+  ASSERT_EQ(shared_requests.size(), 2u);
+  EXPECT_FALSE(shared_requests[1]);
+  EXPECT_FALSE(button->isChecked());
+  // Turned on from elsewhere (ros2 service call): the button follows the state.
+  shared_on = true; pump(200);
+  EXPECT_TRUE(button->isChecked());
+  // No map: the button is grey and unchecked.
+  shared_on = false; shared_ready = false; pump(200);
+  EXPECT_FALSE(button->isEnabled());
+  EXPECT_FALSE(button->isChecked());
+}
+TEST_F(SourceTest, SharedControlClickWithoutTheServiceChangesNothing)
+{
+  sobits_intball2_teleop::TeleopPanel panel;
+  bridge.reset(); auto * b = new RosBridge(panel_node, &panel); panel.setBridge(b);
+  shared_srv.reset(); pump(100);                         // the backend has no service
+  sendState(); pump(300);
+  auto * button = panel.findChild<QPushButton *>("shared_control");
+  ASSERT_TRUE(button->isEnabled());
+  button->click(); pump(300);
+  EXPECT_FALSE(button->isChecked());                     // not on: the state still says off
+  EXPECT_TRUE(shared_requests.empty());
+}
+TEST(TeleopWidgetSource, SharedControlLineFollowsTheState)
+{
+  using sobits_intball2_teleop::TeleopWidget;
+  TeleopWidget widget;
+  EXPECT_TRUE(widget.sharedControlText().isEmpty());     // disconnected: nothing
+  auto data = snapshot();
+  widget.setRosState(data, true);                        // a backend without the fields
+  EXPECT_EQ(widget.sharedControlText(), "SHARED CTRL: NO MAP");
+  data["shared_control_ready"] = true; data["shared_control"] = false; data["assist"] = 0.0;
+  data["wall_distance"] = 0.62;
+  widget.setRosState(data, true);
+  EXPECT_EQ(widget.sharedControlText(), "SHARED CTRL OFF");
+  data["shared_control"] = true; data["assist"] = 0.37; data["wall_distance"] = 0.234;
+  widget.setRosState(data, true);
+  EXPECT_EQ(widget.sharedControlText(), "SHARED CTRL ON · wall 0.23 m · assist 37%");
+  data["wall_distance"] = -1.0;
+  widget.setRosState(data, true);
+  EXPECT_EQ(widget.sharedControlText(), "SHARED CTRL ON · wall -- m · assist 37%");
+  data["wall_distance"] = 0.234;
+  widget.setRosState(data, true); widget.resize(640, 972);
+  QImage image(widget.size(), QImage::Format_ARGB32); QPainter p(&image); widget.render(&p); p.end();
+  QDir().mkpath("preview_images"); EXPECT_TRUE(image.save("preview_images/ros_shared_control_on.png"));
 }

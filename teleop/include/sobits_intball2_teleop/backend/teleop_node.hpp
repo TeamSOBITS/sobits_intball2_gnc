@@ -8,10 +8,16 @@
 //
 // Start it only while no /gnc/move_to goal is running: while one is, input is ignored and nothing
 // is published.
+//
+// Shared control (off at start, parameter shared_control.enabled): while on, the translation part of
+// every input (panel keys, Joy-Con, ...) is limited by the CBF filter so the vehicle slows down before
+// a wall (shared_control/cbf_filter.hpp). Turned on and off with the std_srvs/SetBool service
+// /gnc/teleop/set_shared_control; the state shows whether it is on and how much it changed the command.
 #include <action_msgs/msg/goal_status_array.hpp>
 #include <ib2_msgs/msg/ctl_status.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
+#include <std_srvs/srv/set_bool.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2/buffer_core.h>
 #include <tf2_msgs/msg/tf_message.hpp>
@@ -25,6 +31,7 @@
 #include "sobits_intball2_teleop/core/input_lease.hpp"
 #include "sobits_intball2_teleop/core/link.hpp"
 #include "sobits_intball2_teleop/core/reference.hpp"
+#include "sobits_intball2_teleop/shared_control/cbf_filter.hpp"
 
 namespace sobits_intball2_teleop
 {
@@ -61,6 +68,10 @@ private:
   void clear_marker();
   void on_key(const std_msgs::msg::String & msg);
   void publish_wire_state();
+  void load_shared_control();
+  Vec3 shared_control(const Vec3 & linear, const Vec3 & p_meas, const Quat & q_meas);
+  void on_set_shared_control(
+    const std_srvs::srv::SetBool::Request::SharedPtr request, std_srvs::srv::SetBool::Response::SharedPtr response);
 
   // parameters
   double rate_, guidance_cooldown_, estop_hold_, stall_timeout_, tf_timeout_, resume_;
@@ -87,6 +98,15 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::TimerBase::SharedPtr wire_timer_;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr shared_control_srv_;
+
+  // shared control
+  std::unique_ptr<EsdfMap> esdf_;        // null: no map, cannot be turned on
+  CbfParams cbf_params_;
+  bool shared_control_on_ = false;
+  double assist_ = 0.0;                  // last tick's intervention (0 while off or idle)
+  double wall_distance_ = -1.0;          // last tick's ESDF distance, -1 = unknown
+  CbfReason last_cbf_reason_ = CbfReason::None;
 
   // /ctl/status
   std::optional<int> ctl_type_;

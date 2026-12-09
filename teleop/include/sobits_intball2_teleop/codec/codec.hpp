@@ -14,6 +14,8 @@ namespace sobits_intball2_teleop
 constexpr size_t kMaxMessageBytes = 16384;
 constexpr char kKeyStateTopic[] = "/gnc/teleop/key_state";
 constexpr char kStateTopic[] = "/gnc/teleop/state";
+// std_srvs/SetBool: turn the shared control (wall approach limit) on or off.
+constexpr char kSharedControlService[] = "/gnc/teleop/set_shared_control";
 
 struct DecodedKey
 {

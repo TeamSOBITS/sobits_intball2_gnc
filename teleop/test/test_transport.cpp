@@ -289,6 +289,35 @@ TEST(Codec, StateEncodesAndValidates)
   EXPECT_FALSE(valid_state(bad));
 }
 
+TEST(Codec, SharedControlFieldsAreSentAndChecked)
+{
+  TeleopState s = full_state();
+  s.shared_control = true;
+  s.shared_control_ready = true;
+  s.assist = 0.4;
+  s.wall_distance = 0.31;
+  const auto obj = QJsonDocument::fromJson(QByteArray::fromStdString(*encode_state(s, "b", "c", 0))).object();
+  EXPECT_TRUE(obj["shared_control"].toBool());
+  EXPECT_TRUE(obj["shared_control_ready"].toBool());
+  EXPECT_DOUBLE_EQ(obj["assist"].toDouble(), 0.4);
+  EXPECT_DOUBLE_EQ(obj["wall_distance"].toDouble(), 0.31);
+  EXPECT_TRUE(valid_state(obj));
+  auto old = obj;                          // a backend from before the shared control
+  for (const auto & key : {"shared_control", "shared_control_ready", "assist", "wall_distance"}) {old.remove(key);}
+  EXPECT_TRUE(valid_state(old));
+  auto bad = obj;
+  bad["assist"] = 1.5;
+  EXPECT_FALSE(valid_state(bad));
+  bad = obj;
+  bad["shared_control"] = 1;
+  EXPECT_FALSE(valid_state(bad));
+  bad = obj;
+  bad["wall_distance"] = -2;
+  EXPECT_FALSE(valid_state(bad));
+  s.assist = std::nan("");
+  EXPECT_FALSE(encode_state(s, "b", "c", 0));
+}
+
 TEST(Codec, NonFiniteStateIsNotEncoded)
 {
   TeleopState s = full_state();

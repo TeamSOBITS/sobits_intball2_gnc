@@ -110,8 +110,12 @@ std::optional<std::string> encode_state(
   QJsonArray positions;
   for (const auto & xyz : s.fan_positions) {positions.append(to_array(xyz.data(), 3));}
   o["fan_positions"] = positions;
+  o["shared_control"] = s.shared_control;
+  o["shared_control_ready"] = s.shared_control_ready;
+  o["assist"] = s.assist;
+  o["wall_distance"] = s.wall_distance;
   // QJsonValue turns NaN / inf into null; reject them instead of sending a broken state.
-  for (const auto & key : {"pos_err", "att_err", "err_pos_limit", "err_att_limit"}) {
+  for (const auto & key : {"pos_err", "att_err", "err_pos_limit", "err_att_limit", "assist", "wall_distance"}) {
     if (!std::isfinite(o[key].toDouble(std::nan("")))) {return std::nullopt;}
   }
   for (const auto & array : {o["v_ratio"], o["v_body"], o["w_body"], o["speed_values"], o["accel_values"],
@@ -146,6 +150,12 @@ bool valid_state(const QJsonObject & s)
     if (!number(s[key])) {return false;}
   }
   if (s["err_pos_limit"].toDouble() <= 0 || s["err_att_limit"].toDouble() <= 0) {return false;}
+  // Shared control fields (added later): optional, but well formed when present.
+  for (const auto & key : {"shared_control", "shared_control_ready"}) {
+    if (s.contains(key) && !s[key].isBool()) {return false;}
+  }
+  if (s.contains("assist") && !number(s["assist"], 0, 1)) {return false;}
+  if (s.contains("wall_distance") && !number(s["wall_distance"], -1, 1e6)) {return false;}
   if (!s["fan_positions"].isArray() || s["fan_positions"].toArray().size() != 8) {return false;}
   for (const auto & xyz : s["fan_positions"].toArray()) {if (!vector(xyz, 3, -1, 1)) {return false;}}
   return s["fan_status"].toString() == "live" ? vector(s["fan_duties"], 8, 0, 1) :

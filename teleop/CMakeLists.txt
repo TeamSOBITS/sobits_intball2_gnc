@@ -24,6 +24,7 @@ find_package(action_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(ib2_msgs REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 find_package(rosgraph_msgs QUIET)
 
 # ROS-free core: reference generator, envelope, key map, state, input lease.
@@ -45,11 +46,19 @@ target_include_directories(teleop_codec PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(teleop_codec teleop_core Qt5::Core)
 
-# Backend node: reference + state machine + ROS wiring.
+# Shared control (ROS-free): ESDF distance map and the CBF velocity filter that slows the approach to
+# walls. QtCore only for reading the map's JSON metadata.
+add_library(teleop_shared_control SHARED src/shared_control/esdf_map.cpp src/shared_control/cbf_filter.cpp)
+target_include_directories(teleop_shared_control PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(teleop_shared_control Eigen3::Eigen Qt5::Core)
+
+# Backend node: reference + state machine + shared control + ROS wiring.
 add_library(teleop_backend SHARED src/backend/teleop_node.cpp)
-target_link_libraries(teleop_backend teleop_core teleop_codec)
-ament_target_dependencies(teleop_backend rclcpp std_msgs geometry_msgs trajectory_msgs visualization_msgs
-  action_msgs tf2 tf2_msgs ib2_msgs)
+target_link_libraries(teleop_backend teleop_core teleop_codec teleop_shared_control)
+ament_target_dependencies(teleop_backend rclcpp std_msgs std_srvs geometry_msgs trajectory_msgs visualization_msgs
+  action_msgs tf2 tf2_msgs ib2_msgs ament_index_cpp)
 add_executable(teleop_node src/backend/teleop_node_main.cpp)
 target_link_libraries(teleop_node teleop_backend)
 
@@ -84,7 +93,7 @@ ament_target_dependencies(teleop_panel_plugin rviz_common rviz_rendering pluginl
 target_link_libraries(teleop_panel_plugin teleop_codec Qt5::Widgets)
 pluginlib_export_plugin_description_file(rviz_common rviz_plugins.xml)
 
-install(TARGETS teleop_core teleop_codec teleop_backend teleop_joycon_core teleop_panel_plugin EXPORT export_teleop_core LIBRARY DESTINATION lib)
+install(TARGETS teleop_core teleop_codec teleop_shared_control teleop_backend teleop_joycon_core teleop_panel_plugin EXPORT export_teleop_core LIBRARY DESTINATION lib)
 install(TARGETS teleop_node ${JOYCON_NODE_TARGETS} RUNTIME DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
@@ -96,9 +105,14 @@ if(BUILD_TESTING)
   target_compile_definitions(test_core PRIVATE TELEOP_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
   ament_add_gtest(test_transport test/test_transport.cpp)
   target_link_libraries(test_transport teleop_codec)
+  ament_add_gtest(test_shared_control test/shared_control/test_esdf_map.cpp test/shared_control/test_cbf_filter.cpp)
+  target_link_libraries(test_shared_control teleop_shared_control)
+  target_compile_definitions(test_shared_control PRIVATE TELEOP_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data"
+    TELEOP_MAPS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../gnc_py/maps")
   find_package(rosgraph_msgs REQUIRED)
   ament_add_gtest(test_backend test/test_backend.cpp ENV ROS_DOMAIN_ID=93 TIMEOUT 300)
   target_link_libraries(test_backend teleop_backend)
+  target_compile_definitions(test_backend PRIVATE TELEOP_MAPS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../gnc_py/maps")
   ament_target_dependencies(test_backend rosgraph_msgs)
   file(GLOB JOYCON_TEST_SRC CONFIGURE_DEPENDS test/joycon/test_*.cpp)
   ament_add_gtest(test_joycon ${JOYCON_TEST_SRC})

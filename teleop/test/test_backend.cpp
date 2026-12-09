@@ -18,6 +18,8 @@
 
 #include "sobits_intball2_teleop/backend/teleop_node.hpp"
 #include "sobits_intball2_teleop/codec/codec.hpp"
+#include "sobits_intball2_teleop/shared_control/esdf_map.hpp"
+#include "std_srvs/srv/set_bool.hpp"
 
 using namespace sobits_intball2_teleop;  // NOLINT
 
@@ -246,4 +248,132 @@ TEST_F(BackendTest, WireStateAndInputLeaseOverTheTopics)
   h.spin_ms(100);
   h.run(100);
   EXPECT_EQ(h.status(), Status::Disabled);                 // malformed input disables
+}
+
+// ---------------------------------------------------------------- shared control
+namespace
+{
+const std::string kMap = std::string(TELEOP_MAPS_DIR) + "/jem_esdf.json";
+// In the JEM, 0.62 m from the flat right side wall (x = 11.91), facing it with the identity attitude.
+const Eigen::Vector3d kNearWall(11.31, -5.5, 4.9);
+
+std::vector<rclcpp::Parameter> map_params(bool enabled, const std::string & map = kMap)
+{
+  return {rclcpp::Parameter("shared_control.enabled", enabled), rclcpp::Parameter("shared_control.esdf_file", map)};
+}
+
+// Calls /gnc/teleop/set_shared_control and returns the response's success.
+bool set_shared_control(Harness & h, bool on)
+{
+  auto client = h.env->create_client<std_srvs::srv::SetBool>(kSharedControlService);
+  auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
+  request->data = on;
+  for (int i = 0; i < 200 && !client->service_is_ready(); ++i) {h.spin_ms(10);}
+  auto future = client->async_send_request(request);
+  for (int i = 0; i < 300 && future.wait_for(std::chrono::seconds(0)) != std::future_status::ready; ++i) {
+    h.spin_ms(10);
+  }
+  if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    ADD_FAILURE() << "no response from " << kSharedControlService;
+    return false;
+  }
+  return future.get()->success;
+}
+}  // namespace
+
+TEST_F(BackendTest, SharedControlStartsOffAndLeavesTheMotionUnchanged)
+{
+  Harness h(map_params(false));
+  h.vehicle = kNearWall;
+  h.follow = true;
+  h.run(20);
+  auto state = h.node->link().get_state();
+  EXPECT_FALSE(state.shared_control);
+  EXPECT_TRUE(state.shared_control_ready);
+  EXPECT_NEAR(state.wall_distance, 0.62, 0.03);           // shown while idle as well
+  double max_assist = 0.0;
+  for (int i = 0; i < 900; ++i) {                          // 18 s at 0.05 m/s: would pass the wall
+    h.step(forward());
+    max_assist = std::max(max_assist, h.node->link().get_state().assist);
+  }
+  EXPECT_GT(h.vehicle.x(), 11.91);                         // the fake vehicle goes through (no physics)
+  EXPECT_EQ(max_assist, 0.0);
+  ASSERT_FALSE(h.last_wire.empty());
+  const auto wire = QJsonDocument::fromJson(QByteArray::fromStdString(h.last_wire)).object();
+  EXPECT_TRUE(valid_state(wire));
+  EXPECT_FALSE(wire["shared_control"].toBool());
+}
+
+TEST_F(BackendTest, SharedControlOnStopsTheApproachBeforeTheWall)
+{
+  Harness h(map_params(true));
+  h.vehicle = kNearWall;
+  h.follow = true;
+  h.run(20);
+  ASSERT_TRUE(h.node->link().get_state().shared_control);
+  const auto map = EsdfMap::load(kMap);
+  double max_assist = 0.0, min_distance = 1e9;
+  for (int i = 0; i < 900; ++i) {
+    h.step(forward());
+    max_assist = std::max(max_assist, h.node->link().get_state().assist);
+    min_distance = std::min(min_distance, map.distance(h.vehicle));
+  }
+  EXPECT_EQ(h.status(), Status::Tracking);
+  EXPECT_LT(h.vehicle.x(), 11.91 - 0.15);
+  EXPECT_GT(min_distance, 0.20 - 0.005);                   // radius 0.15 + margin 0.05
+  EXPECT_LT(map.distance(h.vehicle), 0.25);                // ... and it did get close
+  EXPECT_GT(max_assist, 0.5);
+  // The state uses the pose at the start of the tick; the fake vehicle moved onto the reference after it.
+  EXPECT_NEAR(h.node->link().get_state().wall_distance, map.distance(h.vehicle), 1e-4);
+  // Backing away is never limited.
+  KeyState back = forward();
+  back.axes[0] = -1;
+  h.run(100, back);
+  EXPECT_EQ(h.node->link().get_state().assist, 0.0);
+  EXPECT_GT(map.distance(h.vehicle), 0.25);
+}
+
+TEST_F(BackendTest, SharedControlServiceTurnsItOnAndOff)
+{
+  Harness h(map_params(false));
+  h.vehicle = kNearWall;
+  h.run(20);
+  EXPECT_TRUE(set_shared_control(h, true));
+  h.run(3);
+  EXPECT_TRUE(h.node->link().get_state().shared_control);
+  EXPECT_TRUE(set_shared_control(h, false));
+  h.run(3);
+  EXPECT_FALSE(h.node->link().get_state().shared_control);
+}
+
+TEST_F(BackendTest, WithoutAMapTeleopWorksAndSharedControlCannotBeTurnedOn)
+{
+  Harness h(map_params(true, "/nonexistent/esdf.json"));
+  h.follow = true;
+  h.run(20);
+  auto state = h.node->link().get_state();
+  EXPECT_FALSE(state.shared_control);                      // asked for at start-up, but no map
+  EXPECT_FALSE(state.shared_control_ready);
+  EXPECT_EQ(state.wall_distance, -1.0);
+  EXPECT_FALSE(set_shared_control(h, true));
+  h.run(100, forward());
+  EXPECT_EQ(h.status(), Status::Tracking);
+  EXPECT_GT(h.vehicle.x(), 1.0 + 0.01);                    // plain teleop
+}
+
+TEST_F(BackendTest, SharedControlOutsideTheMapStopsTheTranslationButNotTheRotation)
+{
+  Harness h(map_params(true));                             // the vehicle at (1, 2, 3): outside the JEM map
+  h.follow = true;
+  h.run(20);
+  KeyState k = forward();
+  k.axes[5] = 1.0;                                         // and yaw
+  // The fake TF keeps the identity attitude, so the yawing reference stalls after about 1 s: look before.
+  h.run(30, k);
+  EXPECT_EQ(h.status(), Status::Tracking);
+  const auto & point = h.last_trajectory.points.at(0);
+  EXPECT_NEAR(point.transforms.at(0).translation.x, 1.0, 1e-9);
+  EXPECT_NEAR(point.velocities.at(0).linear.x, 0.0, 1e-12);
+  EXPECT_GT(point.velocities.at(0).angular.z, 0.01);
+  EXPECT_EQ(h.node->link().get_state().wall_distance, -1.0);
 }

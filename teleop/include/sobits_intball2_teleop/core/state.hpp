@@ -55,6 +55,11 @@ struct TeleopState
   std::vector<double> fan_duties;    // empty unless fan_status is Live
   std::vector<std::array<double, 3>> fan_positions;
   FanDutyStatus fan_status = FanDutyStatus::Waiting;
+  // Shared control: the operator's translation toward a wall is slowed down (CBF on the ESDF).
+  bool shared_control = false;        // on now
+  bool shared_control_ready = false;  // the distance map is loaded, so it can be turned on
+  double assist = 0.0;                // how much the command was changed, 0 .. 1 (0 while off)
+  double wall_distance = -1.0;        // ESDF distance at the vehicle [m] (centre to the wall voxel), -1 = unknown
 };
 }  // namespace sobits_intball2_teleop
 #endif

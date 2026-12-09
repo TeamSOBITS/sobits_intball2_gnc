@@ -30,6 +30,7 @@ RosBridge::RosBridge(rclcpp::Node::SharedPtr node, QObject * parent)
       }
     });
   free_drift_client_ = node_->create_client<std_srvs::srv::SetBool>("/jaxa_control_node/free_drift");
+  shared_control_client_ = node_->create_client<std_srvs::srv::SetBool>(kSharedControlService);
   free_drift_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
     "/jaxa_control_node/free_drift_active", rclcpp::QoS(1).reliable().transient_local(),
     [callbacks](std_msgs::msg::Bool::ConstSharedPtr msg) {
@@ -109,6 +110,19 @@ bool RosBridge::requestFreeDrift(bool on)
   auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
   request->data = on;
   free_drift_client_->async_send_request(request);
+  return true;
+}
+bool RosBridge::requestSharedControl(bool on)
+{
+  if (!shared_control_client_->service_is_ready()) {return false;}
+  auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
+  request->data = on;
+  auto logger = node_->get_logger();
+  shared_control_client_->async_send_request(request,
+    [logger](rclcpp::Client<std_srvs::srv::SetBool>::SharedFuture future) {
+      const auto response = future.get();
+      if (!response->success) {RCLCPP_WARN(logger, "shared control not changed: %s", response->message.c_str());}
+    });
   return true;
 }
 void RosBridge::requestSource(const QString & source)

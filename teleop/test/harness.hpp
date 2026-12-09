@@ -28,9 +28,9 @@ namespace sobits_intball2_teleop
 class Harness
 {
 public:
-  Harness()
+  explicit Harness(const std::vector<rclcpp::Parameter> & params = {})
   {
-    node = std::make_shared<TeleopNode>();
+    node = std::make_shared<TeleopNode>(rclcpp::NodeOptions().parameter_overrides(params));
     env = std::make_shared<rclcpp::Node>("teleop_test_env");
     exec.add_node(node);
     exec.add_node(env);

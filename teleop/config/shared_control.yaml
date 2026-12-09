@@ -1,0 +1,12 @@
+# Shared control in teleop_node: slows the operator's translation toward a wall (CBF on the ESDF).
+# Read at start-up. Turn it on and off while running with the panel or
+#   ros2 service call /gnc/teleop/set_shared_control std_srvs/srv/SetBool "{data: true}"
+teleop_node:
+  ros__parameters:
+    shared_control:
+      enabled: false            # at start-up (false = plain teleop until turned on)
+      alpha: 0.5                # [1/s] smaller = slows down earlier and more gently
+      robot_radius: 0.15        # [m] (not measured)
+      margin: 0.05              # [m] larger = keeps farther from walls
+      lag_time: 0.0             # [s] tau: larger = slows down earlier when approaching fast
+      esdf_file: jem_esdf.json  # relative = share/sobits_intball2_gnc/maps/ (gnc_py/maps, made by gnc_py/tools/make_esdf.py)

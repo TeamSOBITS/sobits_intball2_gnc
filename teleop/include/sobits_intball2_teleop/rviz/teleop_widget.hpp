@@ -23,6 +23,11 @@ struct TeleopViewState
   bool shaped = false;
   bool joycon = false;   // labels show Joy-Con names instead of keyboard keys
   QString rotation_mode;   // Joy-Con rotation: "gyro", "stick" or empty (not heard yet)
+  // Shared control (wall approach limit), from the backend state.
+  bool shared_control = false;
+  bool shared_control_ready = false;
+  double assist = 0;          // 0 .. 1
+  double wall_distance = -1;  // [m], -1 = unknown
 };
 
 class TeleopWidget : public QWidget
@@ -42,6 +47,8 @@ public:
   // Joy-Con rotation mode (stick_rotation = false: tilting the left Joy-Con, drawn as arrows).
   static QString keyLabel(const QString & name, bool joycon, bool stick_rotation = true);
   QString hintText() const {return state_.hint;}
+  // The shared control line in the TRANSLATION header (empty while disconnected).
+  QString sharedControlText() const;
   QSize sizeHint() const override {return {640, 972};}
 protected:
   void paintEvent(QPaintEvent * event) override;

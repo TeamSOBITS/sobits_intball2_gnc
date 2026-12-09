@@ -23,6 +23,7 @@ private:
   QLabel * mode_label_;
   QPushButton * keyboard_button_ = nullptr;
   QPushButton * joycon_button_ = nullptr;
+  QPushButton * shared_control_button_ = nullptr;
   TeleopWidget * widget_;
 };
 }  // namespace sobits_intball2_teleop
