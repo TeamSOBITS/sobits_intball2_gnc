@@ -330,3 +330,10 @@ def test_build_look_at_target_fn_priority_latch_and_validation():
     # Both unset -> ValueError
     with pytest.raises(ValueError, match="look_at_target_frame"):
         build_look_at_target_fn(_FakeTf(), target_frame="", target_position=[])
+
+
+def test_unset_look_at_target_position_reads_as_empty():
+    # A real node reads the [] default back as None (type NOT_SET); every goal
+    # failed with "'NoneType' object is not iterable" before this was handled.
+    _profile, _mode, kwargs = goal_motion_profile(_node("fast", look_at_target_position=None))
+    assert kwargs["look_at_target_position"] == []

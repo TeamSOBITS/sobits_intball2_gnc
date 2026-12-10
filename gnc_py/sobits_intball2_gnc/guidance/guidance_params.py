@@ -265,7 +265,9 @@ _GOAL_EXECUTE_PARAMS = {
     "pre_align": ("pre_align", bool),
     "align_at_arrival": ("align_at_arrival", bool),
     "look_at_target_frame": ("look_at_target_frame", str),
-    "look_at_target_position": ("look_at_target_position", lambda v: [float(x) for x in v]),
+    # rclpy leaves a [] default untyped (NOT_SET), so the node reads None here.
+    "look_at_target_position": (
+        "look_at_target_position", lambda v: [] if v is None else [float(x) for x in v]),
     "look_at_camera": ("look_at_camera", str),
     "align_at_arrival_camera": ("align_at_arrival_camera", str),
     "trajectory_tracking_mode": ("trajectory_tracking_mode", str),
