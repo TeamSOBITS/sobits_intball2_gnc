@@ -892,7 +892,7 @@ def test_execute_replan_minco_mode_reaches_target():
         trajectory_tracking_mode="replan_minco",
     )
     assert status == STATUS_SUCCESS
-    assert not any("falling back to 'static_min_snap'" in w for w in logger.warnings)
+    assert not any("falling back to 'static_minco'" in w for w in logger.warnings)
     assert not any("did not converge" in w for w in logger.warnings)
     final_p, _v, _a, _q = setpoint_pub.calls[-1]
     assert np.allclose(final_p, [2.0, 0.0, 0.0], atol=1e-3)
@@ -1126,7 +1126,7 @@ def test_execute_replan_minco_mode_falls_back_to_static_on_non_positive_horizon(
         trajectory_tracking_mode="replan_minco",
         minco_planning_horizon_m=0.0,
     )
-    assert any("falling back to 'static_min_snap'" in w for w in logger.warnings)
+    assert any("falling back to 'static_minco'" in w for w in logger.warnings)
 
 
 def test_execute_replan_minco_mode_republishes_speed_path_preview_on_replan():
@@ -1371,16 +1371,16 @@ def test_execute_static_min_snap_forwards_order_and_time_optimization(monkeypatc
                     "optimize_segment_times": False}
 
 
-def test_execute_replan_minco_mode_fails_planning_when_min_snap_fallback_is_unavailable():
+def test_execute_replan_minco_mode_without_max_accel_falls_back_to_static_minco():
     logger = FakeLogger()
     executor = _make_executor(
         FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
         FakeCheckpointPublisher(), *_make_clock(), logger, target_speed=1.0,
         max_accel=None, wrench_envelope=None,
     )
-    assert _execute_planning(executor, "replan_minco") == STATUS_PLANNING_FAILED
-    assert any("falling back to 'static_min_snap'" in w for w in logger.warnings)
-    assert any("max_accel" in e for e in logger.errors)
+    # static_minco needs no max_accel, so the fallback itself succeeds.
+    assert _execute_planning(executor, "replan_minco") == "success"
+    assert any("falling back to 'static_minco'" in w for w in logger.warnings)
 
 
 def test_align_to_ignores_stale_tf_attitude_for_convergence():

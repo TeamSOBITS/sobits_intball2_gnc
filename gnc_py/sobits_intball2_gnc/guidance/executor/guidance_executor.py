@@ -377,7 +377,7 @@ class GuidanceExecutor:
         times optimized jointly with waypoints, not fixed by a heuristic +
         analytic stretch) instead of this executor's configured
         ``target_speed``/``max_accel``. Bypasses the mode's own
-        ``max_accel``-required fallback-to-``"static_min_snap"`` check (that check
+        ``max_accel``-required fallback-to-``"static_minco"`` check (that check
         exists for the heuristic-time path, which needs ``max_accel`` to
         size its initial guess -- free-time doesn't). Ignored by every
         other mode. ``False`` (default) reproduces prior behavior.
@@ -386,7 +386,7 @@ class GuidanceExecutor:
         ``"replan_minco"`` only -- forwarded to
         ``ReplanMincoTracker``'s ``local_replan_period``/
         ``planning_horizon_m``. Non-positive values fall back to
-        ``"static_min_snap"``. Ignored by every other mode.
+        ``"static_minco"``. Ignored by every other mode.
 
         ``minco_local_max_vel``: ``"replan_minco"`` only -- speed cap [m/s]
         when ``attitude_mode="face_travel"``.
@@ -442,7 +442,7 @@ class GuidanceExecutor:
         local trajectory's reference state, that *is* the tracked
         trajectory. Attitude is out of scope for this mode (always commands
         ``q0``). Needs no ``velocity_fn``; needs ``max_accel`` unless
-        ``minco_freetime=True``. Falls back to ``"static_min_snap"`` if ``max_accel``
+        ``minco_freetime=True``. Falls back to ``"static_minco"`` if ``max_accel``
         is missing or the initial global/local solve is infeasible.
 
         Returns ``STATUS_PLANNING_FAILED`` (the caller brakes) when no

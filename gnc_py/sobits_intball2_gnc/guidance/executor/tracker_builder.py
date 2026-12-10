@@ -9,7 +9,7 @@ inside their builders so optional dependencies remain isolated.
 
 ``replan_rrt_star`` is the RRT* tracking-point replanner (Nishishita et al., IAC 2022):
 it has no timed trajectory, so ``build`` returns ``traj=None`` for it.
-``replan_minco`` falls back to ``static_min_snap`` on failure; any other failure
+``replan_minco`` falls back to ``static_minco`` on failure; any other failure
 raises :class:`TrajectoryBuildError` and the goal is aborted.
 """
 from dataclasses import replace
@@ -205,7 +205,7 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
         replan_minco_tracker,
     )
 
-    fallback_builder: BuilderFn = options.get("_fallback_builder", _build_static_min_snap)
+    fallback_builder: BuilderFn = options.get("_fallback_builder", _build_static_minco)
     freetime = bool(options.get("freetime", False))
     if ctx.max_accel is None and not freetime:
         # Only the (one-time) global build's heuristic-time path needs
@@ -214,7 +214,7 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
             ctx.logger.warn(
                 "[TrackerBuilder] trajectory_tracking_mode='replan_minco' "
                 "requires max_accel to be configured (unless minco_freetime=True) "
-                "-- falling back to 'static_min_snap'"
+                "-- falling back to 'static_minco'"
             )
         return fallback_builder(ctx, {})
 
@@ -282,7 +282,7 @@ def _build_replan_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
         if ctx.logger is not None:
             ctx.logger.warn(
                 "[TrackerBuilder] replan_minco tracker "
-                "construction failed (%s) -- falling back to 'static_min_snap'" % exc
+                "construction failed (%s) -- falling back to 'static_minco'" % exc
             )
         fallback_ctx = replace(ctx, reference_route=None)
         return fallback_builder(fallback_ctx, {})
@@ -470,7 +470,7 @@ class TrackerBuilder:
         self._obstacle_tracker = None
         opts = dict(options or {})
         if mode == "replan_minco" and "_fallback_builder" not in opts:
-            fallback = self._registry.get("static_min_snap")
+            fallback = self._registry.get("static_minco")
             if fallback is not None:
                 opts["_fallback_builder"] = fallback
         return builder(ctx, opts)

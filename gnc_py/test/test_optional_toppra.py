@@ -249,9 +249,9 @@ def test_fast_relative_move_min_snap_and_replan_fallback_work_without_toppra(mon
         trajectory_tracking_mode="replan_minco",
     )
     assert status == STATUS_SUCCESS
-    assert not any("falling back to 'static_min_snap'" in w for w in logger.warnings)
+    assert not any("falling back to 'static_minco'" in w for w in logger.warnings)
 
-    # 3. replan_minco fallback to static_min_snap without toppra
+    # 3. replan_minco fallback to static_minco without toppra
     pub_fb = _DummySetpointPublisher()
     tf_fb = _SetpointFollowingTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], pub_fb)
     logger_fb = _DummyLogger()
@@ -279,5 +279,5 @@ def test_fast_relative_move_min_snap_and_replan_fallback_work_without_toppra(mon
         minco_planning_horizon_m=0.0,
     )
     assert status_fb == STATUS_SUCCESS
-    assert any("falling back to 'static_min_snap'" in w for w in logger_fb.warnings)
+    assert any("falling back to 'static_minco'" in w for w in logger_fb.warnings)
     assert pub_fb.calls

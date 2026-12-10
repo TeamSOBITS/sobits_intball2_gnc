@@ -165,7 +165,7 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 1. **出発前の姿勢合わせ**（`pre_align`，`attitude_reference_mode=face_travel` のとき）: 最初の進行方向へ向きを合わせます．`/gnc/checkpoints` で静止保持，最大 `align_timeout` 秒．
 2. **軌道の追従**: `/gnc/trajectory_setpoint` へ参照を出力します．方式は `trajectory_tracking_mode` で決まります．
    - `static_minco`（既定）: MINCO で一度だけ計画した軌道．24 面レンチ包絡を考慮します．
-   - `replan_minco`: ゴールまでの global 軌道を一度だけ作り，先読み距離先までの local 軌道を 1 秒ごとに作り直します（EGO-Planner-v2 と同じ構成）．最初の global 軌道を作れなければ `static_min_snap` へフォールバックします．
+   - `replan_minco`: ゴールまでの global 軌道を一度だけ作り，先読み距離先までの local 軌道を 1 秒ごとに作り直します（EGO-Planner-v2 と同じ構成）．最初の global 軌道を作れなければ `static_minco` へフォールバックします．
    - `static_min_snap`: minimum snap（Mellinger & Kumar 2011）で一度だけ計画した軌道．区間時間を区間の長さに比例して決め，比を最適化し（`min_snap_optimize_segment_times`），速度 `target_speed`・加速度上限（`max_accel`）のどちらかが上限ちょうどになるように時間スケーリングします．24 面レンチ包絡は考慮せず，移動中の姿勢は開始時のまま固定です（`face_travel` / `look_at` は無視されます）．
    - `replan_rrt_star`（任意依存: OMPL）: OMPL `RRTstar` → `partialShortcutPath` → `smoothBSpline` の経路を作り，追従点（`v_des = a_des = 0`）を出力します（Nishishita et al., IAC-22 相当）．残りの経路が衝突したら別スレッドで再計画し，姿勢は共通の `guidance.attitude_reference_mode` に従います．時間で決まる軌道がないため，追従点がゴールに達してから位置の収束を待ちます．
    - `static_toppra`（任意依存: `toppra`）: TOPP-RA による時間最適経路パラメータ化軌道．
