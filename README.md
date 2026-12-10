@@ -8,19 +8,36 @@
 
 # sobits_intball2_gnc
 
+<!-- 目次 -->
 <details>
   <summary>目次</summary>
   <ol>
-    <li><a href="#概要">概要</a></li>
+    <li>
+      <a href="#概要">概要</a>
+    </li>
+    <li>
+      <a href="#セットアップ">セットアップ</a>
+      <ul>
+        <li><a href="#環境条件">環境条件</a></li>
+        <li><a href="#インストール方法">インストール方法</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#実行方法">実行方法</a>
+      <ul>
+        <li><a href="#自律移動">自律移動</a></li>
+        <li><a href="#移動方式の切り替え">移動方式の切り替え</a></li>
+        <li><a href="#テレオペ">テレオペ</a></li>
+      </ul>
+    </li>
     <li><a href="#gncの枠組みとパッケージ構成">GNCの枠組みとパッケージ構成</a></li>
-    <li><a href="#セットアップ">セットアップ</a></li>
-    <li><a href="#実行方法">実行方法</a></li>
     <li><a href="#マイルストーン">マイルストーン</a></li>
     <li><a href="#第三者コードとライセンス">第三者コードとライセンス</a></li>
     <li><a href="#参考文献">参考文献</a></li>
   </ol>
 </details>
 
+<!-- レポジトリの概要 -->
 ## 概要
 
 Int-Ball2 シミュレータでロボットを自律移動させるための ROS 2 Humble 対応パッケージです．
@@ -28,6 +45,131 @@ Int-Ball2 シミュレータでロボットを自律移動させるための ROS
 <p align="center">
   <img src="docs/minco_obstacle_avoidance.gif" alt="MINCOによる宇宙飛行士の回避（2倍速）" width="640">
 </p>
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
+
+<!-- セットアップ -->
+## セットアップ
+
+ここで，本レポジトリのセットアップ方法について説明します．
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
+
+### 環境条件
+
+まず，以下の環境を整えてから，次のインストール段階に進んでください．
+
+| System | Version |
+| --- | --- |
+| Ubuntu | 22.04 (Jammy Jellyfish) |
+| ROS | Humble Hawksbill |
+| Python | 3.10 |
+
+> [!NOTE]
+> `Ubuntu` や `ROS` のインストール方法に関しては，[SOBITS Manual](https://github.com/TeamSOBITS/sobits_manual#%E9%96%8B%E7%99%BA%E7%92%B0%E5%A2%83%E3%81%AB%E3%81%A4%E3%81%84%E3%81%A6) を参照してください．
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
+
+### インストール方法
+
+1. ROS 2 ワークスペースの `src` フォルダに移動します．
+   ```sh
+   cd ~/colcon_ws/src/
+   ```
+2. 本レポジトリをクローンします．
+   ```sh
+   git clone -b humble-devel https://github.com/TeamSOBITS/sobits_intball2_gnc.git
+   ```
+3. レポジトリの中へ移動します．
+   ```sh
+   cd sobits_intball2_gnc/
+   ```
+4. 依存パッケージをインストールします．
+   ```sh
+   bash install.sh
+   ```
+5. パッケージをコンパイルします．
+   ```sh
+   cd ~/colcon_ws/
+   ```
+   ```sh
+   colcon build --packages-select sobits_intball2_gnc_cpp sobits_intball2_gnc sobits_intball2_teleop
+   ```
+   ```sh
+   source ~/colcon_ws/install/setup.bash
+   ```
+
+> [!NOTE]
+> オプションの軌道生成手法を使う場合のみ，追加スクリプトを実行してください．
+> - `static_toppra`（TOPP-RA）: `bash install_scripts/toppra.sh`
+> - `replan_rrt_star`（OMPL RRT*）: `bash install_scripts/ompl_rrt.sh` 実行後，`sobits_intball2_gnc_cpp` を再ビルド
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
+
+<!-- 実行方法 -->
+## 実行方法
+
+### 自律移動
+
+1. [gnc_bringup.launch.py](gnc_py/launch/gnc_bringup.launch.py) を起動し，制御ノード・TF・マップ・RViz を立ち上げます．
+   ```sh
+   ros2 launch sobits_intball2_gnc gnc_bringup.launch.py
+   ```
+2. [guidance.launch.py](gnc_py/launch/guidance.launch.py) を起動し，目標軌道の生成・追従を行う Action Server（`/gnc/move_to`）を立ち上げます．
+   ```sh
+   ros2 launch sobits_intball2_gnc guidance.launch.py
+   ```
+3. 絶対移動を行う場合は，[maps/iss_location.yaml](gnc_py/maps/iss_location.yaml) の TF フレーム名を指定して `move_to_client` を実行します．
+   ```sh
+   ros2 run sobits_intball2_gnc move_to_client nav_entry
+   ```
+4. 相対移動を行う場合は，移動量（`-x -y -z` [m]）と回転（`-r -p -w` [deg]）を指定して `move_relative_client` を実行します．
+   ```sh
+   ros2 run sobits_intball2_gnc move_relative_client -x 0.3 -w 90
+   ```
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
+
+### 移動方式の切り替え
+
+通常は `guidance.motion_profile`（`fast` / `avoidance` / `custom`）で移動方式を選びます（既定は `fast` = `static_minco`）．
+
+- 高速移動（`static_minco`・姿勢固定・到着時姿勢合わせなし）に切り替える場合：
+  ```sh
+  ros2 param set /guidance_node guidance.motion_profile fast
+  ```
+- 障害物回避（`replan_minco`・進行方向向き・A* 経路・障害物回避）に切り替える場合：
+  ```sh
+  ros2 param set /guidance_node guidance.motion_profile avoidance
+  ```
+- 個別パラメータで細かく指定する（`static_min_snap` / `replan_rrt_star` / `look_at` 等）場合：
+  ```sh
+  ros2 param set /guidance_node guidance.motion_profile custom
+  ```
+
+> [!TIP]
+> `custom` では `guidance.trajectory_tracking_mode` や `guidance.rrt_star_*` パラメータを直接指定できます．詳細は [guidance/README.md](gnc_py/sobits_intball2_gnc/guidance/README.md) を参照してください．シミュレータ用の仮想深度カメラ・障害物配置は [gnc_cpp/README.md](gnc_cpp/README.md#仮想カメラシム専用) を参照してください．
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
+
+### テレオペ
+
+キーボードおよび Joy-Con で相対移動テレオペができます．
+
+1. 制御ノードを起動します（テレオペ側の RViz を使うため `use_rviz:=false` を指定します）．
+   ```sh
+   ros2 launch sobits_intball2_gnc gnc_bringup.launch.py use_rviz:=false
+   ```
+2. [teleop.launch.py](teleop/launch/teleop.launch.py) を起動し，テレオペノードと専用 RViz を立ち上げます．
+   ```sh
+   ros2 launch sobits_intball2_teleop teleop.launch.py
+   ```
+
+<p align="center">
+  <img src="docs/images/teleop_tracking.png" alt="テレオペのRViz画面（左: 機体後方斜め上からの3D表示，右: 入力元・速度・加速度・誤差・8基のファン指令dutyを表示するPanel）" width="840">
+</p>
+
+キー割り当て・Joy-Con 操作・RViz Panel の見方の詳細は [teleop/README.md](teleop/README.md) を参照してください．
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
@@ -53,55 +195,10 @@ sobits_intball2_gnc/
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
-## セットアップ
-
-環境条件: Ubuntu 22.04 (Jammy Jellyfish) / ROS 2 Humble Hawksbill / Python 3.10
-
-```sh
-cd ~/colcon_ws/src/
-git clone -b humble-devel https://github.com/TeamSOBITS/sobits_intball2_gnc.git
-cd sobits_intball2_gnc
-bash install.sh
-cd ~/colcon_ws/
-colcon build --packages-select sobits_intball2_gnc_cpp sobits_intball2_gnc sobits_intball2_teleop
-source ~/colcon_ws/install/setup.bash
-```
-
-> [!NOTE]
-> オプションの軌道生成手法を使う場合のみ，追加スクリプトを実行してください．
-> - `static_toppra`（TOPP-RA）: `bash install_scripts/toppra.sh`
-> - `replan_rrt_star`（OMPL RRT*）: `bash install_scripts/ompl_rrt.sh` 実行後，`sobits_intball2_gnc_cpp` を再ビルド
-
-<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
-
-## 実行方法
-
-```sh
-ros2 launch sobits_intball2_gnc gnc_bringup.launch.py  # 制御・TF・マップ・RViz を起動
-ros2 launch sobits_intball2_gnc guidance.launch.py     # Guidance Action Server (/gnc/move_to) を起動
-ros2 run sobits_intball2_gnc move_to_client nav_entry  # 絶対移動（maps/iss_location.yaml の TF 名）
-ros2 run sobits_intball2_gnc move_relative_client -x 0.3 -w 90  # 相対移動（static_minco 固定）
-```
-
-通常は `guidance.motion_profile`（`fast` / `avoidance` / `custom`）で移動方式を選びます（既定は `fast` = `static_minco`）．
-
-```sh
-ros2 param set /guidance_node guidance.motion_profile fast       # static_minco・姿勢固定・姿勢合わせなし
-ros2 param set /guidance_node guidance.motion_profile avoidance  # replan_minco・進行方向向き・A*・障害物回避
-ros2 param set /guidance_node guidance.motion_profile custom     # 個別パラメータ使用（static_min_snap / replan_rrt_star / look_at 等）
-```
-
-> [!TIP]
-> `custom` では `guidance.trajectory_tracking_mode`（`replan_rrt_star` 等）や `guidance.rrt_star_*` パラメータ（可視化トピック `/gnc/rrt_star_local_path`・`/gnc/rrt_star_tracking_point`）を直接指定できます．詳細は [guidance/README.md](gnc_py/sobits_intball2_gnc/guidance/README.md) を参照してください．
-
-- キーボード・Joy-Con テレオペの手順・操作一覧: [teleop/README.md](teleop/README.md)
-- シミュレータ用仮想深度カメラ・障害物配置: [gnc_cpp/README.md](gnc_cpp/README.md#仮想カメラシム専用)
-
-<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
-
+<!-- マイルストーン -->
 ## マイルストーン
 
-現時点のバグや新規機能の依頼は [Issue ページ](https://github.com/TeamSOBITS/sobits_intball2_gnc/issues) をご覧ください．
+現時点のバグや新規機能の依頼を確認するために [Issue ページ](https://github.com/TeamSOBITS/sobits_intball2_gnc/issues) をご覧ください．
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
@@ -119,7 +216,11 @@ ros2 param set /guidance_node guidance.motion_profile custom     # 個別パラ�
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
+<!-- 参考文献 -->
 ## 参考文献
+
+<details>
+  <summary>参考文献一覧（9件）</summary>
 
 - Mellinger, Daniel, and Vijay Kumar. "Minimum snap trajectory generation and control for quadrotors." *2011 IEEE International Conference on Robotics and Automation (ICRA)*, 2011, pp. 2520–2525. ([DOI:10.1109/ICRA.2011.5980409](https://doi.org/10.1109/ICRA.2011.5980409))
 - Şucan, Ioan A., Mark Moll, and Lydia E. Kavraki. "The Open Motion Planning Library." *IEEE Robotics & Automation Magazine*, vol. 19, no. 4, 2012, pp. 72–82. ([DOI:10.1109/MRA.2012.2205651](https://doi.org/10.1109/MRA.2012.2205651))
@@ -130,6 +231,10 @@ ros2 param set /guidance_node guidance.motion_profile custom     # 個別パラ�
 - Nishishita, Taisei, Daichi Hirano, Shinji Mitani, and Seiko Piotr Yamaguchi. "Dynamic Motion Planning of FPV Camera Free-Flyers for Autonomous Crew Tracking and Collision Avoidance." *International Astronautical Congress (IAC-22)*, 2022, IAC-22,D1,6,2,x69912. ([IAF](https://iafastro.directory/iac/paper/id/69912/summary/))
 - Nishishita, Taisei, K. Watanabe, Daichi Hirano, and Shinji Mitani. "GNC Design and Orbital Performance Evaluation of ISS Onboard Autonomous Free-Flying Robot Int-Ball2." *2024 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)*, 2024, pp. 4519–4526. ([DOI:10.1109/IROS58592.2024.10802183](https://doi.org/10.1109/IROS58592.2024.10802183))
 - Zheng, Han, Zhe Chen, Yiwen Fu, Ming Yang, and Tong Qin. "SCAN-Planner: Spatial Collision-Aware Local Planning for Route-Guided Long-Range Quadruped Navigation." arXiv preprint, 2026. ([arXiv:2606.19555](https://arxiv.org/abs/2606.19555))
+
+</details>
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
 <!-- MARKDOWN LINKS & IMAGES -->
 [contributors-shield]: https://img.shields.io/github/contributors/TeamSOBITS/sobits_intball2_gnc.svg?style=for-the-badge
