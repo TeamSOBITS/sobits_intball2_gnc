@@ -2,11 +2,10 @@
 """Generic replanning trajectory tracker for local planners (ROS-agnostic).
 
 Every ``replan_period`` the local trajectory is re-solved by ``planner``
-from the measured position and the reference velocity. The offline benchmark
-plans from an estimated velocity too, but the bridged TF's irregular stamps make
-the finite-difference estimate spike, and the planner's speed check admits
-max(v_max, |v0|), so a spike became a plan at twice the speed cap (Gazebo,
-2026-12-10). The vehicle tracks the reference within millimetres, so the
+from the measured position and the reference velocity. A finite-difference
+velocity estimate from bridged TF spikes on irregular timestamps, and the
+planner's speed check admits max(v_max, |v0|), which would inflate planned
+speeds; because the vehicle tracks the reference within millimetres, the
 reference velocity is the cleaner estimate. With ``async_replan`` the solve runs in a
 background thread while the current trajectory is followed; the adopted plan
 is timed from the moment its start state was measured, so the solve lag is

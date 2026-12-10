@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Pinned OSQP C solver (Apache-2.0, v0.6.3) built into gnc_cpp/third_party/osqp/install.
-# Shared by corridor_qp, scp_gusto, and astrobee_qp.
+# Shared by scp_gusto and ct_scvx.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OSQP_ROOT="$ROOT_DIR/gnc_cpp/third_party/osqp"
 OSQP_SRC="$OSQP_ROOT/src"
