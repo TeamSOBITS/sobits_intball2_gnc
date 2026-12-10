@@ -105,6 +105,7 @@ Int-Ball2 シミュレータでロボットを自律移動させたり，キー�
 > オプションの軌道生成手法を使う場合のみ，追加スクリプトを実行してください．
 > - `static_toppra`（TOPP-RA）: `bash install_scripts/toppra.sh`
 > - `replan_rrt_star`（OMPL RRT*）: `bash install_scripts/ompl_rrt.sh` 実行後，`sobits_intball2_gnc_cpp` を再ビルド
+> - `replan_gusto`（GuSTO SCP）・`replan_ct_scvx`（CT-SCvx）: `bash install_scripts/osqp.sh` 実行後，`sobits_intball2_gnc_cpp` を再ビルド
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
@@ -163,13 +164,13 @@ Joy-Con で操作する場合は，Joy-Con をつなぐ PC（コンテナを使�
   ```sh
   ros2 param set /guidance_node guidance.motion_profile avoidance
   ```
-- 個別パラメータで細かく指定する（`static_min_snap` / `replan_rrt_star` / `look_at` 等）場合：
+- 個別パラメータで細かく指定する（`static_min_snap` / `replan_rrt_star` / `replan_gcopter` / `replan_gusto` / `replan_ct_scvx` / `look_at` 等）場合：
   ```sh
   ros2 param set /guidance_node guidance.motion_profile custom
   ```
 
 > [!TIP]
-> `custom` では `guidance.trajectory_tracking_mode` や `guidance.rrt_star_*` パラメータを直接指定できます．詳細は [guidance/README.md](gnc_py/sobits_intball2_gnc/guidance/README.md) を参照してください．シミュレータ用の仮想深度カメラ・障害物配置は [gnc_cpp/README.md](gnc_cpp/README.md#仮想カメラシム専用) を参照してください．
+> `custom` では `guidance.trajectory_tracking_mode` や各手法のパラメータを直接指定できます．詳細は [guidance/README.md](gnc_py/sobits_intball2_gnc/guidance/README.md) を参照してください．シミュレータ用の仮想深度カメラ・障害物配置は [gnc_cpp/README.md](gnc_cpp/README.md#仮想カメラシム専用) を参照してください．
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
@@ -219,10 +220,10 @@ Joy-Con で操作する場合は，Joy-Con をつなぐ PC（コンテナを使�
 
 | モジュール / パッケージ | 役割・詳細 |
 | --- | --- |
-| **[Guidance](gnc_py/sobits_intball2_gnc/guidance/README.md)** | 経路・目標軌道の生成と追従（`static_minco` 既定・`replan_minco`・`static_min_snap`・`replan_rrt_star`・`static_toppra`） |
+| **[Guidance](gnc_py/sobits_intball2_gnc/guidance/README.md)** | 経路・目標軌道の生成と追従（`static_minco` 既定・`replan_minco`・`static_min_snap`・`replan_rrt_star`・`static_toppra`・`replan_gcopter`・`replan_gusto`・`replan_ct_scvx`） |
 | **[Navigation](gnc_py/sobits_intball2_gnc/navigation/README.md)** | 移動先地点の TF と地図を配信（自己位置はシミュレータの TF を使用） |
 | **[Control](gnc_py/sobits_intball2_gnc/control/README.md)** | 位置・姿勢保持および目標軌道の追従（`control_node` / `jaxa_control_node`） |
-| **[C++実装・仮想カメラ](gnc_cpp/README.md)** | 軌道生成・占有格子地図・RRT*・JAXA 制御器移植・シム用仮想深度カメラノード |
+| **[C++実装・仮想カメラ](gnc_cpp/README.md)** | 軌道生成（MINCO / GCOPTER / GuSTO / CT-SCvx）・占有格子地図・RRT\*・JAXA 制御器移植・シム用仮想深度カメラノード |
 | **[Teleop](teleop/README.md)** | キーボードおよび Joy-Con による相対移動テレオペ（RViz Panel 含む）と，壁に近づく速さを弱める Shared Control |
 | **[ESDF ツール](gnc_py/tools/README.md)** | `jem_octomap.bt` から壁までの距離の表（`gnc_py/maps/jem_esdf.*`，Shared Control が使用）を作るツール（ビルド・インストール対象外） |
 | **[Gazebo 検証ツール](gnc_py/tools/gazebo/README.md)** | 追従解析・制動確認・障害物配置スクリプト |
@@ -232,7 +233,7 @@ sobits_intball2_gnc/
 ├── gnc_py/              # sobits_intball2_gnc（ament_python: guidance / navigation / control / launch / config / maps / tools（ESDF）/ tools/gazebo / test）
 ├── gnc_cpp/             # sobits_intball2_gnc_cpp（ament_cmake: C++ 実装・pybind11 拡張・仮想カメラノード）
 ├── teleop/              # sobits_intball2_teleop（ament_cmake: キーボード / Joy-Con テレオペ・RViz Panel・Shared Control）
-├── install_scripts/     # 任意依存の追加導入スクリプト（toppra.sh / ompl_rrt.sh）
+├── install_scripts/     # 任意依存の追加導入スクリプト（toppra.sh / ompl_rrt.sh / osqp.sh）
 └── docs/                # 画像
 ```
 
@@ -256,6 +257,7 @@ sobits_intball2_gnc/
 | `gnc_py/config/jaxa_control.yaml`・機体物理パラメータ・`wrench_envelope.csv` | JAXA Int-Ball2 `ctl.yaml`・`sim.yaml` | Apache-2.0 |
 | `gnc_py/maps/iss_octomap.bt`・`jem_octomap.bt`，`jem_octomap.bt` から作った `gnc_py/maps/jem_esdf.*` | [JAXA Int-Ball2 simulator](https://github.com/jaxa/int-ball2_simulator) ISS メッシュより生成 | Apache-2.0 |
 | GCOPTER ヘッダ（`install.sh` で取得，ビルド成果物に含む） | [GCOPTER](https://github.com/ZJU-FAST-Lab/GCOPTER) | MIT（`licenses/GCOPTER-MIT.txt`） |
+| OSQP v0.6.3（任意依存，`install_scripts/osqp.sh` で取得し静的リンク） | [OSQP](https://github.com/osqp/osqp) | Apache-2.0（`licenses/Apache-2.0.txt`） |
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
@@ -263,15 +265,18 @@ sobits_intball2_gnc/
 ## 参考文献
 
 <details>
-  <summary>参考文献一覧（10件）</summary>
+  <summary>参考文献一覧（13件）</summary>
 
 - Mellinger, Daniel, and Vijay Kumar. "Minimum snap trajectory generation and control for quadrotors." *2011 IEEE International Conference on Robotics and Automation (ICRA)*, 2011, pp. 2520–2525. ([DOI:10.1109/ICRA.2011.5980409](https://doi.org/10.1109/ICRA.2011.5980409))
 - Şucan, Ioan A., Mark Moll, and Lydia E. Kavraki. "The Open Motion Planning Library." *IEEE Robotics & Automation Magazine*, vol. 19, no. 4, 2012, pp. 72–82. ([DOI:10.1109/MRA.2012.2205651](https://doi.org/10.1109/MRA.2012.2205651))
 - Hornung, Armin, Kai M. Wurm, Maren Bennewitz, Cyrill Stachniss, and Wolfram Burgard. "OctoMap: an efficient probabilistic 3D mapping framework based on octrees." *Autonomous Robots*, vol. 34, no. 3, 2013, pp. 189–206. ([DOI:10.1007/s10514-012-9321-0](https://doi.org/10.1007/s10514-012-9321-0))
 - Pham, Hung, and Quang-Cuong Pham. "A new approach to Time-Optimal Path Parameterization based on Reachability Analysis." *IEEE Transactions on Robotics*, vol. 34, no. 3, 2018, pp. 645–659. ([arXiv:1707.07239](https://arxiv.org/abs/1707.07239), [GitHub](https://github.com/hungpham2511/toppra))
+- Bonalli, Riccardo, Abhishek Cauligi, Andrew Bylard, and Marco Pavone. "GuSTO: Guaranteed Sequential Trajectory Optimization via Sequential Convex Programming." *2019 International Conference on Robotics and Automation (ICRA)*, 2019, pp. 6741–6747. ([DOI:10.1109/ICRA.2019.8794205](https://doi.org/10.1109/ICRA.2019.8794205))
+- Stellato, Bartolomeo, Goran Banjac, Paul Goulart, Alberto Bemporad, and Stephen Boyd. "OSQP: an operator splitting solver for quadratic programs." *Mathematical Programming Computation*, vol. 12, no. 4, 2020, pp. 637–672. ([DOI:10.1007/s12532-020-00179-2](https://doi.org/10.1007/s12532-020-00179-2), [GitHub](https://github.com/osqp/osqp))
 - Wang, Zhepei, Xin Zhou, Chao Xu, and Fei Gao. "Geometrically Constrained Trajectory Optimization for Multicopters." *IEEE Transactions on Robotics* (T-RO), vol. 38, no. 5, 2022, pp. 3259–3278. ([arXiv:2103.00190](https://arxiv.org/abs/2103.00190), [GitHub](https://github.com/ZJU-FAST-Lab/GCOPTER))
 - Zhou, Xin, et al. "Swarm of micro flying robots in the wild." *Science Robotics*, vol. 7, no. 66, 2022, eabm5954. ([DOI:10.1126/scirobotics.abm5954](https://www.science.org/doi/10.1126/scirobotics.abm5954), [GitHub](https://github.com/ZJU-FAST-Lab/EGO-Planner-v2))
 - Nishishita, Taisei, Daichi Hirano, Shinji Mitani, and Seiko Piotr Yamaguchi. "Dynamic Motion Planning of FPV Camera Free-Flyers for Autonomous Crew Tracking and Collision Avoidance." *International Astronautical Congress (IAC-22)*, 2022, IAC-22,D1,6,2,x69912. ([IAF](https://iafastro.directory/iac/paper/id/69912/summary/))
+- Elango, Purnanand, Dayou Luo, Abhinav G. Kamath, Samet Uzun, Taewan Kim, and Behçet Açıkmeşe. "Successive Convexification for Trajectory Optimization with Continuous-Time Constraint Satisfaction." arXiv preprint, 2024. ([arXiv:2404.16826](https://arxiv.org/abs/2404.16826))
 - Nishishita, Taisei, K. Watanabe, Daichi Hirano, and Shinji Mitani. "GNC Design and Orbital Performance Evaluation of ISS Onboard Autonomous Free-Flying Robot Int-Ball2." *2024 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)*, 2024, pp. 4519–4526. ([DOI:10.1109/IROS58592.2024.10802183](https://doi.org/10.1109/IROS58592.2024.10802183))
 - Zheng, Han, Zhe Chen, Yiwen Fu, Ming Yang, and Tong Qin. "SCAN-Planner: Spatial Collision-Aware Local Planning for Route-Guided Long-Range Quadruped Navigation." arXiv preprint, 2026. ([arXiv:2606.19555](https://arxiv.org/abs/2606.19555))
 - Zhang, Dawei, Nuo Chen, Shuo Liu, Roberto Tron, and Zhiwen Fan. "Embedding Semantic Risk into Distance Fields and CBFs for Online Monocular Safe Control." arXiv preprint, 2026. ([arXiv:2606.01605](https://arxiv.org/abs/2606.01605))

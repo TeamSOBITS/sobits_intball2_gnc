@@ -2,13 +2,16 @@
 
 waypoint 列から，時間の関数としての滑らかな目標軌道（位置・速度・加速度・目標姿勢）を生成し，`/gnc/move_to` アクションとして goal 駆動で機体を動かすモジュールです．軌道はファンで出せる力・トルクの範囲（24 面レンチ包絡）に収まるように生成し，軌道を作れないときは goal を abort してその場で制動・停止します．
 
-| モード | 種別 | 特徴 | 導入 |
+| モード | 種別 | 特徴 | 追加セットアップ |
 | --- | --- | --- | --- |
-| `static_minco`（既定） | MINCO | 24 面レンチ包絡を考慮して一度だけ計画 | 標準 |
-| `replan_minco` | MINCO | 大域軌道＋1 秒ごとの局所再計画・障害物回避 | 標準 |
-| `static_min_snap` | minimum snap | 比較用．並進のみ（`target_speed`・`max_accel` で時間スケーリング，姿勢は開始時固定） | 標準 |
-| `replan_rrt_star` | OMPL RRT\* | 衝突時の局所再計画（B スプライン平滑化） | 任意依存（`install_scripts/ompl_rrt.sh`） |
-| `static_toppra` | TOPP-RA | 時間最適経路パラメータ化 | 任意依存（`install_scripts/toppra.sh`） |
+| `static_minco`（既定） | MINCO | 24 面レンチ包絡を考慮して一度だけ計画 | 不要 |
+| `replan_minco` | MINCO | 大域軌道＋1 秒ごとの局所再計画・障害物回避 | 不要 |
+| `static_min_snap` | minimum snap | 比較用．並進のみ（`target_speed`・`max_accel` で時間スケーリング，姿勢は開始時固定） | 不要 |
+| `replan_rrt_star` | OMPL RRT\* | 衝突時の局所再計画（B スプライン平滑化） | 要（`install_scripts/ompl_rrt.sh`） |
+| `static_toppra` | TOPP-RA | 時間最適経路パラメータ化 | 要（`install_scripts/toppra.sh`） |
+| `replan_gcopter` | GCOPTER + MINCO | 安全飛行回廊（SFC）＋6-DoF MINCO による 1 Hz 非同期局所再計画（`face_travel`・`astar`・`depth` 専用） | 不要 |
+| `replan_gusto` | GuSTO SCP | 逐次凸計画法（GuSTO）による 1 Hz 非同期局所再計画（条件は `replan_gcopter` と共通） | 要（`install_scripts/osqp.sh`） |
+| `replan_ct_scvx` | CT-SCvx | 連続時間制約充足付き逐次凸化（CT-SCvx）による 1 Hz 非同期局所再計画（条件は `replan_gcopter` と共通） | 要（`install_scripts/osqp.sh`） |
 
 ## 目次
 
@@ -33,10 +36,14 @@ guidance/
 ├── search/                       # ROS非依存の経路探索（出発前に1回作る共通A*経路，C++のsearch/と対応）
 ├── planners/                     # 軌道・経路生成と追従器（手法ごとに分離，任意依存は遅延import）
 │   ├── base_trajectory_generator.py
+│   ├── common/                   # 局所再計画プラナ共通部品（local_guide / local_plan / replan_trajectory_tracker）
 │   ├── minco/                    # static_minco / replan_minco（MINCO + rebound障害物回避）
 │   ├── min_snap/                 # static_min_snap（並進オンリー：target_speed / max_accel）
 │   ├── rrt_star/                 # replan_rrt_star（OMPL RRT*＋Bスプライン，任意依存）
-│   └── toppra/                   # static_toppra（TOPP-RA，任意依存）
+│   ├── toppra/                   # static_toppra（TOPP-RA，任意依存）
+│   ├── gcopter/                  # replan_gcopter（SFC＋6-DoF MINCO 局所再計画）
+│   ├── gusto/                    # replan_gusto（GuSTO SCP 局所再計画，OSQP 任意依存）
+│   └── ct_scvx/                  # replan_ct_scvx（連続時間 SCvx 局所再計画，OSQP 任意依存）
 ├── trajectory_tracking/          # 追従器基底クラスと StaticTrajectoryTracker
 ├── align/                        # 事前・到着時の姿勢合わせ（SLERP + 台形ランプ）
 ├── estimation/                   # 状態推定（TF速度推定）
@@ -133,7 +140,7 @@ python3 gnc_py/tools/gazebo/move_to_cancel_brake_test.py inspection_entry_2
 | --- | --- | --- |
 | `fast`（既定） | 障害物がない場所を速く移動 | `static_minco`，`attitude_reference_mode: fixed`，出発前・到着時の姿勢合わせなし，障害物回避なし |
 | `avoidance` | 深度または仮想障害物を避けて移動 | `replan_minco`，`attitude_reference_mode: face_travel`，出発前・到着時の姿勢合わせあり，1 秒ごとの非同期再計画，障害物回避あり，A\* 大域経路，local 速度上限 `0.15 m/s` |
-| `custom` | 個別パラメータをそのまま使用（比較・実験・注視移動） | プロファイルによる上書きなし．`guidance.trajectory_tracking_mode`（`static_min_snap`・`replan_rrt_star`・`static_toppra` 等）や `attitude_reference_mode: look_at` を直接指定 |
+| `custom` | 個別パラメータをそのまま使用（比較・実験・注視移動） | プロファイルによる上書きなし．`guidance.trajectory_tracking_mode`（`static_min_snap`・`replan_rrt_star`・`static_toppra`・`replan_gcopter`・`replan_gusto`・`replan_ct_scvx` 等）や `attitude_reference_mode: look_at` を直接指定 |
 
 障害物回避プロファイルへ切り替えます．
 
@@ -141,7 +148,7 @@ python3 gnc_py/tools/gazebo/move_to_cancel_brake_test.py inspection_entry_2
 ros2 param set /guidance_node guidance.motion_profile avoidance
 ```
 
-`custom` で `static_min_snap` や `replan_rrt_star` を使う場合は，プロファイルを `custom` にしてから追従モードを指定します．
+`custom` で個別モード（例: `static_min_snap`）を使う場合は，プロファイルを `custom` にしてから追従モードを指定します．
 
 ```sh
 ros2 param set /guidance_node guidance.motion_profile custom
@@ -154,6 +161,8 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 - `avoidance` を使うには，起動時に `guidance.obstacle_source: depth` または `boxes` を設定しておく必要があります．`depth` で新鮮な深度フレームを受け取っていない場合は goal を abort します．
 - `replan_rrt_star` は C++（`gnc_cpp/src/guidance/rrt_star/local_planner.cpp`）で計算します．任意依存のため，利用前に `bash install_scripts/ompl_rrt.sh` を実行して `sobits_intball2_gnc_cpp` を再ビルドしてください．
 - `static_toppra` も任意依存です．利用前に `bash install_scripts/toppra.sh` を実行してください．
+- `replan_gcopter`・`replan_gusto`・`replan_ct_scvx` は `motion_profile: custom`，`attitude_reference_mode: face_travel`，`global_planner: astar`，`obstacle_source: depth` が必要です（`via_waypoints` は非対応）．
+- `replan_gusto`・`replan_ct_scvx` は C++ ソルバが任意依存の OSQP を使用するため，利用前に `bash install_scripts/osqp.sh` を実行して `sobits_intball2_gnc_cpp` を再ビルドしてください．
 
 [上に戻る](#目次)
 
@@ -169,6 +178,9 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
    - `static_min_snap`: minimum snap（Mellinger & Kumar 2011）で一度だけ計画した軌道．区間時間を区間の長さに比例して決め，比を最適化し（`min_snap_optimize_segment_times`），速度 `target_speed`・加速度上限（`max_accel`）のどちらかが上限ちょうどになるように時間スケーリングします．24 面レンチ包絡は考慮せず，移動中の姿勢は開始時のまま固定です（`face_travel` / `look_at` は無視されます）．
    - `replan_rrt_star`（任意依存: OMPL）: OMPL `RRTstar` → `partialShortcutPath` → `smoothBSpline` の経路を作り，追従点（`v_des = a_des = 0`）を出力します（Nishishita et al., IAC-22 相当）．残りの経路が衝突したら別スレッドで再計画し，姿勢は共通の `guidance.attitude_reference_mode` に従います．時間で決まる軌道がないため，追従点がゴールに達してから位置の収束を待ちます．
    - `static_toppra`（任意依存: `toppra`）: TOPP-RA による時間最適経路パラメータ化軌道．
+   - `replan_gcopter`: 共通の `planners/common/`（大域 A\* 経路の先読み・局所誘導・非同期追従器 `ReplanTrajectoryTracker`）上で，安全飛行回廊（SFC）と 6-DoF MINCO を C++ で解く 1 Hz 局所再計画（`face_travel`・`global_planner: astar`・`obstacle_source: depth` 専用）．
+   - `replan_gusto`（任意依存: OSQP）: `replan_gcopter` と同じ共通基盤上で，GuSTO 方式の逐次凸計画法（SCP）を C++＋OSQP で解く 1 Hz 局所再計画．
+   - `replan_ct_scvx`（任意依存: OSQP）: `replan_gcopter` と同じ共通基盤上で，連続時間制約充足付き逐次凸化（CT-SCvx）を C++＋OSQP で解く 1 Hz 局所再計画．
    - 軌道を作れないときは goal を `TERMINATE_ABORTED` で返し，4 と同じ制動で停止します．
    - 計画時間が過ぎても，位置誤差が `align_pos_tolerance_m` 以下に `align_pos_settle_time` 秒続くまで待ちます（最大 `align_pos_timeout` 秒）．
 3. **到着時の姿勢合わせ**（`align_at_arrival`）: 目標姿勢へ合わせます．`/gnc/checkpoints` で静止保持，最大 `align_timeout` 秒．
@@ -226,7 +238,7 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | パラメータ名 | 役割 | デフォルト値 |
 | --- | --- | --- |
 | `guidance.motion_profile` | 移動プロファイル（`fast` / `avoidance` / `custom`）．`fast` / `avoidance` は対応する追従・姿勢・MINCO 回避設定を goal ごとに上書きし，`custom` は上書きしない | `fast` |
-| `guidance.trajectory_tracking_mode` | 軌道追従方式（`static_minco` / `static_min_snap` / `replan_minco` / `replan_rrt_star`［任意］ / `static_toppra`［任意］） | `static_minco` |
+| `guidance.trajectory_tracking_mode` | 軌道追従方式（`static_minco` / `static_min_snap` / `replan_minco` / `replan_rrt_star`［任意］ / `static_toppra`［任意］ / `replan_gcopter` / `replan_gusto`［任意］ / `replan_ct_scvx`［任意］） | `static_minco` |
 | `guidance.via_waypoints` | 経由点の TF フレーム名の配列（順に経由）．`['']` で経由なし | `['']` |
 | `guidance.attitude_reference_mode` | 移動中の姿勢参照（`fixed` / `face_travel` / `look_at`）．`fast` / `avoidance` ではプロファイルが上書き（明示指定時は維持） | `face_travel` |
 | `guidance.look_at_target_frame` | `look_at` で注視する TF フレーム名（非空なら最優先・動的対象に対応） | `""` |
@@ -283,6 +295,39 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | `guidance.rrt_star_path_facing_ahead_m` | `face_travel` 時に経路の先を見る距離 [m] | `0.5` |
 | `guidance.rrt_star_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
 | `guidance.rrt_star_bounds` | RRT\* のサンプリング範囲 `[xmin, ymin, zmin, xmax, ymax, zmax]`（JEM） | `[9.6, -11.9, 3.6, 12.3, -2.4, 6.0]` |
+
+### GCOPTER 局所再計画（`replan_gcopter`）
+
+`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_gcopter` で使用します（要 `attitude_reference_mode: face_travel`，`global_planner: astar`，`obstacle_source: depth`）．
+
+| パラメータ名 | 役割 | デフォルト値 |
+| --- | --- | --- |
+| `guidance.gcopter_local_max_vel` | 局所軌道の速度上限 [m/s] | `0.15` |
+| `guidance.gcopter_replan_period` | 局所再計画周期 [s] | `1.0` |
+| `guidance.gcopter_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
+| `guidance.gcopter_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
+
+### GuSTO 局所再計画（`replan_gusto`，任意依存: OSQP）
+
+`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_gusto` で使用します（要 `install_scripts/osqp.sh`＋`sobits_intball2_gnc_cpp` 再ビルド，および `replan_gcopter` と同じ前提条件）．
+
+| パラメータ名 | 役割 | デフォルト値 |
+| --- | --- | --- |
+| `guidance.gusto_local_max_vel` | 局所軌道の速度上限 [m/s] | `0.15` |
+| `guidance.gusto_replan_period` | 局所再計画周期 [s] | `1.0` |
+| `guidance.gusto_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
+| `guidance.gusto_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
+
+### CT-SCvx 局所再計画（`replan_ct_scvx`，任意依存: OSQP）
+
+`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_ct_scvx` で使用します（要 `install_scripts/osqp.sh`＋`sobits_intball2_gnc_cpp` 再ビルド，および `replan_gcopter` と同じ前提条件）．
+
+| パラメータ名 | 役割 | デフォルト値 |
+| --- | --- | --- |
+| `guidance.ct_scvx_local_max_vel` | 局所軌道の速度上限 [m/s] | `0.15` |
+| `guidance.ct_scvx_replan_period` | 局所再計画周期 [s] | `1.0` |
+| `guidance.ct_scvx_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
+| `guidance.ct_scvx_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
 
 ### 姿勢合わせ・到着判定
 
