@@ -358,12 +358,89 @@ def _build_replan_rrt_star(ctx: PlanningContext, options: Dict[str, Any]) -> Tup
     return tracker, None
 
 
+def _build_replan_gcopter(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+    """``options``: ``local_max_vel``, ``replan_period``, ``goal_facing_hold_m``,
+    ``path_facing_max_rate_deg``. Needs face_travel attitude, the shared A*
+    ``reference_route`` and a depth obstacle map."""
+    if ctx.attitude_mode != "face_travel":
+        # The 6-DoF wrench envelope is evaluated with the body +x along the velocity.
+        raise TrajectoryBuildError(
+            "replan_gcopter supports attitude_reference_mode=face_travel only (got %r)"
+            % ctx.attitude_mode)
+    if ctx.via_waypoints:
+        raise TrajectoryBuildError("replan_gcopter does not take via_waypoints")
+    if ctx.reference_route is None:
+        raise TrajectoryBuildError("replan_gcopter needs global_planner=astar")
+    obstacle_map = ctx.obstacle_map
+    if obstacle_map is None or not obstacle_map.uses_depth:
+        raise TrajectoryBuildError("replan_gcopter needs obstacle_source=depth")
+    if ctx.wrench_envelope is None or ctx.mass is None or ctx.inertia is None:
+        raise TrajectoryBuildError("replan_gcopter needs wrench_envelope, mass and inertia")
+
+    try:
+        from sobits_intball2_gnc.guidance.planners.common import (
+            replan_trajectory_tracker,
+        )
+        from sobits_intball2_gnc.guidance.planners.gcopter import (
+            gcopter_local_planner,
+        )
+    except ImportError as exc:
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode='replan_gcopter' requires the gcopter_minco C++ "
+            "bindings (%s); rebuild sobits_intball2_gnc_cpp" % exc
+        ) from exc
+    from sobits_intball2_gnc.guidance.search.reference_route import densify
+
+    p0 = np.asarray(ctx.p0, dtype=float)
+    goal = np.asarray(ctx.p_target, dtype=float)
+    route = np.asarray(ctx.reference_route, dtype=float).reshape(-1, 3)
+    route = np.asarray(densify(np.vstack((p0, route[1:-1], goal)), 0.25), dtype=float)
+    try:
+        planner = gcopter_local_planner.GcopterLocalPlanner(
+            route,
+            obstacle_map.grid,
+            obstacle_map.depth_bounds,
+            ctx.wrench_envelope,
+            ctx.mass,
+            ctx.inertia,
+            v_max=float(options.get("local_max_vel", 0.15)),
+            depth_inflation=obstacle_map.inflation,
+        )
+        tracker = replan_trajectory_tracker.ReplanTrajectoryTracker(
+            p0,
+            goal,
+            pose_fn=ctx.pose_fn,
+            tf_fresh_fn=ctx.tf_fresh_fn,
+            q0=ctx.q0,
+            planner=planner,
+            obstacle_map=obstacle_map,
+            forward_axis=ctx.forward_axis,
+            replan_period=float(options.get("replan_period", 1.0)),
+            goal_facing_hold_m=float(options.get("goal_facing_hold_m", 0.3)),
+            path_facing_max_rate_deg=float(options.get("path_facing_max_rate_deg", 20.0)),
+            async_replan=True,
+        )
+    except ValueError as exc:
+        raise TrajectoryBuildError("replan_gcopter: %s" % exc) from exc
+    except gcopter_local_planner.GcopterPlanError as exc:
+        raise TrajectoryBuildError("replan_gcopter initial plan failed (%s)" % exc) from exc
+    if ctx.register_obstacle_tracker is not None:
+        ctx.register_obstacle_tracker(tracker)
+    if ctx.logger is not None:
+        ctx.logger.info(
+            "[TrackerBuilder] replan_gcopter initial plan took %.3fs (%d route points)"
+            % (tracker.last_replan_solve_seconds, len(route))
+        )
+    return tracker, None
+
+
 DEFAULT_TRACKER_BUILDERS: Dict[str, BuilderFn] = {
     "static_toppra": _build_static_toppra,
     "static_minco": _build_static_minco,
     "static_min_snap": _build_static_min_snap,
     "replan_minco": _build_replan_minco,
     "replan_rrt_star": _build_replan_rrt_star,
+    "replan_gcopter": _build_replan_gcopter,
 }
 
 TRAJECTORY_TRACKING_MODES = frozenset(DEFAULT_TRACKER_BUILDERS.keys())
@@ -502,6 +579,7 @@ class TrackerBuilder:
         min_snap_order=4,
         min_snap_optimize_segment_times=True,
         rrt_star_options=None,
+        gcopter_options=None,
         reference_route=None,
         attitude_mode=None,
         look_at_target_fn=None,
@@ -556,6 +634,8 @@ class TrackerBuilder:
             }
         elif mode == "replan_rrt_star":
             options = dict(rrt_star_options or {})
+        elif mode == "replan_gcopter":
+            options = dict(gcopter_options or {})
         else:
             options = {}
         return self.build_from_context(mode, ctx, options)

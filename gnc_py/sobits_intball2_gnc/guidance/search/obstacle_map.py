@@ -22,6 +22,7 @@ class ObstacleMap:
         self._resolution = float(resolution)
         self._inflation = float(inflation)
         self._points = (sobits_intball2_gnc_cpp.load_octomap_points(map_file)[1] if map_file else [])
+        self._static_array = None
         self._boxes = {}
         self._lock = threading.Lock()
         self._listeners = []
@@ -48,6 +49,15 @@ class ObstacleMap:
     @property
     def static_point_count(self):
         return len(self._points) // 3
+
+    @property
+    def static_points(self):
+        """Static map points as a read-only ``(N, 3)`` array, built once."""
+        if self._static_array is None:
+            arr = np.asarray(self._points, dtype=float).reshape(-1, 3)
+            arr.setflags(write=False)
+            self._static_array = arr
+        return self._static_array
 
     @property
     def inflation(self):

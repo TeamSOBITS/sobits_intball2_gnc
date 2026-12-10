@@ -22,6 +22,8 @@
 
 namespace py = pybind11;
 
+void registerGcopterMinco(py::module_ &m);
+
 #ifdef GNC_HAS_OMPL
 void registerRrtStarPlanner(py::module_ &m);
 #endif
@@ -223,7 +225,10 @@ py::array_t<float> render_depth(const perception::DepthRenderer& renderer,
     py::gil_scoped_release release;
     depth = renderer.render(camera, inst, box, max_range, threads);
   }
-  py::array_t<float> out({height, width});
+  // Explicit strides: pybind11 2.9 reads a NumPy 2 descr's itemsize as 0 and would
+  // build zero strides (every element aliasing the first).
+  py::array_t<float> out({static_cast<py::ssize_t>(height), static_cast<py::ssize_t>(width)},
+                         {static_cast<py::ssize_t>(width * sizeof(float)), static_cast<py::ssize_t>(sizeof(float))});
   std::copy(depth.begin(), depth.end(), out.mutable_data());
   return out;
 }
@@ -302,7 +307,9 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
                const auto lock = g.readLock();
                centers = g.depthOccupiedCellCenters();
              }
-             py::array_t<double> out({static_cast<py::ssize_t>(centers.size()), static_cast<py::ssize_t>(3)});
+             // Explicit strides: see render_depth.
+             py::array_t<double> out({static_cast<py::ssize_t>(centers.size()), static_cast<py::ssize_t>(3)},
+                                     {static_cast<py::ssize_t>(3 * sizeof(double)), static_cast<py::ssize_t>(sizeof(double))});
              auto view = out.mutable_unchecked<2>();
              for (size_t i = 0; i < centers.size(); i++)
                for (int k = 0; k < 3; k++) view(i, k) = centers[i](k);
@@ -420,6 +427,8 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
         "max_accel: used only for the heuristic time estimate, both required > 0. "
         "via_half_width/wrench_safety_margin: same meaning as plan_minco. "
         "Returns (success, error_code, segment_times, coeffs_flat, duration).");
+
+  registerGcopterMinco(m);
 
 #ifdef GNC_HAS_OMPL
   m.attr("HAS_OMPL") = true;

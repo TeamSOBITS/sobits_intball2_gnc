@@ -1,0 +1,349 @@
+"""Unit tests for GcopterTrajectory and GcopterLocalPlanner."""
+
+import numpy as np
+import pytest
+from scipy.spatial import cKDTree
+
+from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_envelope_halfspaces
+from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_trajectory import GcopterTrajectory
+from sobits_intball2_gnc.guidance.search.reference_route import densify
+
+
+def _reference_sample_coeffs(coeffs, times, dt=0.02):
+    duration = float(np.sum(times))
+    t = np.arange(0.0, duration, dt)
+    if len(t) == 0 or duration - t[-1] > 1e-9:
+        t = np.append(t, duration)
+    else:
+        t[-1] = duration
+    cum = np.concatenate(([0.0], np.cumsum(times)))
+    idx = np.clip(np.searchsorted(cum, t, side="right") - 1, 0, len(times) - 1)
+    tau = t - cum[idx]
+    cf = coeffs[idx]
+    pw = np.stack([np.ones_like(tau), tau, tau ** 2, tau ** 3, tau ** 4, tau ** 5], axis=1)
+    pos = np.einsum("nk,njk->nj", pw, cf)
+    vel = np.einsum(
+        "nk,njk->nj",
+        np.stack(
+            [np.zeros_like(tau), np.ones_like(tau), 2 * tau, 3 * tau ** 2, 4 * tau ** 3, 5 * tau ** 4],
+            axis=1,
+        ),
+        cf,
+    )
+    acc = np.einsum(
+        "nk,njk->nj",
+        np.stack(
+            [np.zeros_like(tau), np.zeros_like(tau), 2 * np.ones_like(tau), 6 * tau, 12 * tau ** 2, 20 * tau ** 3],
+            axis=1,
+        ),
+        cf,
+    )
+    return t, pos, vel, acc
+
+
+def test_gcopter_trajectory_matches_reference_sample_coeffs():
+    rng = np.random.default_rng(42)
+    coeffs = rng.normal(scale=0.1, size=(2, 3, 6))
+    durations = np.array([1.2, 0.8], dtype=float)
+    traj = GcopterTrajectory(coeffs, durations)
+
+    assert traj.duration == pytest.approx(2.0)
+
+    t, ref_pos, ref_vel, ref_acc = _reference_sample_coeffs(coeffs, durations, dt=0.05)
+    pos, vel, acc = traj.sample_many(t)
+    np.testing.assert_allclose(pos, ref_pos, atol=1e-12)
+    np.testing.assert_allclose(vel, ref_vel, atol=1e-12)
+    np.testing.assert_allclose(acc, ref_acc, atol=1e-12)
+
+    for k, ti in enumerate(t):
+        p_k, v_k, a_k = traj.sample(float(ti))
+        np.testing.assert_allclose(p_k, ref_pos[k], atol=1e-12)
+        np.testing.assert_allclose(v_k, ref_vel[k], atol=1e-12)
+        np.testing.assert_allclose(a_k, ref_acc[k], atol=1e-12)
+
+    # Clamping outside [0, duration]
+    p_lo, v_lo, a_lo = traj.sample(-0.5)
+    p_0, v_0, a_0 = traj.sample(0.0)
+    np.testing.assert_allclose(p_lo, p_0, atol=1e-12)
+    np.testing.assert_allclose(v_lo, v_0, atol=1e-12)
+    np.testing.assert_allclose(a_lo, a_0, atol=1e-12)
+
+    p_hi, v_hi, a_hi = traj.sample(5.0)
+    p_end, v_end, a_end = traj.sample(traj.duration)
+    np.testing.assert_allclose(p_hi, p_end, atol=1e-12)
+    np.testing.assert_allclose(v_hi, v_end, atol=1e-12)
+    np.testing.assert_allclose(a_hi, a_end, atol=1e-12)
+
+    # Jerk evaluation in segment 1 (tau = 0.35 at t = 1.55)
+    tau = 0.35
+    c1 = coeffs[1]
+    want_jrk = 6.0 * c1[:, 3] + 24.0 * c1[:, 4] * tau + 60.0 * c1[:, 5] * (tau ** 2)
+    np.testing.assert_allclose(traj.sample_jerk(1.55), want_jrk, atol=1e-12)
+    np.testing.assert_allclose(traj.sample_jerk(-1.0), 6.0 * coeffs[0, :, 3], atol=1e-12)
+
+
+def _require_gcopter_cpp():
+    cpp = pytest.importorskip("sobits_intball2_gnc_cpp")
+    if not hasattr(cpp, "solve_gcopter_minco_stage") or not hasattr(cpp, "build_corridor_planes"):
+        pytest.skip("gcopter_minco C++ bindings are not built yet")
+    return cpp
+
+
+def _make_wrench_envelope():
+    alloc = ThrustAllocator()
+    return wrench_envelope_halfspaces(alloc.A, alloc.fj_max, safety_margin=0.7)
+
+
+def _make_planner(cpp, route_pts, bounds, grid):
+    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+        GcopterLocalPlanner,
+    )
+
+    return GcopterLocalPlanner(
+        route=densify(route_pts, 0.25),
+        grid=grid,
+        bounds=bounds,
+        wrench_envelope=_make_wrench_envelope(),
+        mass=3.216,
+        inertia=0.0136,
+        v_max=0.15,
+        depth_inflation=0.2,
+    )
+
+
+def test_free_space_straight_route_succeeds_and_respects_boundary_and_vmax():
+    cpp = _require_gcopter_cpp()
+    bounds = ([-0.5, -1.5, -1.0], [2.5, 1.5, 1.0])
+    grid = cpp.OccupancyGrid(0.05, 0.2)
+    planner = _make_planner(cpp, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], bounds, grid)
+
+    p0 = np.array([0.0, 0.0, 0.0])
+    v0 = np.array([0.05, 0.0, 0.0])
+    empty = np.zeros((0, 3), dtype=float)
+
+    plan = planner.plan(p0, v0, empty, empty)
+
+    assert not plan.reused
+    assert not plan.replan_failure
+    assert plan.reaches_goal
+
+    p_start, v_start, _ = plan.trajectory.sample(0.0)
+    np.testing.assert_allclose(p_start, p0, atol=1e-6)
+    np.testing.assert_allclose(v_start, v0, atol=1e-6)
+
+    t_grid = np.linspace(0.0, plan.trajectory.duration, 200)
+    pos, vel, _ = plan.trajectory.sample_many(t_grid)
+    assert float(np.linalg.norm(vel, axis=1).max()) <= 0.15 + 2e-3
+    np.testing.assert_allclose(pos[-1], [2.0, 0.0, 0.0], atol=1e-3)
+
+
+def test_static_box_obstacle_maintains_clearance():
+    cpp = _require_gcopter_cpp()
+    bounds = ([-0.5, -1.5, -1.0], [3.0, 1.5, 1.0])
+    res = 0.05
+    grid = cpp.OccupancyGrid(res, 0.2)
+    box_center = np.array([1.25, 0.0, 0.0])
+    box_half = np.array([0.2, 0.2, 0.5])
+    grid.add_box(list(box_center), list(box_half))
+
+    xs = np.arange(box_center[0] - box_half[0], box_center[0] + box_half[0] + 1e-9, res)
+    ys = np.arange(box_center[1] - box_half[1], box_center[1] + box_half[1] + 1e-9, res)
+    zs = np.arange(box_center[2] - box_half[2], box_center[2] + box_half[2] + 1e-9, res)
+    gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+    static_points = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+
+    planner = _make_planner(cpp, [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], bounds, grid)
+    empty_depth = np.zeros((0, 3), dtype=float)
+
+    plan = planner.plan(np.zeros(3), np.zeros(3), static_points, empty_depth)
+
+    assert not plan.replan_failure
+    t_grid = np.linspace(0.0, plan.trajectory.duration, 200)
+    pos, _, _ = plan.trajectory.sample_many(t_grid)
+    dist, _ = cKDTree(static_points).query(pos)
+    clearance = float(np.min(dist)) - 0.5 * res
+    assert clearance >= planner.config.wall_inflation_m - 0.02 - 1e-6
+
+
+def test_active_plan_reuses_tail_when_valid():
+    cpp = _require_gcopter_cpp()
+    bounds = ([-0.5, -1.5, -1.0], [2.5, 1.5, 1.0])
+    grid = cpp.OccupancyGrid(0.05, 0.2)
+    planner = _make_planner(cpp, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], bounds, grid)
+    empty = np.zeros((0, 3), dtype=float)
+
+    plan1 = planner.plan(np.zeros(3), np.zeros(3), empty, empty)
+    t_active = 0.5
+    p1, v1, _ = plan1.trajectory.sample(t_active)
+
+    plan2 = planner.plan(p1, v1, empty, empty, active=plan1, t_active=t_active)
+
+    assert plan2.reused is True
+    assert plan2.replan_failure is False
+    assert plan2.info["mode"] == "reuse"
+    assert plan2.trajectory.duration == pytest.approx(plan1.trajectory.duration - t_active)
+
+    p2_0, v2_0, a2_0 = plan2.trajectory.sample(0.0)
+    p1_t, v1_t, a1_t = plan1.trajectory.sample(t_active)
+    np.testing.assert_allclose(p2_0, p1_t, atol=1e-12)
+    np.testing.assert_allclose(v2_0, v1_t, atol=1e-12)
+    np.testing.assert_allclose(a2_0, a1_t, atol=1e-12)
+
+
+def _face_travel_wrench6_loop(mass, inertia, vel, acc, jrk, v_eps=0.05):
+    """Per-sample reference, written like minco_utils.hpp computeFaceTravelWrench6."""
+    w6 = np.zeros((len(vel), 6))
+    for i in range(len(vel)):
+        v, a, j = vel[i], acc[i], jrk[i]
+        v2 = float(v @ v)
+        vr2 = v2 + v_eps * v_eps
+        ex = v / np.sqrt(v2) if v2 > 1e-12 else np.array([1.0, 0.0, 0.0])
+        up = np.array([0.0, 0.0, 1.0]) if abs(ex[2]) <= 0.99 else np.array([0.0, 1.0, 0.0])
+        ey = np.cross(up, ex)
+        ey /= np.linalg.norm(ey)
+        ez = np.cross(ex, ey)
+        R = np.column_stack([ex, ey, ez])
+        w6[i, :3] = mass * (R.T @ a)
+        alpha_w = np.cross(v, j) / vr2 - (2.0 * float(v @ a) / vr2 ** 2) * np.cross(v, a)
+        w6[i, 3:] = inertia * (R.T @ alpha_w)
+    return w6
+
+
+def test_face_travel_wrench6_matches_per_sample_reference():
+    from types import SimpleNamespace
+
+    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+        GcopterLocalPlanner,
+    )
+
+    rng = np.random.default_rng(0)
+    vel = rng.normal(size=(200, 3)) * 0.1
+    vel[:5] = 0.0  # at rest: ex falls back to +x
+    vel[5:10] = [0.0, 0.0, 0.2]  # vertical: up falls back to +y
+    acc = rng.normal(size=(200, 3)) * 0.02
+    jrk = rng.normal(size=(200, 3)) * 0.01
+    owner = SimpleNamespace(mass=3.216, inertia=0.0136)
+    np.testing.assert_allclose(
+        GcopterLocalPlanner._face_travel_wrench6(owner, vel, acc, jrk),
+        _face_travel_wrench6_loop(3.216, 0.0136, vel, acc, jrk), atol=1e-12)
+
+
+def test_sample_times_rejects_invalid_and_oversized_duration():
+    _require_gcopter_cpp()
+    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+        _MAX_SAMPLE_STEPS,
+        GcopterPlanError,
+        _sample_times,
+    )
+
+    np.testing.assert_allclose(_sample_times(1.0, 0.25), [0.0, 0.25, 0.5, 0.75, 1.0])
+    # Exact step-count boundary is allowed; one step over is rejected before allocation.
+    t_edge = _sample_times(float(_MAX_SAMPLE_STEPS), 1.0)
+    assert len(t_edge) == _MAX_SAMPLE_STEPS + 1
+    with pytest.raises(GcopterPlanError):
+        _sample_times(float(_MAX_SAMPLE_STEPS + 1), 1.0)
+
+    bad_cases = [
+        (1e9, 0.05),
+        (1e6, 0.02),
+        (float("nan"), 0.05),
+        (float("inf"), 0.05),
+        (float("-inf"), 0.05),
+        (0.0, 0.05),
+        (-1.0, 0.05),
+        (1.0, 0.0),
+        (1.0, -0.05),
+        (1.0, float("nan")),
+        (1.0, float("inf")),
+    ]
+    for duration, dt in bad_cases:
+        with pytest.raises(GcopterPlanError):
+            _sample_times(duration, dt)
+
+
+def test_time_stretch_aborts_on_worsening_violation(monkeypatch):
+    cpp = _require_gcopter_cpp()
+    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+        GcopterConfig,
+        GcopterLocalPlanner,
+        GcopterPlanError,
+    )
+
+    bounds = ([-0.5, -1.5, -1.0], [5.5, 1.5, 1.0])
+    grid = cpp.OccupancyGrid(0.05, 0.2)
+    planner = GcopterLocalPlanner(
+        route=densify([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], 0.25),
+        grid=grid,
+        bounds=bounds,
+        wrench_envelope=_make_wrench_envelope(),
+        mass=3.216,
+        inertia=0.0136,
+        v_max=0.15,
+        depth_inflation=0.2,
+        config=GcopterConfig(weight_scales=(10.0,)),
+    )
+    empty = np.zeros((0, 3), dtype=float)
+    active = planner.plan(np.zeros(3), np.zeros(3), empty, empty)
+
+    calls = {"n": 0}
+
+    def fake_dense_check(_coeffs, _times, _trees, _v0):
+        calls["n"] += 1
+        # Call 1: weight_scale loop check; Call 2: stretch iter 0; Call 3: after stretch 1 (worsened)
+        if calls["n"] <= 2:
+            return True, False, 0.20, 1.0, 3.3
+        return True, False, 47.0, 100.0, 69600.0
+
+    monkeypatch.setattr(planner, "_dense_check", fake_dense_check)
+
+    with pytest.raises(GcopterPlanError, match="worsened"):
+        planner.plan(np.zeros(3), np.zeros(3), empty, empty)
+    assert calls["n"] == 3
+
+    # With a valid active tail nearing its regen window, divergence falls back cleanly.
+    calls["n"] = 0
+    t_near_end = max(0.1, active.trajectory.duration - 0.5)
+    p_act, v_act, _ = active.trajectory.sample(t_near_end)
+    fb_plan = planner.plan(p_act, v_act, empty, empty, active=active, t_active=t_near_end)
+    assert fb_plan.replan_failure is True
+    assert fb_plan.info["mode"] == "fallback"
+    assert calls["n"] == 3
+
+
+def test_time_stretch_aborts_when_exceeding_t_max_s(monkeypatch):
+    cpp = _require_gcopter_cpp()
+    import sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner as glp
+
+    bounds = ([-0.5, -1.5, -1.0], [2.5, 1.5, 1.0])
+    grid = cpp.OccupancyGrid(0.05, 0.2)
+    planner = glp.GcopterLocalPlanner(
+        route=densify([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], 0.25),
+        grid=grid,
+        bounds=bounds,
+        wrench_envelope=_make_wrench_envelope(),
+        mass=3.216,
+        inertia=0.0136,
+        v_max=0.15,
+        depth_inflation=0.2,
+        config=glp.GcopterConfig(weight_scales=(10.0,), t_max_s=50.0),
+    )
+    empty = np.zeros((0, 3), dtype=float)
+
+    monkeypatch.setattr(
+        planner,
+        "_dense_check",
+        lambda _coeffs, _times, _trees, _v0: (True, False, 0.10, 1.0, 400.0),
+    )
+    minco_calls = {"n": 0}
+    orig_minco = glp._minco_coeffs_vtail
+
+    def spy_minco(*args, **kwargs):
+        minco_calls["n"] += 1
+        return orig_minco(*args, **kwargs)
+
+    monkeypatch.setattr(glp, "_minco_coeffs_vtail", spy_minco)
+
+    with pytest.raises(glp.GcopterPlanError, match="t_max_s"):
+        planner.plan(np.zeros(3), np.zeros(3), empty, empty)
+    assert minco_calls["n"] == 0

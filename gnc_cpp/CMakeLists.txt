@@ -55,6 +55,8 @@ set(GNC_CPP_CORE_SOURCES
   src/control/jaxa_attitude_controller.cpp
   src/control/jaxa_position_controller.cpp
   src/control/jaxa_thrust_allocator.cpp
+  src/guidance/common/corridor_builder.cpp
+  src/guidance/gcopter_minco/gcopter_minco_solver.cpp
   src/guidance/minco/constraint_points.cpp
   src/guidance/minco/minco_planner.cpp
   src/guidance/minco/objective.cpp
@@ -71,6 +73,7 @@ set(GNC_CPP_CORE_SOURCES
 )
 set(GNC_PYBIND_SOURCES
   python/bindings.cpp
+  python/gcopter_minco_bindings.cpp
 )
 
 if(ompl_FOUND)

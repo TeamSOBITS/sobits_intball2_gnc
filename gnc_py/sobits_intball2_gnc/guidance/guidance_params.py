@@ -143,6 +143,12 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.rrt_star_path_facing_ahead_m": 0.5,
     "guidance.rrt_star_path_facing_max_rate_deg": 20.0,
     "guidance.rrt_star_bounds": [9.6, -11.9, 3.6, 12.3, -2.4, 6.0],  # RRT* sampling box (JEM)
+    # "replan_gcopter" only (GCOPTER corridor + 6-DoF MINCO, face_travel only,
+    # needs global_planner=astar and the depth obstacle source). Latched per goal.
+    "guidance.gcopter_local_max_vel": 0.15,
+    "guidance.gcopter_replan_period": 1.0,
+    "guidance.gcopter_goal_facing_hold_m": 0.3,
+    "guidance.gcopter_path_facing_max_rate_deg": 20.0,
     # replan_minco obstacle avoidance (docs/2026-09-24_obstacle_avoidance_
     # production_integration_plan.md). The map/grid ones are read once at startup;
     # the minco_* ones latch per goal like the rest.
@@ -296,6 +302,10 @@ _GOAL_EXECUTE_PARAMS = {
     "rrt_star_path_facing_ahead_m": ("rrt_star_path_facing_ahead_m", float),
     "rrt_star_path_facing_max_rate_deg": ("rrt_star_path_facing_max_rate_deg", float),
     "rrt_star_bounds": ("rrt_star_bounds", lambda v: [float(x) for x in v]),
+    "gcopter_local_max_vel": ("gcopter_local_max_vel", float),
+    "gcopter_replan_period": ("gcopter_replan_period", float),
+    "gcopter_goal_facing_hold_m": ("gcopter_goal_facing_hold_m", float),
+    "gcopter_path_facing_max_rate_deg": ("gcopter_path_facing_max_rate_deg", float),
 }
 
 
