@@ -95,14 +95,17 @@ class ObstacleSpawner:
             raise RuntimeError(f"{client.srv_name} timed out")
         return future.result()
 
-    @staticmethod
-    def world_pose(states, center_iss):
+    yaw = 0.0  # [rad] model rotation about iss_body +z
+
+    def world_pose(self, states, center_iss):
         iss = states.pose[states.name.index("iss")]
         world_r_iss = quat_to_matrix([iss.orientation.x, iss.orientation.y, iss.orientation.z, iss.orientation.w])
+        c, s = np.cos(self.yaw), np.sin(self.yaw)
+        iss_r_model = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
         world_p = world_r_iss @ np.asarray(center_iss, dtype=float) + [iss.position.x, iss.position.y, iss.position.z]
         pose = Pose()
         pose.position.x, pose.position.y, pose.position.z = map(float, world_p)
-        pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = map(float, matrix_to_quat(world_r_iss))
+        pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = map(float, matrix_to_quat(world_r_iss @ iss_r_model))
         return pose
 
     def spawn(self, name, xml, center_iss):
@@ -144,6 +147,8 @@ def main():
     add.add_argument("--size", type=float, nargs=3, default=[0.5, 0.3, 1.7], help="box full size [m]")
     add.add_argument("--camera", choices=sorted(CAMERA_AXES), default="main")
     add.add_argument("--id", default="0")
+    add.add_argument("--yaw-deg", type=float, default=0.0,
+                     help="rotation about iss_body +z [deg]")
     add.add_argument("--no-hold", action="store_true", help="spawn and exit without pinning to the ISS")
     sub.add_parser("list")
     delete = sub.add_parser("delete")
@@ -157,6 +162,7 @@ def main():
     spawner = ObstacleSpawner(node)
     try:
         if args.command == "add":
+            spawner.yaw = np.radians(args.yaw_deg)
             if args.ahead is not None:
                 tf_client = TfClient(node, "iss_body", "body")
                 if not tf_client.wait_for_frame(timeout_sec=5.0):
