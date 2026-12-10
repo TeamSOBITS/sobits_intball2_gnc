@@ -28,6 +28,10 @@ void registerGcopterMinco(py::module_ &m);
 void registerRrtStarPlanner(py::module_ &m);
 #endif
 
+#ifdef GNC_HAS_OSQP
+void registerScpGusto(py::module_ &m);
+#endif
+
 namespace
 {
 
@@ -435,6 +439,13 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
   registerRrtStarPlanner(m);
 #else
   m.attr("HAS_OMPL") = false;
+#endif
+
+#ifdef GNC_HAS_OSQP
+  m.attr("HAS_OSQP") = true;
+  registerScpGusto(m);
+#else
+  m.attr("HAS_OSQP") = false;
 #endif
 
   namespace control = sobits_intball2_gnc::control;

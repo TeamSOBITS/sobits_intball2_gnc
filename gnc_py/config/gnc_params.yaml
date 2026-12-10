@@ -185,6 +185,12 @@
       gcopter_replan_period: 1.0                 # [s]
       gcopter_goal_facing_hold_m: 0.3            # [m] hold attitude this close to the goal
       gcopter_path_facing_max_rate_deg: 20.0     # [deg/s] turn rate limit
+      # replan_gusto (GuSTO SCP, 1 Hz replan); requires optional OSQP (install_scripts/osqp.sh).
+      # Same conditions as replan_gcopter.
+      gusto_local_max_vel: 0.15                  # [m/s] local speed cap
+      gusto_replan_period: 1.0                   # [s]
+      gusto_goal_facing_hold_m: 0.3              # [m] hold attitude this close to the goal
+      gusto_path_facing_max_rate_deg: 20.0       # [deg/s] turn rate limit
       obstacle_map_file: jem_octomap.bt      # static map, relative = share/maps/; "" = boxes only (read-only)
       obstacle_grid_resolution: 0.05         # [m] = jem_octomap.bt; 0.1 closed gaps in JAXA layout1 (read-only)
       obstacle_grid_inflation: 0.2           # [m] robot radius 0.1 + 0.1 margin, whole cells (read-only)

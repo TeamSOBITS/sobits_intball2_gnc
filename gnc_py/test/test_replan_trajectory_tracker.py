@@ -224,6 +224,7 @@ def _ctx(**kw):
     return PlanningContext(**base)
 
 
+@pytest.mark.parametrize("mode", ["replan_gcopter", "replan_gusto"])
 @pytest.mark.parametrize("kw, msg", [
     ({"attitude_mode": "fixed"}, "face_travel"),
     ({"attitude_mode": "look_at"}, "face_travel"),
@@ -231,7 +232,7 @@ def _ctx(**kw):
     ({"obstacle_map": SimpleNamespace(uses_depth=False)}, "obstacle_source=depth"),
     ({"obstacle_map": None}, "obstacle_source=depth"),
 ])
-def test_builder_rejects_unsupported_conditions(kw, msg):
+def test_builder_rejects_unsupported_conditions(mode, kw, msg):
     builder = TrackerBuilder(None, None, None, 0.15, 0.05, 0.3, None, 3.2, 0.0136)
     with pytest.raises(TrajectoryBuildError, match=msg):
-        builder.build_from_context("replan_gcopter", _ctx(**kw), {})
+        builder.build_from_context(mode, _ctx(**kw), {})

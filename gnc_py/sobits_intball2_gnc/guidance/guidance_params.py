@@ -149,6 +149,12 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.gcopter_replan_period": 1.0,
     "guidance.gcopter_goal_facing_hold_m": 0.3,
     "guidance.gcopter_path_facing_max_rate_deg": 20.0,
+    # "replan_gusto" only (GuSTO SCP, optional OSQP via install_scripts/osqp.sh;
+    # same conditions as replan_gcopter). Latched per goal.
+    "guidance.gusto_local_max_vel": 0.15,
+    "guidance.gusto_replan_period": 1.0,
+    "guidance.gusto_goal_facing_hold_m": 0.3,
+    "guidance.gusto_path_facing_max_rate_deg": 20.0,
     # replan_minco obstacle avoidance (docs/2026-09-24_obstacle_avoidance_
     # production_integration_plan.md). The map/grid ones are read once at startup;
     # the minco_* ones latch per goal like the rest.
@@ -306,6 +312,10 @@ _GOAL_EXECUTE_PARAMS = {
     "gcopter_replan_period": ("gcopter_replan_period", float),
     "gcopter_goal_facing_hold_m": ("gcopter_goal_facing_hold_m", float),
     "gcopter_path_facing_max_rate_deg": ("gcopter_path_facing_max_rate_deg", float),
+    "gusto_local_max_vel": ("gusto_local_max_vel", float),
+    "gusto_replan_period": ("gusto_replan_period", float),
+    "gusto_goal_facing_hold_m": ("gusto_goal_facing_hold_m", float),
+    "gusto_path_facing_max_rate_deg": ("gusto_path_facing_max_rate_deg", float),
 }
 
 
