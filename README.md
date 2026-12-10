@@ -20,6 +20,7 @@
       <ul>
         <li><a href="#環境条件">環境条件</a></li>
         <li><a href="#インストール方法">インストール方法</a></li>
+        <li><a href="#joy-conを使う場合任意">Joy-Conを使う場合（任意）</a></li>
       </ul>
     </li>
     <li>
@@ -28,6 +29,7 @@
         <li><a href="#自律移動">自律移動</a></li>
         <li><a href="#移動方式の切り替え">移動方式の切り替え</a></li>
         <li><a href="#テレオペ">テレオペ</a></li>
+        <li><a href="#shared-control壁に近づく速さを弱める">Shared Control（壁に近づく速さを弱める）</a></li>
       </ul>
     </li>
     <li><a href="#gncの枠組みとパッケージ構成">GNCの枠組みとパッケージ構成</a></li>
@@ -40,7 +42,7 @@
 <!-- レポジトリの概要 -->
 ## 概要
 
-Int-Ball2 シミュレータでロボットを自律移動させるための ROS 2 Humble 対応パッケージです．
+Int-Ball2 シミュレータでロボットを自律移動させたり，キーボードや Joy-Con で操作（テレオペ）したりするための ROS 2 Humble 対応パッケージです．
 
 <p align="center">
   <img src="docs/minco_obstacle_avoidance.gif" alt="MINCOによる宇宙飛行士の回避（2倍速）" width="640">
@@ -106,6 +108,25 @@ Int-Ball2 シミュレータでロボットを自律移動させるための ROS
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
+### Joy-Conを使う場合（任意）
+
+Joy-Con で操作する場合は，Joy-Con をつなぐ PC（コンテナを使う場合はホスト）で次の準備を 1 回だけ行います．Joy-Con は L と R を 1 本ずつ使います．
+
+1. L と R の Joy-Con を Bluetooth でペアリングします．
+2. udev の規則を置きます．規則がないと，Joy-Con のデバイス（`/dev/input/eventN`）は root と `input` グループしか読めません．
+   ```sh
+   echo 'SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="057e", ATTRS{id/product}=="2006|2007", MODE="0666"' | sudo tee /etc/udev/rules.d/99-joycon.rules
+   sudo udevadm control --reload-rules && sudo udevadm trigger
+   ```
+3. Joy-Con をつなぎ直してから，認識されたことと権限を確認します．
+   ```sh
+   grep -H Joy-Con /sys/class/input/event*/device/name   # Joy-Con (L)・Joy-Con (L) (IMU)・Joy-Con (R)・Joy-Con (R) (IMU) の4つが出る
+   ls -l /dev/input/eventN                               # 上で出た番号Nごとに，crw-rw-rw- になっていればよい
+   ```
+4. コンテナの中で使う場合は，Joy-Con をつないだあとでコンテナを起動します．コンテナからは起動時にあったデバイスしか見えないためです．Joy-Con をつなぎ直してデバイスの番号が変わったときも，コンテナを再起動してください．
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
+
 <!-- 実行方法 -->
 ## 実行方法
 
@@ -156,7 +177,7 @@ Int-Ball2 シミュレータでロボットを自律移動させるための ROS
 
 キーボードおよび Joy-Con で相対移動テレオペができます．
 
-1. 制御ノードを起動します（テレオペ側の RViz を使うため `use_rviz:=false` を指定します）．
+1. 制御ノードを起動します（既定は `jaxa_control_node`，`controller:=sobits` で `control_node`）．テレオペ側の RViz を使うため `use_rviz:=false` を指定します．
    ```sh
    ros2 launch sobits_intball2_gnc gnc_bringup.launch.py use_rviz:=false
    ```
@@ -164,12 +185,33 @@ Int-Ball2 シミュレータでロボットを自律移動させるための ROS
    ```sh
    ros2 launch sobits_intball2_teleop teleop.launch.py
    ```
+3. RViz の 3D 画面をクリックし，`Enter` で開始します．もう一度 `Enter` で終了です．
+4. Joy-Con で操作する場合は，teleop ノードを起動したあとで Joy-Con のノードを起動します（事前準備は [Joy-Conを使う場合](#joy-conを使う場合任意) を参照）．
+   ```sh
+   ros2 launch sobits_intball2_teleop joycon.launch.py
+   ```
 
 <p align="center">
   <img src="docs/images/teleop_tracking.png" alt="テレオペのRViz画面（左: 機体後方斜め上からの3D表示，右: 入力元・速度・加速度・誤差・8基のファン指令dutyを表示するPanel）" width="840">
 </p>
 
 キー割り当て・Joy-Con 操作・RViz Panel の見方の詳細は [teleop/README.md](teleop/README.md) を参照してください．
+
+<p align="right">(<a href="#readme-top">上に戻る</a>)</p>
+
+### Shared Control（壁に近づく速さを弱める）
+
+テレオペで機体が壁に近づくときに壁に向かう速さを弱め，機体を壁の手前で止める機能です（CBF による速度指令の制限）．キーボードと Joy-Con のどちらで操作していても効きます．teleop ノード起動時は OFF です．
+
+- Panel 右上の「SHARED CTRL」ボタン，またはサービスで ON にします．
+  ```sh
+  ros2 service call /gnc/teleop/set_shared_control std_srvs/srv/SetBool "{data: true}"
+  ```
+- ON の間は，Panel の「TRANSLATION」の右に壁までの距離と速度を弱めた割合が表示されます（例：`SHARED CTRL ON · wall 0.42 m · assist 40%`）．Joy-Con で操作しているときは，弱めた割合に応じて R の Joy-Con が振動します．
+- 弱めるのは並進のうち壁に向かう成分だけです．壁に沿う動き，壁から離れる動き，回転は変わりません．
+- 壁までの距離の表（ESDF，`gnc_py/maps/jem_esdf.*`）を読み込めないときは ON にできず，Panel に `SHARED CTRL: NO MAP` と表示されます．
+
+仕組み・設定・地図の作り直しは [teleop/README.md](teleop/README.md#shared-control) を参照してください．
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
@@ -181,16 +223,17 @@ Int-Ball2 シミュレータでロボットを自律移動させるための ROS
 | **[Navigation](gnc_py/sobits_intball2_gnc/navigation/README.md)** | 移動先地点の TF と地図を配信（自己位置はシミュレータの TF を使用） |
 | **[Control](gnc_py/sobits_intball2_gnc/control/README.md)** | 位置・姿勢保持および目標軌道の追従（`control_node` / `jaxa_control_node`） |
 | **[C++実装・仮想カメラ](gnc_cpp/README.md)** | 軌道生成・占有格子地図・RRT*・JAXA 制御器移植・シム用仮想深度カメラノード |
-| **[Teleop](teleop/README.md)** | キーボードおよび Joy-Con による相対移動テレオペ（RViz Panel 含む） |
+| **[Teleop](teleop/README.md)** | キーボードおよび Joy-Con による相対移動テレオペ（RViz Panel 含む）と，壁に近づく速さを弱める Shared Control |
+| **[ESDF ツール](gnc_py/tools/README.md)** | `jem_octomap.bt` から壁までの距離の表（`gnc_py/maps/jem_esdf.*`，Shared Control が使用）を作るツール（ビルド・インストール対象外） |
 | **[Gazebo 検証ツール](gnc_py/tools/gazebo/README.md)** | 追従解析・制動確認・障害物配置スクリプト |
 
 ```text
 sobits_intball2_gnc/
-├── gnc_py/              # sobits_intball2_gnc（ament_python: guidance / navigation / control / launch / config / tools/gazebo / test）
+├── gnc_py/              # sobits_intball2_gnc（ament_python: guidance / navigation / control / launch / config / maps / tools（ESDF）/ tools/gazebo / test）
 ├── gnc_cpp/             # sobits_intball2_gnc_cpp（ament_cmake: C++ 実装・pybind11 拡張・仮想カメラノード）
-├── teleop/              # sobits_intball2_teleop（ament_cmake: キーボード / Joy-Con テレオペ・RViz Panel）
+├── teleop/              # sobits_intball2_teleop（ament_cmake: キーボード / Joy-Con テレオペ・RViz Panel・Shared Control）
 ├── install_scripts/     # 任意依存の追加導入スクリプト（toppra.sh / ompl_rrt.sh）
-└── docs/                # 画像・設計メモ
+└── docs/                # 画像
 ```
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
@@ -211,7 +254,7 @@ sobits_intball2_gnc/
 | `gnc_py/sobits_intball2_gnc/common/utils/stopping_profile.py` | [JAXA Int-Ball2 platform works](https://github.com/jaxa/int-ball2_platform_works) `ctl_only`（改変あり） | Apache-2.0（`licenses/Apache-2.0.txt`） |
 | `gnc_cpp/{include/sobits_intball2_gnc_cpp,src}/control/jaxa_*` | [JAXA Int-Ball2 simulator](https://github.com/jaxa/int-ball2_simulator) `ctl_only`・`fsm`（改変あり） | Apache-2.0（`licenses/Apache-2.0.txt`） |
 | `gnc_py/config/jaxa_control.yaml`・機体物理パラメータ・`wrench_envelope.csv` | JAXA Int-Ball2 `ctl.yaml`・`sim.yaml` | Apache-2.0 |
-| `gnc_py/maps/iss_octomap.bt`・`jem_octomap.bt` | [JAXA Int-Ball2 simulator](https://github.com/jaxa/int-ball2_simulator) ISS メッシュより生成 | Apache-2.0 |
+| `gnc_py/maps/iss_octomap.bt`・`jem_octomap.bt`，`jem_octomap.bt` から作った `gnc_py/maps/jem_esdf.*` | [JAXA Int-Ball2 simulator](https://github.com/jaxa/int-ball2_simulator) ISS メッシュより生成 | Apache-2.0 |
 | GCOPTER ヘッダ（`install.sh` で取得，ビルド成果物に含む） | [GCOPTER](https://github.com/ZJU-FAST-Lab/GCOPTER) | MIT（`licenses/GCOPTER-MIT.txt`） |
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
@@ -220,7 +263,7 @@ sobits_intball2_gnc/
 ## 参考文献
 
 <details>
-  <summary>参考文献一覧（9件）</summary>
+  <summary>参考文献一覧（10件）</summary>
 
 - Mellinger, Daniel, and Vijay Kumar. "Minimum snap trajectory generation and control for quadrotors." *2011 IEEE International Conference on Robotics and Automation (ICRA)*, 2011, pp. 2520–2525. ([DOI:10.1109/ICRA.2011.5980409](https://doi.org/10.1109/ICRA.2011.5980409))
 - Şucan, Ioan A., Mark Moll, and Lydia E. Kavraki. "The Open Motion Planning Library." *IEEE Robotics & Automation Magazine*, vol. 19, no. 4, 2012, pp. 72–82. ([DOI:10.1109/MRA.2012.2205651](https://doi.org/10.1109/MRA.2012.2205651))
@@ -231,6 +274,7 @@ sobits_intball2_gnc/
 - Nishishita, Taisei, Daichi Hirano, Shinji Mitani, and Seiko Piotr Yamaguchi. "Dynamic Motion Planning of FPV Camera Free-Flyers for Autonomous Crew Tracking and Collision Avoidance." *International Astronautical Congress (IAC-22)*, 2022, IAC-22,D1,6,2,x69912. ([IAF](https://iafastro.directory/iac/paper/id/69912/summary/))
 - Nishishita, Taisei, K. Watanabe, Daichi Hirano, and Shinji Mitani. "GNC Design and Orbital Performance Evaluation of ISS Onboard Autonomous Free-Flying Robot Int-Ball2." *2024 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)*, 2024, pp. 4519–4526. ([DOI:10.1109/IROS58592.2024.10802183](https://doi.org/10.1109/IROS58592.2024.10802183))
 - Zheng, Han, Zhe Chen, Yiwen Fu, Ming Yang, and Tong Qin. "SCAN-Planner: Spatial Collision-Aware Local Planning for Route-Guided Long-Range Quadruped Navigation." arXiv preprint, 2026. ([arXiv:2606.19555](https://arxiv.org/abs/2606.19555))
+- Zhang, Dawei, Nuo Chen, Shuo Liu, Roberto Tron, and Zhiwen Fan. "Embedding Semantic Risk into Distance Fields and CBFs for Online Monocular Safe Control." arXiv preprint, 2026. ([arXiv:2606.01605](https://arxiv.org/abs/2606.01605))
 
 </details>
 
