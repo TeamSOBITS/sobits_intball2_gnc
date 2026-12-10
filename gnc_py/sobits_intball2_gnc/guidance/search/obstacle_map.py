@@ -30,11 +30,14 @@ class ObstacleMap:
         # ``() -> bool`` set by the owner in depth mode; trackers stop while it is False.
         self.sensor_fresh_fn = None
         self.grid = self._build({})
-        if depth_params is not None:
-            if not self._points:
-                raise ValueError("depth mode needs a static map to size the depth layer")
+        # Also the reference-route A* search box, so boxes mode needs it too.
+        self.depth_bounds = None
+        if self._points:
             pts = np.asarray(self._points).reshape(-1, 3)
             self.depth_bounds = (pts.min(axis=0) - depth_margin, pts.max(axis=0) + depth_margin)
+        if depth_params is not None:
+            if self.depth_bounds is None:
+                raise ValueError("depth mode needs a static map to size the depth layer")
             self.grid.enable_depth_layer(list(self.depth_bounds[0]), list(self.depth_bounds[1]),
                                          **depth_params)
 

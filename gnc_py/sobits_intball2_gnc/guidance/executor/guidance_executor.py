@@ -722,6 +722,8 @@ class GuidanceExecutor:
     def _obstacle_snapshot(self):
         grid = self._obstacle_map.grid
         grid = grid.snapshot() if hasattr(grid, "snapshot") else grid
+        if self._obstacle_map.depth_bounds is None:
+            raise ReferenceRouteError("the A* reference route needs a static map (obstacle_map_file)")
         return grid, self._obstacle_map.depth_bounds
 
     def _solve_route(self, p0, p_target):

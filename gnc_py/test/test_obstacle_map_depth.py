@@ -125,3 +125,16 @@ def test_first_local_through_a_depth_seen_obstacle_is_safe_or_held(renderer):
     else:
         assert not tracker._local_collides(tracker.local_trajectory,
                                            tracker._local_touches_goal)
+
+
+def test_boxes_mode_has_search_bounds_for_the_reference_route():
+    # The A* reference route reads depth_bounds in both modes; boxes mode
+    # used to leave it unset and every avoidance goal failed.
+    m = ObstacleMap(0.1, 0.2, MAP)
+    pts = np.asarray(sobits_intball2_gnc_cpp.load_octomap_points(MAP)[1]).reshape(-1, 3)
+    assert not m.uses_depth
+    assert np.all(m.depth_bounds[0] < pts.min(axis=0)) and np.all(m.depth_bounds[1] > pts.max(axis=0))
+
+
+def test_no_static_map_leaves_no_search_bounds():
+    assert ObstacleMap(0.1, 0.2).depth_bounds is None
