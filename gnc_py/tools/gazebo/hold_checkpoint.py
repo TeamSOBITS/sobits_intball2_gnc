@@ -25,7 +25,7 @@ from virtual_obstacle import spin_for_sim
 CHECKPOINT_TOPIC = "/gnc/checkpoints"
 REPUBLISH_TRIES = 10
 ARRIVED_M = 0.01
-ARRIVED_DEG = 1.0
+ARRIVED_DEG = 1.5
 SETTLE_SIM_S = 15.0
 
 
