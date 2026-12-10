@@ -35,7 +35,7 @@ ros2 launch sobits_intball2_gnc control.launch.py
 <a id="jaxa-control"></a>
 ## JAXA 制御器ノード（`jaxa_control`）
 
-`jaxa_control.py`（ノード名 `jaxa_control_node`）は，[JAXA Int-Ball2 simulator](https://github.com/jaxa/int-ball2_simulator) の `ctl_only`（位置・姿勢制御器）を C++（`gnc_cpp/src/control/jaxa_*`）へ移植し，`control_node` と同じ入出力インターフェース（TF・IMU・`/gnc/trajectory_setpoint`・`/gnc/checkpoints`）で駆動できるようにした比較・基準用の制御ノードです．
+`jaxa_control.py`（ノード名 `jaxa_control_node`）は，[JAXA Int-Ball2 simulator](https://github.com/jaxa/int-ball2_simulator) の `ctl_only`（位置・姿勢制御器）を C++（`gnc_cpp/src/control/jaxa_*`）へ移植した比較・基準用の制御ノードです．`control_node` と同じ入出力インターフェース（TF・IMU・`/gnc/trajectory_setpoint`・`/gnc/checkpoints`）で駆動できます．
 
 ```sh
 ros2 launch sobits_intball2_gnc control_jaxa.launch.py
@@ -71,7 +71,12 @@ ros2 launch sobits_intball2_gnc control_jaxa.launch.py
 | `/ctl/wrench_total` | `geometry_msgs/WrenchStamped` | 診断用: 推力配分に渡す合計の force/torque |
 | `/ctl/wrench_achieved` | `geometry_msgs/WrenchStamped` | 診断用: duty で実際に出せる force/torque（`control_node` の `builtin` 時のみ） |
 
-JAXA の `fsm` は NAV_OFF でも止まらず，`/ctl/wrench` が届けば `/ctl/duty` を出力します．そのため `builtin` では `/ctl/wrench` を出力せず，`jaxa_fsm` / `jaxa_control_node` でも `/ctl/status` が 3 秒以内に届いていて `ctl_only` が自分の wrench を出力していない状態のときのみ出力します．
+### JAXA `fsm` への安全出力条件
+
+JAXA の `fsm` は `NAV_OFF` でも止まらず，`/ctl/wrench` が届けば `/ctl/duty` を出力します．衝突を防ぐため，各モードで出力を制御しています．
+
+- `builtin` モード: `/ctl/wrench` を出力しません．
+- `jaxa_fsm` / `jaxa_control_node`: `/ctl/status` が 3 秒以内に届いており，かつ `ctl_only` が自身の wrench を出力していない状態でのみ `/ctl/wrench` を出力します．
 
 [上に戻る](#目次)
 
@@ -80,18 +85,28 @@ JAXA の `fsm` は NAV_OFF でも止まらず，`/ctl/wrench` が届けば `/ctl
 
 普段は使用しません．
 
+止まる場所を手で送ります（普段は `guidance_node` が送ります）．
+
 ```sh
-# 止まる場所を手で送る（普段は guidance_node が送る）
 ros2 topic pub --once /gnc/checkpoints geometry_msgs/msg/PoseArray \
   "{header: {frame_id: iss_body}, poses: [{position: {x: 0.5, y: 0.0, z: 0.0}, orientation: {w: 1.0}}]}"
+```
 
-# checkpoint 配列を 1 つ先へ進める
+checkpoint 配列を 1 つ先へ進めます．
+
+```sh
 ros2 service call /gnc/advance_checkpoint std_srvs/srv/Trigger
+```
 
-# JAXA の Navigation と ctl_only をオン/オフ（fsm はどちらでも動き続ける）
-ros2 run sobits_intball2_gnc set_operation_type_client off   # on / off
+JAXA の Navigation と `ctl_only` をオン／オフします（`fsm` はどちらでも動き続けます．引数は `on` / `off`）．
 
-# control_node を止めた状態でファンを直接回す（NAV_OFF で）
+```sh
+ros2 run sobits_intball2_gnc set_operation_type_client off
+```
+
+`control_node` を止めた状態でファンを直接回します（`NAV_OFF` で実行）．
+
+```sh
 ros2 run sobits_intball2_gnc fan_duty_publisher --help
 ```
 
@@ -104,9 +119,9 @@ ros2 run sobits_intball2_gnc fan_duty_publisher --help
 
 ```text
 control/
-├── control.py         # SOBITS 制御ノード（control_node）。IMU(+TF) -> HoverController -> ThrustAllocator -> FanDutyPublisher
-├── jaxa_control.py    # JAXA 制御器移植ノード（jaxa_control_node）。gnc_cpp の JAXA 位置・姿勢制御器を呼び /ctl/wrench へ出力
-├── ros/               # ROS 入出力ラッパ（Node は継承せず、渡された node に pub/sub を接続）
+├── control.py         # SOBITS 制御ノード（control_node）．IMU(+TF) -> HoverController -> ThrustAllocator -> FanDutyPublisher
+├── jaxa_control.py    # JAXA 制御器移植ノード（jaxa_control_node）．gnc_cpp の JAXA 位置・姿勢制御器を呼び /ctl/wrench へ出力
+├── ros/               # ROS 入出力ラッパ（Node は継承せず，渡された node に pub/sub を接続）
 │   ├── ctl_status_subscriber.py                   # /ctl/status 購読（jaxa_fsm / jaxa_control_node の安全確認用）
 │   ├── fan_duty_publisher.py                      # /ctl/duty へ 8 基分の duty 配列を publish（[0,1] にクランプ）
 │   ├── imu_subscriber.py                          # /imu/imu（ib2_msgs/IMU）購読
@@ -136,6 +151,9 @@ TF 自己位置取得（`TfClient`）は `control/` と `guidance/` で共有す
 ## パラメータ
 
 `control_node` のパラメータは [config/gnc_params.yaml](../../config/gnc_params.yaml)，`jaxa_control_node` のゲイン等は [config/jaxa_control.yaml](../../config/jaxa_control.yaml) で管理します．
+
+<details>
+<summary>control_node パラメータ一覧（gnc_params.yaml）</summary>
 
 ### 固定パラメータ（起動時のみ，実行中は変更不可）
 
@@ -199,8 +217,8 @@ TF 自己位置取得（`TfClient`）は `control/` と `guidance/` で共有す
 | `thrust_allocator.torque_axis_balance` | 軸ごとの物理トルク上限で重み付け（非推奨，下記参照） | `false` |
 | `thrust_allocator.minimax_objective` | L2 最小二乗の代わりにミニマックス目的関数を使用 | `true` |
 
-`thrust_allocator.torque_axis_balance` は**非推奨**: duty 飽和緩和を狙って `true` で sim 検証しましたが，同一ルート・同一条件で duty >= 0.95 飽和頻度は `false` と同等（48% → 48.3%，改善なし），`t_des` 最大は悪化（0.30 Nm → 0.35 Nm），所要時間も悪化（約 51〜54 秒 → 約 62 秒）しました．
+</details>
 
-`thrust_allocator.minimax_objective` は要求ピーク値（`t_des` / `f_des` 最大）を下げる効果があり（`t_des` 最大 0.30 Nm → 0.22 Nm），`wrench_envelope_safety_margin`（guidance 側）との併用で duty 飽和頻度を最も改善できたためデフォルト `true` に変更済みです．
+推力配分オプションの選定方針: `thrust_allocator.torque_axis_balance` は飽和改善効果が無く所要時間も悪化するため**非推奨**（既定 `false`），`thrust_allocator.minimax_objective` は要求ピーク値と飽和頻度を抑えるため既定 `true` としています．
 
 [上に戻る](#目次)

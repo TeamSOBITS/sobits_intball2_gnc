@@ -1,11 +1,18 @@
 # tools/gazebo/
 
 シミュレータを動かして手で確認するスクリプト置き場です．pytest のテストではなく，`colcon test` では実行されません．
-`gnc_bringup.launch.py` で起動したシミュレータと control が必要で，`python3` で直接実行します．
+`gnc_bringup.launch.py` で起動したシミュレータと control が必要で，リポジトリルートから `python3` で直接実行します．
+
+最初に `PYTHONPATH` へ `gnc_py` を追加します．
 
 ```sh
 export PYTHONPATH="$HOME/colcon_ws/src/sobits_intball2_gnc/gnc_py:$PYTHONPATH"
-python3 tools/gazebo/<script>.py --help
+```
+
+各スクリプトの引数は `--help` で確認できます．
+
+```sh
+python3 gnc_py/tools/gazebo/<script>.py --help
 ```
 
 各スクリプトの目的・引数・出力は，先頭の docstring と `--help` を参照してください．
@@ -19,29 +26,38 @@ python3 tools/gazebo/<script>.py --help
 
 ## `move_to_full_analysis.py` の使い方
 
-基本実行（追従誤差・ファン飽和率・wrench・直線移動指標を一括集計）:
+追従誤差・ファン飽和率・wrench・直線移動指標を一括集計する基本実行です．
 
 ```sh
-python3 tools/gazebo/move_to_full_analysis.py nav_entry \
+python3 gnc_py/tools/gazebo/move_to_full_analysis.py nav_entry \
   --set-mode static_minco --out-dir /tmp/trace --tag run1
 ```
 
-`look_at` 評価を有効にする場合（`--look-at-frame` 指定時のみ有効化．`main` は `cameraF_link`，`stereo` は `cameraL_link` の実測 TF を使用し，`<tag>_look_at.csv`・`metrics.json`・`tracked_trajectory.npz` を `--out-dir` に出力）:
+- `look_at` 評価は `--look-at-frame` を指定したときのみ有効になります．
+- カメラ軸の実測 TF は `main` が `cameraF_link`，`stereo` が `cameraL_link` を使用し，`<tag>_look_at.csv`・`metrics.json`・`tracked_trajectory.npz` を `--out-dir` へ出力します．
+- カメラスナップショット（既定無効）を有効にすると，開始時・終了時，および移動距離 0.4 m または姿勢変化 20 deg ごとに生画像とメタデータ JSON を保存します．
+
+<details>
+<summary>look_at 評価・カメラスナップショットの実行例</summary>
+
+`look_at` 評価を有効にして実行します．
 
 ```sh
-python3 tools/gazebo/move_to_full_analysis.py nav_entry \
+python3 gnc_py/tools/gazebo/move_to_full_analysis.py nav_entry \
   --look-at-frame laptop --look-at-camera main --half-fov-deg 40.0 \
   --out-dir /tmp/trace_look_at --tag run1
 ```
 
-カメラスナップショットを併用する場合（既定は無効．開始時・終了時・移動距離 0.4 m または姿勢変化 20 deg ごとに生画像とメタデータ JSON を保存）:
+`look_at` 評価とカメラスナップショットを併用して実行します．
 
 ```sh
-python3 tools/gazebo/move_to_full_analysis.py nav_entry \
+python3 gnc_py/tools/gazebo/move_to_full_analysis.py nav_entry \
   --look-at-frame laptop --look-at-camera main \
   --save-snapshots --snapshot-dist-m 0.4 --snapshot-angle-deg 20.0 \
   --out-dir /tmp/trace_look_at --tag run1
 ```
+
+</details>
 
 ## 守ること
 

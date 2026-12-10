@@ -43,22 +43,30 @@ teleop/
 | 速度の段階 | `[` / `]`（動いている最中でも変更可能） |
 | 加速度の段階 | `,` / `.`（動いている最中でも変更可能） |
 | NO CONTROL（ファン停止で漂流）と制御復帰 | `N`（押すたびに切り替え）．`Esc`・`Space` でも復帰 |
-| 入力元の切り替え（キーボード ⇄ Joy-Con） | `J`（押すたびに切り替え）．Panel 右上の「KEYBOARD」「JOY-CON」ボタン，Joy-Con（R）の `HOME` 長押し（1秒）でも切り替え可能 |
+| 入力元の切り替え（キーボード ⇄ Joy-Con） | `J`（詳細は次節） |
 
 ### 入力元の切り替え（キーボード ⇄ Joy-Con）
 
-- 現在の入力元はトピック `/gnc/teleop/input_source`（`std_msgs/String`，値は `keyboard` または `joycon`，reliable + transient_local）で共有します．値が届くまでは `keyboard` です．
-- `joycon` のとき，Panel は `/gnc/teleop/key_state` を送らず（操作の権利を取らず），キー表示が Joy-Con のボタン名（`R↑`・`ZR`・`ZL`・`▲` など）に変わります．キーボードの操作キーは効かず，`Esc`・`Space`（非常停止，約 0.5 秒だけ `estop` を送信）と `J` だけ効きます．
-- 切り替えると機体は減速して止まり，切り替え先は待機から始まります（`Enter` または Joy-Con の `+` で開始）．
+- `J` キー，Panel 右上の「KEYBOARD」「JOY-CON」ボタン，または Joy-Con（R）の `HOME` 長押し（1 秒）で切り替えます．
+- 現在の入力元は `/gnc/teleop/input_source`（`std_msgs/String`，値: `keyboard` / `joycon`，`reliable + transient_local`）で共有し，未受信時は `keyboard` です．
+- `joycon` 選択時は Panel から `/gnc/teleop/key_state` を送らず，キー表示が Joy-Con のボタン名（`R↑`・`ZR`・`ZL`・`▲` など）に変わります．キーボードは `Esc`・`Space`（非常停止，約 0.5 秒だけ `estop` を送信）と `J` のみ有効です．
+- 切り替えると機体は減速して停止し，切り替え先は待機状態から始まります（`Enter` または Joy-Con の `+` で開始）．
 
-### RViz Panel の表示と設定
+### RViz Panel の見方と内部挙動
 
-- 一番上の行: 現在の入力元と切り替えボタン（「KEYBOARD」「JOY-CON」，現在の入力元が青）．
-- 上のバナー: 状態（TRACKING・STALLED・DISCONNECTED・NO CONTROL など）．その下に操作のヒント（白）と入力元の切り替え方（黄）．
-- 速度と加速度: 段階表示．動いている最中に変えても即反映されます．速度は加速度上限に従って滑らかに変化し，速度を下げたときは減速が終わるまで誤差上限を元の値のまま保つため変えただけで STALL することはありません．加速度を下げると停止距離が長くなります．
-- 位置と向きのずれ: 機体が向かう基準と機体の差．上限に近づくと黄→赤に変化し，上限を超えると基準はその場で止まって機体を待ちます（バナーが黄色）．2 秒たっても機体が追いつかなければ（壁にぶつかったときなど）自動で停止します（バナーが「STALL_STOPPED」，再開は `Enter`）．
-- 8 基のファン配置とそれぞれの指令 duty（0〜100%）: 機体を斜め後方・右上から見た図で，手前側は塗りつぶし，奥側は破線，黄色の輪は前方カメラの目印です．
-- 速度・加速度の段階や誤差上限などは `gnc_py/config/gnc_params.yaml` の `teleop:` で変更できます．
+**画面の見方**
+
+- **一番上の行**: 現在の入力元と切り替えボタン（「KEYBOARD」「JOY-CON」，現在の入力元が青）．
+- **上のバナー**: 状態（`TRACKING`・`STALLED`・`DISCONNECTED`・`NO CONTROL` など），操作のヒント（白），入力元の切り替え方（黄）．
+- **速度と加速度**: 現在の段階表示．走行中でも変更でき，即座に反映されます．
+- **位置と向きのずれ**: 基準と機体の差を表示し，上限に近づくと黄→赤に変化します．
+- **8 基のファン配置と指令 duty（0〜100%）**: 機体を斜め後方・右上から見た図．手前側は塗りつぶし，奥側は破線，黄色の輪は前方カメラの目印です．
+
+**内部挙動と設定**
+
+- 速度は加速度上限に従って滑らかに変化します．減速中は完了まで誤差上限を元の値のまま保つため，速度を下げただけで `STALL` することはありません（加速度を下げると停止距離が長くなります）．
+- ずれが上限を超えると基準はその場で止まって機体を待ちます（バナーが黄色）．2 秒経過しても追いつかなければ（壁衝突など）自動で停止し（バナーが `STALL_STOPPED`），`Enter` で再開します．
+- 速度・加速度の段階や誤差上限などは [gnc_py/config/gnc_params.yaml](../gnc_py/config/gnc_params.yaml) の `teleop:` で変更できます．
 
 ## Joy-Con
 
@@ -89,4 +97,7 @@ ros2 launch sobits_intball2_teleop joycon.launch.py
 
 - 回転の方式は RViz の Panel の回転の欄に表示されます（`GYRO MODE` / `STICK MODE`）．`/joycon/rotation_mode`（`std_msgs/String`，`gyro` または `stick`，reliable + transient_local）から受け取ります．
 - Joy-Con のデバイスを読むためにホストに udev ルールが必要です（`/etc/udev/rules.d/99-joycon.rules`，vendor `057e`・product `2006`/`2007` の event を `0666`）．
-- テストは `test_joycon`（gtest）です．Python 実装の出力を記録した CSV（`test/data/joycon_*_golden.csv`）と比較しています．
+
+## テスト
+
+`test_joycon`（gtest）を提供しています．Python 実装の出力を記録した期待値 CSV（`test/data/joycon_*_golden.csv`）との一致を検証します．
