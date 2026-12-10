@@ -224,7 +224,7 @@ def _ctx(**kw):
     return PlanningContext(**base)
 
 
-@pytest.mark.parametrize("mode", ["replan_gcopter", "replan_gusto"])
+@pytest.mark.parametrize("mode", ["replan_gcopter", "replan_gusto", "replan_ct_scvx"])
 @pytest.mark.parametrize("kw, msg", [
     ({"attitude_mode": "fixed"}, "face_travel"),
     ({"attitude_mode": "look_at"}, "face_travel"),

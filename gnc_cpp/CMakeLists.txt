@@ -140,12 +140,14 @@ else()
 endif()
 
 if(GNC_HAS_OSQP)
-  message(STATUS "OSQP found: enabling scp_gusto C++ bindings (${GNC_OSQP_TARGET})")
+  message(STATUS "OSQP found: enabling scp_gusto and ct_scvx C++ bindings (${GNC_OSQP_TARGET})")
   list(APPEND GNC_CPP_CORE_SOURCES
     src/guidance/scp_gusto/scp_gusto_solver.cpp
+    src/guidance/ct_scvx/ct_scvx_solver.cpp
   )
   list(APPEND GNC_PYBIND_SOURCES
     python/scp_gusto_bindings.cpp
+    python/ct_scvx_bindings.cpp
   )
 elseif(NOT GNC_ENABLE_OSQP STREQUAL "OFF")
   if(GNC_ENABLE_OSQP STREQUAL "ON")

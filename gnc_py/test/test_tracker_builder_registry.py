@@ -55,6 +55,7 @@ def test_default_registry_matches_trajectory_tracking_modes():
         "replan_rrt_star",
         "replan_gcopter",
         "replan_gusto",
+        "replan_ct_scvx",
     }
     assert TRAJECTORY_TRACKING_MODES == frozenset(DEFAULT_TRACKER_BUILDERS.keys())
 

@@ -361,7 +361,7 @@ def _build_replan_rrt_star(ctx: PlanningContext, options: Dict[str, Any]) -> Tup
 def _build_replan_local(mode: str, ctx: PlanningContext, options: Dict[str, Any],
                         load_planner: Callable[[], Any]) -> Tuple[Any, Any]:
     """Shared builder for the track-A local planners (``replan_gcopter``,
-    ``replan_gusto``). ``options``: ``local_max_vel``, ``replan_period``,
+    ``replan_gusto``, ``replan_ct_scvx``). ``options``: ``local_max_vel``, ``replan_period``,
     ``goal_facing_hold_m``, ``path_facing_max_rate_deg``. Needs face_travel
     attitude, the shared A* ``reference_route`` and a depth obstacle map.
     ``load_planner`` imports and returns the planner class (an ImportError means
@@ -455,12 +455,27 @@ def _load_gusto_planner():
     return GustoLocalPlanner
 
 
+def _load_ct_scvx_planner():
+    import sobits_intball2_gnc_cpp
+
+    if not getattr(sobits_intball2_gnc_cpp, "HAS_OSQP", False):
+        raise ImportError("built without OSQP (run install_scripts/osqp.sh)")
+    from sobits_intball2_gnc.guidance.planners.ct_scvx.ct_scvx_local_planner import (
+        CtScvxLocalPlanner,
+    )
+    return CtScvxLocalPlanner
+
+
 def _build_replan_gcopter(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
     return _build_replan_local("replan_gcopter", ctx, options, _load_gcopter_planner)
 
 
 def _build_replan_gusto(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
     return _build_replan_local("replan_gusto", ctx, options, _load_gusto_planner)
+
+
+def _build_replan_ct_scvx(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+    return _build_replan_local("replan_ct_scvx", ctx, options, _load_ct_scvx_planner)
 
 
 DEFAULT_TRACKER_BUILDERS: Dict[str, BuilderFn] = {
@@ -471,6 +486,7 @@ DEFAULT_TRACKER_BUILDERS: Dict[str, BuilderFn] = {
     "replan_rrt_star": _build_replan_rrt_star,
     "replan_gcopter": _build_replan_gcopter,
     "replan_gusto": _build_replan_gusto,
+    "replan_ct_scvx": _build_replan_ct_scvx,
 }
 
 TRAJECTORY_TRACKING_MODES = frozenset(DEFAULT_TRACKER_BUILDERS.keys())
@@ -611,6 +627,7 @@ class TrackerBuilder:
         rrt_star_options=None,
         gcopter_options=None,
         gusto_options=None,
+        ct_scvx_options=None,
         reference_route=None,
         attitude_mode=None,
         look_at_target_fn=None,
@@ -669,6 +686,8 @@ class TrackerBuilder:
             options = dict(gcopter_options or {})
         elif mode == "replan_gusto":
             options = dict(gusto_options or {})
+        elif mode == "replan_ct_scvx":
+            options = dict(ct_scvx_options or {})
         else:
             options = {}
         return self.build_from_context(mode, ctx, options)

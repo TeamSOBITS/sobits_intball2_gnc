@@ -30,6 +30,7 @@ void registerRrtStarPlanner(py::module_ &m);
 
 #ifdef GNC_HAS_OSQP
 void registerScpGusto(py::module_ &m);
+void registerCtScvx(py::module_ &m);
 #endif
 
 namespace
@@ -444,6 +445,7 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
 #ifdef GNC_HAS_OSQP
   m.attr("HAS_OSQP") = true;
   registerScpGusto(m);
+  registerCtScvx(m);
 #else
   m.attr("HAS_OSQP") = false;
 #endif

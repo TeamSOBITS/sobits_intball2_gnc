@@ -335,11 +335,14 @@ class GuidanceExecutor:
                 gcopter_local_max_vel=0.15, gcopter_replan_period=1.0,
                 gcopter_goal_facing_hold_m=0.3, gcopter_path_facing_max_rate_deg=20.0,
                 gusto_local_max_vel=0.15, gusto_replan_period=1.0,
-                gusto_goal_facing_hold_m=0.3, gusto_path_facing_max_rate_deg=20.0):
+                gusto_goal_facing_hold_m=0.3, gusto_path_facing_max_rate_deg=20.0,
+                ct_scvx_local_max_vel=0.15, ct_scvx_replan_period=1.0,
+                ct_scvx_goal_facing_hold_m=0.3, ct_scvx_path_facing_max_rate_deg=20.0):
         """Run one move-to-target goal; returns a ``STATUS_*`` constant.
 
         ``rrt_star_*``: ``"replan_rrt_star"`` only (Nishishita et al., IAC 2022).
-        ``gcopter_*`` / ``gusto_*``: ``"replan_gcopter"`` / ``"replan_gusto"`` only.
+        ``gcopter_*`` / ``gusto_*`` / ``ct_scvx_*``: ``"replan_gcopter"`` /
+        ``"replan_gusto"`` / ``"replan_ct_scvx"`` only.
 
         ``via_waypoints``: an optional ordered list of interior relay points
         (already TF-resolved to ``[x, y, z]`` positions by the caller, e.g.
@@ -605,6 +608,10 @@ class GuidanceExecutor:
                     local_max_vel=gusto_local_max_vel, replan_period=gusto_replan_period,
                     goal_facing_hold_m=gusto_goal_facing_hold_m,
                     path_facing_max_rate_deg=gusto_path_facing_max_rate_deg),
+                ct_scvx_options=dict(
+                    local_max_vel=ct_scvx_local_max_vel, replan_period=ct_scvx_replan_period,
+                    goal_facing_hold_m=ct_scvx_goal_facing_hold_m,
+                    path_facing_max_rate_deg=ct_scvx_path_facing_max_rate_deg),
             )
         except TrajectoryBuildError as exc:
             self._log.error("[GuidanceExecutor] %s, aborting" % exc)
