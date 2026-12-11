@@ -1,12 +1,16 @@
 #!/bin/bash
 
 echo "Updating package list..."
-# sudo apt-get update
+sudo apt-get update
 
+# ros-humble-gazebo-msgs: virtual_camera_node (/gazebo/model_states)
+# ros-humble-rviz-2d-overlay-plugins: RViz の左上に手法・速度などを出す表示
+#   （任意。未導入でも guidance は動き、表示が出ないだけ）
 sudo apt-get install -y \
     zenity \
     pybind11-dev \
-    ros-humble-gazebo-msgs  # virtual_camera_node (/gazebo/model_states)
+    ros-humble-gazebo-msgs \
+    ros-humble-rviz-2d-overlay-plugins
 # Optional planners: install_scripts/toppra.sh (static_toppra), install_scripts/ompl_rrt.sh (replan_rrt_star)
 
 # C++実装パッケージ（sobits_intball2_gnc_cpp、本リポジトリ直下のgnc_cpp/に

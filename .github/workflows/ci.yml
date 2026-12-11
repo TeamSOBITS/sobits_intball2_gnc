@@ -1,0 +1,183 @@
+name: GNC CI
+
+on:
+  push:
+    branches:
+      - humble-devel
+      - feat/phase4-integration
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '**/results/**'
+      - '**.png'
+      - '**.jpg'
+      - '**.gif'
+      - '**.svg'
+      - '**.csv'
+      - '**.npz'
+  pull_request:
+    branches:
+      - humble-devel
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '**/results/**'
+      - '**.png'
+      - '**.jpg'
+      - '**.gif'
+      - '**.svg'
+      - '**.csv'
+      - '**.npz'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-22.04
+    container:
+      image: ros:humble-ros-base-jammy
+    timeout-minutes: 25
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout sobits_intball2_gnc
+        uses: actions/checkout@v4
+        with:
+          path: ws/src/sobits_intball2_gnc
+
+      - name: Clone TeamSOBITS/intball2_common (humble-devel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch humble-devel \
+            https://github.com/TeamSOBITS/intball2_common.git \
+            ws/src/intball2_common
+          if [ -d ws/src/intball2_common/intball2_stereo ]; then
+            touch ws/src/intball2_common/intball2_stereo/COLCON_IGNORE
+          fi
+
+      - name: Fetch GCOPTER headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          GCOPTER_DIR="ws/src/sobits_intball2_gnc/gnc_cpp/third_party/gcopter"
+          GCOPTER_COMMIT="e0444f6d47b84f972ced91746b05feb36ce1fd4f"
+          mkdir -p "$GCOPTER_DIR"
+          git -C "$GCOPTER_DIR" init
+          git -C "$GCOPTER_DIR" remote add origin https://github.com/ZJU-FAST-Lab/GCOPTER.git
+          git -C "$GCOPTER_DIR" fetch --depth 1 origin "$GCOPTER_COMMIT"
+          git -C "$GCOPTER_DIR" checkout FETCH_HEAD
+
+      - name: Install system and ROS 2 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            git \
+            libeigen3-dev \
+            liboctomap-dev \
+            pybind11-dev \
+            python3-matplotlib \
+            python3-numpy \
+            python3-pip \
+            python3-pytest \
+            python3-scipy \
+            python3-yaml \
+            ros-humble-ament-cmake-gtest \
+            ros-humble-ament-lint-auto \
+            ros-humble-ament-lint-common \
+            ros-humble-gazebo-msgs \
+            ros-humble-launch-ros \
+            ros-humble-ompl \
+            ros-humble-robot-state-publisher \
+            ros-humble-sensor-msgs-py
+          if [ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]; then
+            rosdep init
+          fi
+          rosdep update
+          rosdep install \
+            --from-paths \
+              ws/src/sobits_intball2_gnc/gnc_cpp \
+              ws/src/sobits_intball2_gnc/gnc_py \
+              ws/src/intball2_common \
+            --ignore-src -r -y \
+            --skip-keys "rviz2"
+          pip3 install --no-cache-dir --no-deps toppra
+
+      - name: Build pinned OSQP v0.6.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ws/src/sobits_intball2_gnc/install_scripts/osqp.sh
+
+      - name: Build GNC packages with colcon
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          set -u
+          cd ws
+          colcon build \
+            --packages-up-to sobits_intball2_gnc_cpp sobits_intball2_gnc \
+            --cmake-args -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+
+      - name: Verify C++ pybind11 extension import
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          source ws/install/setup.bash
+          set -u
+          python3 -c "import sobits_intball2_gnc_cpp as m; print(m.__file__, 'HAS_DIAL_MPC=', getattr(m, 'HAS_DIAL_MPC', None), 'HAS_OSQP=', getattr(m, 'HAS_OSQP', None), 'HAS_OMPL=', getattr(m, 'HAS_OMPL', None))"
+
+      - name: Run C++ GoogleTest suite via CTest
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          source ws/install/setup.bash
+          set -u
+          ctest \
+            --test-dir ws/build/sobits_intball2_gnc_cpp \
+            -L gtest \
+            --output-on-failure \
+            --no-tests=error
+
+      - name: Run Python unit test suites via pytest
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          source ws/install/setup.bash
+          set -u
+          mkdir -p test_results
+          REPO_DIR="$PWD/ws/src/sobits_intball2_gnc"
+          PYTHONPATH="$REPO_DIR:${PYTHONPATH:-}" \
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+            python3 -m pytest -q \
+            --junitxml="$PWD/test_results/pytest.xml" \
+            "$REPO_DIR/gnc_cpp/test" \
+            "$REPO_DIR/gnc_py/test" \
+            "$REPO_DIR/offline_eval/tests" \
+            "$REPO_DIR/gazebo_eval/tests"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gnc-test-results
+          path: test_results/
+          if-no-files-found: warn

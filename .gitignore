@@ -69,7 +69,8 @@ AMENT_IGNORE
 .vscode/
 /tmp
 /.claude
-/.github
+/.github/*
+!/.github/workflows/
 AGENTS.md
 CLAUDE.md
 # 論文・資料のPDFは絶対にpushしない
@@ -77,6 +78,7 @@ CLAUDE.md
 # docsは明示許可ファイル以外pushしない
 /docs/*
 !/docs/issue.md
+!/docs/gazebo_verification.md
 # READMEに載せる画像だけは追跡する
 !/docs/images/
 # GCOPTERヘッダ（MITライセンス）。ベンダリングせずinstall.shでclone取得する
@@ -89,3 +91,6 @@ CLAUDE.md
 
 # READMEの冒頭に載せる障害物回避のGIF
 !/docs/minco_obstacle_avoidance.gif
+
+# Gazebo batch trial runner outputs
+gazebo_eval/results/
