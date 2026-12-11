@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Read-only one-shot diagnostic summary of the IntBall2 Gazebo simulation state.
 
-Checks environment, expected ROS 2 nodes, /clock rate and RTF, topic receive
+Checks environment, expected ROS 2 nodes, who controls the vehicle (the GNC
+control node, JAXA's ctl_only, or nobody), /clock rate and RTF, topic receive
 rates, TF pose (iss_body <- body) and nearest named locations, guidance_node
 parameters, and /gnc/move_to action server availability.
 
@@ -16,21 +17,35 @@ import sys
 import time
 import yaml
 
+from sobits_intball2_gnc.common.utils.control_authority import (
+    GNC,
+    JAXA,
+    NONE,
+    UNKNOWN,
+    has_control_node,
+    judge_control_authority,
+)
+
 EXPECTED_ROS_DOMAIN_ID = "54"
 DEFAULT_REFERENCE_FRAME = "iss_body"
 DEFAULT_TARGET_FRAME = "body"
 MOVE_TO_ACTION_NAME = "/gnc/move_to"
 GUIDANCE_NODE_NAME = "/guidance_node"
 
+SELF_NODE_NAME = "/sim_status_diag"
+CONTROL_STATUS_MARKER_TOPIC = "/gnc/control_status_marker"
+
 REQUIRED_NODES = (
     "/ros_bridge",
     "/jaxa_control_node",
-    "/control_node",
     "/guidance_node",
     "/location_broadcaster",
     "/virtual_camera_node",
 )
-CONTROL_NODES = ("/jaxa_control_node", "/control_node")
+# The ros2 CLI daemon shows up as a node whenever any `ros2` command ran in this domain.
+CLI_DAEMON_PREFIX = "/_ros2cli_"
+CTL_STATUS_TOPIC = "/ctl/status"
+WRENCH_TOPIC = "/ctl/wrench"
 
 # (topic_name, is_sensor). All monitored topics are subscribed with BEST_EFFORT
 # compatibility because sensor topics and /gnc/trajectory_setpoint publish
@@ -39,9 +54,11 @@ CONTROL_NODES = ("/jaxa_control_node", "/control_node")
 MONITORED_TOPICS = (
     ("/imu/imu", True),
     ("/tf", True),
-    ("/ctl/wrench", False),
+    (WRENCH_TOPIC, False),
     ("/ctl/duty", False),
     ("/gnc/trajectory_setpoint", False),
+    ("/gnc/direct_force_cmd", False),
+    (CONTROL_STATUS_MARKER_TOPIC, False),
     ("/virtual_camera/main/depth", True),
 )
 
@@ -165,16 +182,48 @@ def evaluate_domain_id(domain_id):
     }
 
 
-def evaluate_nodes(discovered_nodes, expected_nodes=REQUIRED_NODES):
-    """Evaluate presence of expected nodes and mutual-exclusion of controllers."""
+def evaluate_nodes(
+    discovered_nodes,
+    expected_nodes=REQUIRED_NODES,
+    self_node_name=SELF_NODE_NAME,
+):
+    """Evaluate presence of expected nodes and list the other active nodes."""
     discovered = set(discovered_nodes)
+    expected_set = set(expected_nodes)
     present = {name: (name in discovered) for name in expected_nodes}
-    jaxa_up = discovered.__contains__("/jaxa_control_node")
-    sobits_up = discovered.__contains__("/control_node")
+    self_names = {self_node_name, "/sim_status"}
+    other_nodes = sorted(
+        n for n in discovered
+        if n not in expected_set and n not in self_names and not n.startswith(CLI_DAEMON_PREFIX)
+    )
     return {
         "present": present,
-        "control_ok": jaxa_up or sobits_up,
-        "control_conflict": jaxa_up and sobits_up,
+        "control_node_present": has_control_node(discovered),
+        "other_nodes": other_nodes,
+    }
+
+
+def evaluate_control(
+    control_node_present,
+    wrench_count,
+    window_wall_sec,
+    ctl_status_type,
+    observable=True,
+):
+    """Who controls the vehicle, from the observed /ctl/wrench and /ctl/status.
+
+    ``observable`` is False when the observation itself is unreliable (no bridge,
+    sim clock stopped): a silent /ctl/wrench then says nothing about the vehicle.
+    """
+    rate_hz = (
+        (wrench_count / window_wall_sec) if observable and window_wall_sec > 0.0 else None
+    )
+    verdict = judge_control_authority(control_node_present, rate_hz, ctl_status_type)
+    return {
+        "authority": verdict.authority,
+        "detail": verdict.detail,
+        "wrench_rate_hz": rate_hz,
+        "ctl_status_type": ctl_status_type,
     }
 
 
@@ -232,10 +281,12 @@ def compute_topic_rates(
     monitored_topics=MONITORED_TOPICS,
     topic_types=None,
     publisher_counts=None,
+    topic_notes=None,
 ):
     """Compute receive rates (count / window_wall_sec) for monitored topics."""
     topic_types = topic_types or {}
     publisher_counts = publisher_counts or {}
+    topic_notes = topic_notes or {}
     rows = []
     for topic, is_sensor in monitored_topics:
         count = int(topic_counts.get(topic, 0))
@@ -248,6 +299,7 @@ def compute_topic_rates(
                 "rate_hz": rate_hz,
                 "types": list(topic_types.get(topic, [])),
                 "publishers": int(publisher_counts.get(topic, 0)),
+                "note": topic_notes.get(topic),
             }
         )
     return rows
@@ -332,20 +384,17 @@ def evaluate_action_items(status):
         fatal.append(
             f"TF ({tf_info['reference_frame']} <- {tf_info['target_frame']}) が未取得"
         )
-    if not status["nodes"]["control_ok"]:
-        fatal.append(
-            "control ノード (/jaxa_control_node または /control_node) が不在"
-        )
+    control = status["control"]
+    if control["authority"] == NONE:
+        fatal.append(f"機体を制御する主体が見つからない: {control['detail']}")
+    elif control["authority"] == UNKNOWN:
+        warnings.append(f"制御主体を判定できない: {control['detail']}")
 
     domain = status["domain"]
     if domain["status"] != "OK" and domain["warning_text"]:
         warnings.append(domain["warning_text"])
 
     nodes = status["nodes"]
-    if nodes["control_conflict"]:
-        warnings.append(
-            "/jaxa_control_node と /control_node が同時稼働（片方を停止してください）"
-        )
 
     clock = status["clock"]
     if clock["available"] and clock["stalled"]:
@@ -398,13 +447,18 @@ def format_report(status) -> str:
     for name in REQUIRED_NODES:
         tag = "OK" if nodes["present"].get(name, False) else "NG"
         lines.append(f"  {name:<24}: {tag}")
-    if nodes["control_conflict"]:
-        lines.append("  control 判定             : WARN (jaxa_control_node と control_node が同時稼働)")
-    elif nodes["control_ok"]:
-        active = [n for n in CONTROL_NODES if nodes["present"].get(n, False)]
-        lines.append(f"  control 判定             : OK ({', '.join(active)})")
-    else:
-        lines.append("  control 判定             : NG (どちらも不在)")
+    control = status["control"]
+    label = {
+        GNC: "GNC (jaxa_control_node)",
+        JAXA: "JAXA 制御器 (ctl_only / Navigation)",
+        NONE: "NG なし (制御する主体が見つからない)",
+        UNKNOWN: "不明",
+    }[control["authority"]]
+    lines.append(f"  制御主体                 : {label}")
+    lines.append(f"    根拠                   : {control['detail']}")
+    other_nodes = nodes.get("other_nodes", [])
+    other_str = ", ".join(other_nodes) if other_nodes else "なし"
+    lines.append(f"  その他ノード             : {other_str}")
 
     # 3. Clock
     clock = status["clock"]
@@ -423,8 +477,9 @@ def format_report(status) -> str:
     for row in status["topics"]:
         qos_tag = "SensorDataQoS" if row["is_sensor"] else "BestEffort"
         pub_note = "" if row["publishers"] > 0 else ", 未広告"
+        extra_note = f", {row['note']}" if row.get("note") else ""
         lines.append(
-            f"  {row['topic']:<28}: {row['rate_hz']:6.1f} Hz ({row['count']:4d}件, {qos_tag}{pub_note})"
+            f"  {row['topic']:<28}: {row['rate_hz']:6.1f} Hz ({row['count']:4d}件, {qos_tag}{pub_note}{extra_note})"
         )
 
     # 5. Self-pose (TF)
@@ -560,6 +615,7 @@ def collect_sim_status(
     from rosgraph_msgs.msg import Clock
     from rosidl_runtime_py.utilities import get_message
     from sobits_intball2_gnc.common.ros.tf_client import TfClient
+    from sobits_intball2_gnc.common.ros.control_authority_probe import ControlAuthorityProbe
 
     locations, location_error = load_locations(locations_path)
     domain_status = evaluate_domain_id(os.environ.get("ROS_DOMAIN_ID"))
@@ -567,6 +623,7 @@ def collect_sim_status(
     rclpy.init()
     node = None
     action_client = None
+    authority_probe = None
     subs = []
     try:
         node = Node(
@@ -602,6 +659,7 @@ def collect_sim_status(
         subs.append(node.create_subscription(Clock, "/clock", _on_clock, stream_qos))
 
         tf_client = TfClient(node, reference_frame=reference_frame, target_frame=target_frame)
+        authority_probe = ControlAuthorityProbe(node, WRENCH_TOPIC, CTL_STATUS_TOPIC)
 
         action_error = None
         try:
@@ -614,6 +672,7 @@ def collect_sim_status(
 
         topic_counts = {topic: 0 for topic, _ in MONITORED_TOPICS}
         topic_types = {}
+        topic_notes = {}
         subscribed_topics = set()
 
         def _refresh_topic_subscriptions():
@@ -633,8 +692,12 @@ def collect_sim_status(
                 qos = qos_profile_sensor_data if is_sensor else stream_qos
 
                 def _make_counter(topic_name):
-                    def _on_msg(_msg):
+                    def _on_msg(msg):
                         topic_counts[topic_name] += 1
+                        if topic_name == CONTROL_STATUS_MARKER_TOPIC:
+                            txt = str(getattr(msg, "text", "") or "").strip()
+                            if txt:
+                                topic_notes[topic_name] = f"mode={txt}"
                     return _on_msg
 
                 sub = node.create_subscription(
@@ -708,11 +771,21 @@ def collect_sim_status(
             last_wall_sec=last_clock_wall,
             window_wall_sec=window_wall_sec,
         )
+        control_status = evaluate_control(
+            nodes_status["control_node_present"],
+            authority_probe.wrench_count,
+            window_wall_sec,
+            authority_probe.status_type,
+            observable=bool(nodes_status["present"].get("/ros_bridge"))
+            and clock_status["available"]
+            and not clock_status["stalled"],
+        )
         topic_rows = compute_topic_rates(
             topic_counts=topic_counts,
             window_wall_sec=window_wall_sec,
             topic_types=topic_types,
             publisher_counts=publisher_counts,
+            topic_notes=topic_notes,
         )
         tf_status = evaluate_tf_status(
             latest_pose=latest_pose,
@@ -742,6 +815,7 @@ def collect_sim_status(
             "window_wall_sec": window_wall_sec,
             "domain": domain_status,
             "nodes": nodes_status,
+            "control": control_status,
             "clock": clock_status,
             "topics": topic_rows,
             "tf": tf_status,
@@ -753,6 +827,8 @@ def collect_sim_status(
             },
         }
     finally:
+        if authority_probe is not None:
+            authority_probe.destroy()
         for sub in subs:
             try:
                 node.destroy_subscription(sub)

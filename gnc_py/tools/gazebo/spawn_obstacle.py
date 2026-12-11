@@ -32,7 +32,27 @@ from rclpy.node import Node
 
 from sobits_intball2_gnc.common.ros.tf_client import TfClient
 from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
-from virtual_obstacle import spin_for_sim
+MAX_SPINS_WITHOUT_CLOCK = 200
+
+
+def spin_for_sim(node, seconds, done=lambda: False):
+    """Spin until ``done()`` or ``seconds`` of sim time pass; returns ``done()``."""
+    clock = node.get_clock()
+    start = None
+    spins_without_clock = 0
+    while not done():
+        rclpy.spin_once(node, timeout_sec=0.05)
+        now = clock.now()
+        if now.nanoseconds == 0:
+            spins_without_clock += 1
+            if spins_without_clock >= MAX_SPINS_WITHOUT_CLOCK:
+                break
+            continue
+        if start is None:
+            start = now
+        if (now - start).nanoseconds * 1e-9 >= seconds:
+            break
+    return done()
 
 CAMERA_AXES = {"stereo": [0.0, 1.0, 0.0], "main": [1.0, 0.0, 0.0]}
 BOX_SDF = """<?xml version="1.0"?>

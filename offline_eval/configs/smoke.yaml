@@ -1,0 +1,13 @@
+# Quick 1-trial smoke evaluation config (patterns defined in configs/patterns.yaml)
+start: [10.936, -3.030, 5.000]
+goal: [10.936, -8.330, 5.000]
+levels: [3]
+patterns: ["a"]
+seeds: [0]
+attitude_mode: "look_at"
+look_at_target: [10.936, -8.330, 5.000]
+max_time_s: 80.0
+save_trajectory: true
+methods:
+  - direct_dial_mpc
+  - replan_gcopter

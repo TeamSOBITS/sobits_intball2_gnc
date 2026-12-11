@@ -1,0 +1,288 @@
+"""Closed-loop flight and look_at evaluation metrics reusing upstream GNC evaluators."""
+
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+import numpy as np
+
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_usage
+from sobits_intball2_gnc.guidance.evaluation.look_at_metrics import evaluate_look_at
+
+from offline_eval.core.esdf import JemEsdf
+from offline_eval.core.human_mesh import HumanObstacle
+from offline_eval.core.ssot import GncSsot
+
+
+INTBALL2_RADIUS_M = 0.10
+
+
+def _longest_false_run_s(t: np.ndarray, mask: np.ndarray) -> float:
+    """Compute the longest continuous duration (s) where ``mask`` is False."""
+    if t.size < 2 or mask.size == 0:
+        return 0.0
+    dt = np.diff(t)
+    dt_med = float(np.median(dt)) if dt.size > 0 else 0.0
+    longest = 0.0
+    current = 0.0
+    for i in range(mask.size):
+        if not bool(mask[i]):
+            step_dt = float(dt[i]) if i < dt.size else dt_med
+            current += step_dt
+            if current > longest:
+                longest = current
+        else:
+            current = 0.0
+    return float(longest)
+
+
+def _quat_angle_error_deg(q: np.ndarray, q_des: np.ndarray) -> np.ndarray:
+    """Geodesic rotation error (deg) between unit quaternions [x, y, z, w]."""
+    q_n = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+    qd_n = q_des / np.maximum(np.linalg.norm(q_des, axis=1, keepdims=True), 1e-12)
+    dots = np.clip(np.abs(np.sum(q_n * qd_n, axis=1)), 0.0, 1.0)
+    return np.degrees(2.0 * np.arccos(dots))
+
+
+def compute_look_at_metrics(
+    *,
+    t: np.ndarray,
+    pos: np.ndarray,
+    quat: np.ndarray,
+    q_des: np.ndarray,
+    omega: np.ndarray,
+    torque_body_cmd: np.ndarray,
+    target_pos: np.ndarray,
+    ssot: GncSsot,
+    esdf: JemEsdf | None = None,
+    obstacles: Sequence[HumanObstacle] = (),
+) -> dict[str, float]:
+    """Compute full look_at pointing, attitude tracking, actuator, and LOS metrics.
+
+    Reuses ``sobits_intball2_gnc.guidance.evaluation.look_at_metrics.evaluate_look_at``
+    and augments it with RMS pointing error, longest FOV drop duration, attitude
+    error percentiles, angular rate violation fraction, torque saturation fraction,
+    LOS occlusion fraction, and visible-in-FOV ratio.
+    """
+    n = int(t.size)
+    if n == 0:
+        return {}
+
+    target_arr = np.asarray(target_pos, dtype=np.float64)
+    if target_arr.ndim == 1:
+        target_seq = np.broadcast_to(target_arr.reshape(1, 3), (n, 3)).copy()
+    else:
+        target_seq = target_arr.reshape(n, 3)
+
+    base = evaluate_look_at(
+        t,
+        pos,
+        quat,
+        target_seq,
+        camera=ssot.main_camera.name,
+        camera_forward_axis=ssot.main_camera.forward_axis,
+        half_fov_deg=ssot.main_camera.half_fov_deg,
+    )
+    summary = base["summary"]
+    theta_err = np.asarray(base["theta_err_deg"], dtype=np.float64)
+    in_fov = np.asarray(base["in_fov"], dtype=bool)
+    valid = np.isfinite(theta_err)
+
+    theta_rms = (
+        float(np.sqrt(np.mean(theta_err[valid] ** 2))) if np.any(valid) else float("nan")
+    )
+    fov_drop_longest_s = _longest_false_run_s(t, in_fov)
+
+    att_err_deg = _quat_angle_error_deg(quat, q_des)
+    att_rms = float(np.sqrt(np.mean(att_err_deg**2)))
+    att_p95 = float(np.percentile(att_err_deg, 95))
+    att_max = float(np.max(att_err_deg))
+
+    omega_deg = np.degrees(np.linalg.norm(omega, axis=1))
+    omega_viol_frac = float(np.mean(omega_deg > ssot.max_angular_rate_deg))
+
+    tau_sat_frac = float(
+        np.mean(np.any(np.abs(torque_body_cmd) >= 0.99 * ssot.max_torque_nm, axis=1))
+    )
+
+    # Line-of-sight occlusion against static JEM walls and human obstacle meshes
+    occluded = np.zeros(n, dtype=bool)
+    if esdf is not None or obstacles:
+        for i in range(n):
+            p0 = pos[i]
+            p1 = target_seq[i]
+            occ = False
+            if esdf is not None and esdf.is_segment_occluded(p0, p1):
+                occ = True
+            if not occ and obstacles:
+                ti = float(t[i])
+                for obs in obstacles:
+                    if obs.segment_intersects(p0, p1, t=ti, robot_pos=p0):
+                        occ = True
+                        break
+            occluded[i] = occ
+
+    los_occluded_frac = float(np.mean(occluded))
+    visible = ~occluded
+    if np.any(visible):
+        visible_in_fov_ratio = float(np.mean(in_fov[visible]))
+    else:
+        visible_in_fov_ratio = 0.0
+
+    def _opt_float(v: Any) -> float:
+        return float("nan") if v is None else float(v)
+
+    return {
+        "theta_err_mean_deg": _opt_float(summary["theta_err_mean_deg"]),
+        "theta_err_median_deg": _opt_float(summary["theta_err_median_deg"]),
+        "theta_err_p95_deg": _opt_float(summary["theta_err_p95_deg"]),
+        "theta_err_max_deg": _opt_float(summary["theta_err_max_deg"]),
+        "theta_err_rms_deg": theta_rms,
+        "fov_ratio": _opt_float(summary["fov_ratio"]),
+        "fov_drop_count": int(summary["fov_drop_count"]),
+        "fov_drop_longest_s": fov_drop_longest_s,
+        "att_err_rms_deg": att_rms,
+        "att_err_p95_deg": att_p95,
+        "att_err_max_deg": att_max,
+        "omega_limit_violation_frac": omega_viol_frac,
+        "torque_saturation_frac": tau_sat_frac,
+        "los_occluded_frac": los_occluded_frac,
+        "visible_in_fov_ratio": visible_in_fov_ratio,
+    }
+
+
+def compute_trial_metrics(
+    *,
+    t: np.ndarray,
+    pos: np.ndarray,
+    vel: np.ndarray,
+    quat: np.ndarray,
+    omega: np.ndarray,
+    pos_des: np.ndarray,
+    q_des: np.ndarray,
+    force_body_cmd: np.ndarray,
+    torque_body_cmd: np.ndarray,
+    duties: np.ndarray,
+    goal: np.ndarray,
+    ssot: GncSsot,
+    esdf: JemEsdf,
+    obstacles: Sequence[HumanObstacle],
+    arrival_tol_m: float = 0.25,
+    arrival_vel_tol_mps: float = 0.05,
+    solve_times_ms: Sequence[float] = (),
+    replan_count: int = 0,
+    replan_failures: int = 0,
+    attitude_mode: str = "face_travel",
+    look_at_target: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute comprehensive closed-loop metrics for a single evaluation trial."""
+    n = int(t.size)
+    if n == 0:
+        return {"arrived": False, "success": False, "error": "empty_trajectory"}
+
+    goal_arr = np.asarray(goal, dtype=np.float64).reshape(3)
+    dist_goal = np.linalg.norm(pos - goal_arr[None, :], axis=1)
+    speed = np.linalg.norm(vel, axis=1)
+
+    final_dist = float(dist_goal[-1])
+    final_speed = float(speed[-1])
+    arrived = bool(final_dist <= arrival_tol_m and final_speed <= arrival_vel_tol_mps)
+    flight_time_s = float(t[-1] - t[0])
+
+    # Path length
+    diffs = np.diff(pos, axis=0)
+    path_length_m = float(np.sum(np.linalg.norm(diffs, axis=1))) if diffs.shape[0] > 0 else 0.0
+
+    # Wall clearance (surface clearance = ESDF - robot radius)
+    wall_dists = esdf.query_batch(pos) - INTBALL2_RADIUS_M
+    min_wall_clearance_m = float(np.min(wall_dists))
+    wall_collision = bool(min_wall_clearance_m < 0.0)
+
+    # Human obstacle clearance
+    if obstacles:
+        min_human = float("inf")
+        for i in range(n):
+            ti = float(t[i])
+            pi = pos[i]
+            for obs in obstacles:
+                d = obs.min_distance(pi, t=ti, robot_pos=pi) - INTBALL2_RADIUS_M
+                if d < min_human:
+                    min_human = d
+        min_human_clearance_m = float(min_human)
+        human_collision = bool(min_human_clearance_m < 0.0)
+    else:
+        min_human_clearance_m = float("inf")
+        human_collision = False
+
+    collision = wall_collision or human_collision
+    success = bool(arrived and not collision)
+
+    # Tracking error
+    track_err = np.linalg.norm(pos - pos_des, axis=1)
+    track_err_rms_m = float(np.sqrt(np.mean(track_err**2)))
+    track_err_max_m = float(np.max(track_err))
+
+    # Wrench envelope usage via upstream wrench_usage
+    wrenches = np.hstack([force_body_cmd, torque_body_cmd])
+    usages = np.array(
+        [float(wrench_usage(ssot.wrench_H, ssot.wrench_g, w)) for w in wrenches],
+        dtype=np.float64,
+    )
+    wrench_usage_max = float(np.max(usages))
+    wrench_usage_p95 = float(np.percentile(usages, 95))
+
+    # Fan saturation & speed limit
+    fan_sat_frac = float(np.mean(np.any(duties >= 0.999, axis=1)))
+    max_speed_mps = float(np.max(speed))
+    speed_viol_frac = float(np.mean(speed > ssot.max_vel_mps + 0.01))
+
+    # Solve timing
+    st = np.asarray(list(solve_times_ms), dtype=np.float64)
+    solve_mean_ms = float(np.mean(st)) if st.size > 0 else 0.0
+    solve_p95_ms = float(np.percentile(st, 95)) if st.size > 0 else 0.0
+    solve_max_ms = float(np.max(st)) if st.size > 0 else 0.0
+
+    result: dict[str, Any] = {
+        "arrived": arrived,
+        "collision": collision,
+        "wall_collision": wall_collision,
+        "human_collision": human_collision,
+        "success": success,
+        "flight_time_s": flight_time_s,
+        "path_length_m": path_length_m,
+        "final_dist_m": final_dist,
+        "final_speed_mps": final_speed,
+        "min_wall_clearance_m": min_wall_clearance_m,
+        "min_human_clearance_m": (
+            None if not np.isfinite(min_human_clearance_m) else min_human_clearance_m
+        ),
+        "track_err_rms_m": track_err_rms_m,
+        "track_err_max_m": track_err_max_m,
+        "max_speed_mps": max_speed_mps,
+        "speed_violation_frac": speed_viol_frac,
+        "wrench_usage_p95": wrench_usage_p95,
+        "wrench_usage_max": wrench_usage_max,
+        "fan_saturation_frac": fan_sat_frac,
+        "solve_mean_ms": solve_mean_ms,
+        "solve_p95_ms": solve_p95_ms,
+        "solve_max_ms": solve_max_ms,
+        "replan_count": int(replan_count),
+        "replan_failures": int(replan_failures),
+        "attitude_mode": attitude_mode,
+    }
+
+    if attitude_mode == "look_at" and look_at_target is not None:
+        result["look_at"] = compute_look_at_metrics(
+            t=t,
+            pos=pos,
+            quat=quat,
+            q_des=q_des,
+            omega=omega,
+            torque_body_cmd=torque_body_cmd,
+            target_pos=look_at_target,
+            ssot=ssot,
+            esdf=esdf,
+            obstacles=obstacles,
+        )
+
+    return result

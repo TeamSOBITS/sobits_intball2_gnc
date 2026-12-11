@@ -108,23 +108,100 @@ def test_evaluate_domain_id(domain_id, expected_status):
     assert res["status"] == expected_status
 
 
-def test_evaluate_nodes_and_controller_conflict():
+def test_evaluate_nodes_reports_control_node_presence():
     mod = _load_sim_status()
-    only_jaxa = mod.evaluate_nodes(["/ros_bridge", "/jaxa_control_node"])
-    assert only_jaxa["control_ok"] is True
-    assert only_jaxa["control_conflict"] is False
+    with_node = mod.evaluate_nodes(["/ros_bridge", "/jaxa_control_node"])
+    assert with_node["control_node_present"] is True
+    assert with_node["present"]["/jaxa_control_node"] is True
 
-    only_sobits = mod.evaluate_nodes(["/control_node"])
-    assert only_sobits["control_ok"] is True
-    assert only_sobits["control_conflict"] is False
+    without = mod.evaluate_nodes(["/ros_bridge", "/guidance_node"])
+    assert without["control_node_present"] is False
+    assert without["present"]["/jaxa_control_node"] is False
 
-    both = mod.evaluate_nodes(["/jaxa_control_node", "/control_node"])
-    assert both["control_ok"] is True
-    assert both["control_conflict"] is True
+    # The retired sobits controller is not a control node any more.
+    legacy = mod.evaluate_nodes(["/control_node"])
+    assert legacy["control_node_present"] is False
+    assert "/control_node" in legacy["other_nodes"]
 
-    neither = mod.evaluate_nodes(["/ros_bridge", "/guidance_node"])
-    assert neither["control_ok"] is False
-    assert neither["control_conflict"] is False
+
+@pytest.mark.parametrize(
+    "node_present,count,status_type,authority",
+    [
+        (True, 570, 0, "gnc"),
+        (True, 570, None, "gnc"),
+        (True, 570, 10, "jaxa"),  # ctl_only active: GNC output is held
+        (False, 570, 10, "jaxa"),
+        (False, 570, 65, "jaxa"),  # DOCKING_STAND_BY also publishes a wrench
+        (False, 570, None, "jaxa"),  # no status: inferred from the wrench
+        (False, 0, 0, "none"),
+        (False, 0, None, "none"),
+        (True, 0, 0, "none"),  # node exists but nothing reaches /ctl/wrench
+        (False, 2, 0, "none"),  # 0.67 Hz: below the flowing threshold
+    ],
+)
+def test_evaluate_control(node_present, count, status_type, authority):
+    mod = _load_sim_status()
+    res = mod.evaluate_control(node_present, count, 3.0, status_type)
+    assert res["authority"] == authority
+    assert res["detail"]
+
+
+def test_evaluate_control_unknown_when_observation_is_unreliable():
+    mod = _load_sim_status()
+    # A silent /ctl/wrench while the bridge is down or the sim is paused proves nothing.
+    res = mod.evaluate_control(False, 0, 3.0, None, observable=False)
+    assert res["authority"] == "unknown"
+
+
+def test_ros2_cli_daemon_is_not_listed_as_another_node():
+    mod = _load_sim_status()
+    res = mod.evaluate_nodes(["/ros_bridge", "/_ros2cli_daemon_54_abc", "/teleop_node"])
+    assert res["other_nodes"] == ["/teleop_node"]
+
+
+def test_evaluate_control_unknown_without_a_window():
+    mod = _load_sim_status()
+    assert mod.evaluate_control(True, 10, 0.0, None)["authority"] == "unknown"
+
+
+def test_control_authority_severity_and_report():
+    mod = _load_sim_status()
+
+    def status_with(**kwargs):
+        st = _healthy_status(mod)
+        st["control"] = mod.evaluate_control(**kwargs)
+        return st
+
+    # GNC node driving: nothing to act on.
+    st = status_with(control_node_present=True, wrench_count=570,
+                     window_wall_sec=3.0, ctl_status_type=0)
+    assert mod.evaluate_action_items(st) == ([], [], 0)
+    assert "GNC (jaxa_control_node)" in mod.format_report(st)
+
+    # JAXA ctl_only driving with no GNC node: a normal state, neither fatal nor a warning.
+    st = status_with(control_node_present=False, wrench_count=570,
+                     window_wall_sec=3.0, ctl_status_type=10)
+    st["nodes"] = mod.evaluate_nodes(["/ros_bridge"])
+    fatal, warnings, code = mod.evaluate_action_items(st)
+    assert fatal == [] and code == 0
+    assert not any("制御" in w for w in warnings)
+    assert "JAXA 制御器" in mod.format_report(st)
+
+    # Nobody driving: fatal.
+    st = status_with(control_node_present=False, wrench_count=0,
+                     window_wall_sec=3.0, ctl_status_type=0)
+    fatal, _, code = mod.evaluate_action_items(st)
+    assert code == 1
+    assert len(fatal) == 1 and "制御する主体が見つからない" in fatal[0]
+    text = mod.format_report(st)
+    assert "[FATAL]" in text and "制御する主体が見つからない" in text
+
+    # Could not observe: a warning only.
+    st = status_with(control_node_present=True, wrench_count=0,
+                     window_wall_sec=0.0, ctl_status_type=None)
+    fatal, warnings, code = mod.evaluate_action_items(st)
+    assert fatal == [] and code == 0
+    assert any("判定できない" in w for w in warnings)
 
 
 def test_compute_clock_stats():
@@ -191,6 +268,7 @@ def _healthy_status(mod):
                 "/virtual_camera_node",
             ]
         ),
+        "control": mod.evaluate_control(True, 570, 3.0, 0),
         "clock": mod.compute_clock_stats(150, 10.0, 13.0, 1.0, 4.0, 3.0),
         "topics": mod.compute_topic_rates(
             {"/imu/imu": 300, "/tf": 150, "/ctl/duty": 30},
@@ -231,14 +309,11 @@ def test_evaluate_action_items_and_format_report():
     # Non-fatal warnings keep exit_code == 0.
     warn_status = _healthy_status(mod)
     warn_status["domain"] = mod.evaluate_domain_id(None)
-    warn_status["nodes"] = mod.evaluate_nodes(
-        ["/ros_bridge", "/jaxa_control_node", "/control_node"]
-    )
     warn_status["action"] = {"name": "/gnc/move_to", "available": False, "error": None}
     fatal, warnings, code = mod.evaluate_action_items(warn_status)
     assert fatal == []
     assert code == 0
-    assert any("同時稼働" in w for w in warnings)
+    assert any("/gnc/move_to" in w for w in warnings)
     assert any("ROS_DOMAIN_ID" in w for w in warnings)
 
     # Fatal cases produce exit_code == 1.
@@ -248,7 +323,7 @@ def test_evaluate_action_items_and_format_report():
             "tf",
             mod.evaluate_tf_status(None, None, None, 0, "iss_body", "body", {}),
         ),
-        lambda s: s.__setitem__("nodes", mod.evaluate_nodes(["/ros_bridge"])),
+        lambda s: s.__setitem__("control", mod.evaluate_control(False, 0, 3.0, 0)),
     ):
         bad_status = _healthy_status(mod)
         mutator(bad_status)
@@ -258,3 +333,52 @@ def test_evaluate_action_items_and_format_report():
         bad_text = mod.format_report(bad_status)
         assert "[FATAL]" in bad_text
         assert "終了コード: 1" in bad_text
+
+
+def test_phase4_required_nodes_other_nodes_and_new_topics():
+    mod = _load_sim_status()
+
+    # Deprecated /control_node is removed from REQUIRED_NODES (5 nodes only)
+    assert "/control_node" not in mod.REQUIRED_NODES
+    assert "/jaxa_control_node" in mod.REQUIRED_NODES
+    assert len(mod.REQUIRED_NODES) == 5
+
+    # Other active nodes listed cleanly, excluding self node (/sim_status_diag)
+    res = mod.evaluate_nodes(
+        [
+            "/ros_bridge",
+            "/jaxa_control_node",
+            "/guidance_node",
+            "/location_broadcaster",
+            "/virtual_camera_node",
+            "/teleop_node",
+            "/spawn_obstacle",
+            "/sim_status_diag",
+        ]
+    )
+    assert res["control_node_present"] is True
+    assert res["other_nodes"] == ["/spawn_obstacle", "/teleop_node"]
+
+    # Monitored topics include /gnc/direct_force_cmd and /gnc/control_status_marker (BestEffort)
+    monitored = dict(mod.MONITORED_TOPICS)
+    assert "/gnc/direct_force_cmd" in monitored and monitored["/gnc/direct_force_cmd"] is False
+    assert "/gnc/control_status_marker" in monitored and monitored["/gnc/control_status_marker"] is False
+
+    rows = mod.compute_topic_rates(
+        topic_counts={"/gnc/direct_force_cmd": 150, "/gnc/control_status_marker": 6},
+        window_wall_sec=3.0,
+        publisher_counts={"/gnc/direct_force_cmd": 1, "/gnc/control_status_marker": 1},
+        topic_notes={"/gnc/control_status_marker": "mode=DIRECT_FORCE"},
+    )
+    by_topic = {r["topic"]: r for r in rows}
+    assert by_topic["/gnc/direct_force_cmd"]["rate_hz"] == pytest.approx(50.0)
+    assert by_topic["/gnc/control_status_marker"]["note"] == "mode=DIRECT_FORCE"
+
+    st = _healthy_status(mod)
+    st["nodes"] = res
+    st["topics"] = rows
+    report = mod.format_report(st)
+    assert "その他ノード" in report
+    assert "/teleop_node" in report
+    assert "/sim_status_diag" not in report
+    assert "mode=DIRECT_FORCE" in report

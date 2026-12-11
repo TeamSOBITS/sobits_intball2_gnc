@@ -1,0 +1,17 @@
+# Level 4 perturbed robustness evaluation (canonical patterns a, b, c in configs/patterns.yaml)
+start: [10.936, -3.030, 5.000]
+goal: [10.936, -8.330, 5.000]
+levels: [4]
+patterns: ["a", "b", "c"]
+seeds: [0, 1, 2]
+attitude_mode: "face_travel"
+max_time_s: 140.0
+save_trajectory: true
+methods:
+  - direct_dial_mpc
+  - direct_mppi
+  - direct_ipc
+  - replan_gcopter
+  - replan_gusto
+  - replan_ct_scvx
+  - replan_rrt_star

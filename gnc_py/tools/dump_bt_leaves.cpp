@@ -1,4 +1,4 @@
-// Dump all leaves of an OctoMap .bt as CSV: x,y,z,size,occupied  (cross-check tool for esdf_map.py)
+// Dump all leaves of an OctoMap .bt as CSV: x,y,z,size,occupied  (cross-check tool for make_esdf.py)
 // build: g++ -O2 -o dump_bt_leaves dump_bt_leaves.cpp -I/usr/include -loctomap -loctomath
 #include <octomap/octomap.h>
 #include <cstdio>
