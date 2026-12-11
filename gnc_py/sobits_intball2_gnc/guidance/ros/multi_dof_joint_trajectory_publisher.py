@@ -46,7 +46,7 @@ class MultiDOFJointTrajectoryPublisher:
         reference_frame: ``frame_id`` stamped on the message (must match
             ``MultiDOFJointTrajectorySubscriber``'s ``expected_frame`` on the
             Control side, i.e. ``iss_body``).
-        qos_profile: QoS for the publisher (default: best-effort, see
+        qos_profile: QoS for the publisher (default: reliable, see
             ``DEFAULT_QOS``).
     """
 
@@ -64,7 +64,8 @@ class MultiDOFJointTrajectoryPublisher:
         )
 
     def publish(self, p_des, v_des, a_des, q_des=_IDENTITY_QUAT,
-                omega_des=(0.0, 0.0, 0.0), alpha_des=(0.0, 0.0, 0.0)) -> None:
+                omega_des=(0.0, 0.0, 0.0), alpha_des=(0.0, 0.0, 0.0),
+                stamp=None) -> None:
         """Publish one setpoint sample.
 
         Args:
@@ -76,6 +77,8 @@ class MultiDOFJointTrajectoryPublisher:
                 exposed for Phase 3b's attitude tracking.
             omega_des: Desired angular velocity, ``q_des`` body frame.
             alpha_des: Desired angular acceleration, ``q_des`` body frame.
+            stamp: Optional explicit ``builtin_interfaces/Time`` stamp so paired
+                direct-force and trajectory setpoints share an identical timestamp.
         """
         transform = Transform()
         transform.translation.x, transform.translation.y, transform.translation.z = p_des
@@ -98,7 +101,9 @@ class MultiDOFJointTrajectoryPublisher:
 
         msg = MultiDOFJointTrajectory()
         msg.header.frame_id = self._reference_frame
-        msg.header.stamp = self._node.get_clock().now().to_msg()
+        msg.header.stamp = (
+            self._node.get_clock().now().to_msg() if stamp is None else stamp
+        )
         msg.points = [point]
         self._pub.publish(msg)
 

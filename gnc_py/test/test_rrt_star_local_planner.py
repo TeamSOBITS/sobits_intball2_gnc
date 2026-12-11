@@ -127,7 +127,7 @@ def test_ompl_plan_is_the_default_and_raises_after_max_attempts():
 
 @pytest.mark.parametrize("count", [2, 3, 4, 5, 10, 30])
 def test_native_bspline_matches_frozen_python_reference(count):
-    import jaxa_python_reference as reference
+    from helpers import jaxa_python_reference as reference
 
     points = np.random.RandomState(count).normal(size=(count, 3)).cumsum(axis=0)
     points = np.vstack((points, points[-1]))
@@ -137,7 +137,7 @@ def test_native_bspline_matches_frozen_python_reference(count):
 
 @pytest.mark.parametrize("seed", [0, 1, 100])
 def test_native_rrt_and_tracking_match_frozen_python_reference(seed):
-    import jaxa_python_reference as reference
+    from helpers import jaxa_python_reference as reference
 
     grid = make_grid([([2, 0, 0], [.2, .4, 1])])
     start, goal = np.array([.5, 0, 0]), np.array([3.5, 0, 0])
@@ -157,7 +157,7 @@ def test_native_rrt_and_tracking_match_frozen_python_reference(seed):
 @pytest.mark.parametrize("seed", [100, 200, 300])
 def test_native_full_plan_matches_reference_across_paper_layouts(layout, seed):
     import sobits_intball2_gnc_cpp as core
-    import jaxa_python_reference as reference
+    from helpers import jaxa_python_reference as reference
 
     _, static = core.load_octomap_points(_JEM_MAP)
     grid = core.OccupancyGrid(_JEM_RESOLUTION, _JEM_INFLATION)
@@ -185,7 +185,7 @@ def test_native_full_plan_matches_reference_across_paper_layouts(layout, seed):
     {"rrt_goal_bias": .3, "rrt_goal_tolerance_m": .5, "waypoint_spacing_m": .2, "max_attempts": 2},
 ])
 def test_native_forwards_nondefault_configuration(options):
-    import jaxa_python_reference as reference
+    from helpers import jaxa_python_reference as reference
 
     grid = make_grid()
     config = RrtStarPlannerConfig(planner="rrt", **options)

@@ -46,6 +46,8 @@ class PlanningContext:
     # Runtime callbacks (DI, ROS-agnostic)
     pose_fn: Optional[Callable[[], Any]] = None
     tf_fresh_fn: Optional[Callable[[Any], bool]] = None
+    velocity_fn: Optional[Callable[[], Any]] = None
+    angular_velocity_fn: Optional[Callable[[], Any]] = None
     stop_profile_fn: Optional[Callable[..., Any]] = None
     logger: Any = None
     register_obstacle_tracker: Optional[Callable[[Any], None]] = None

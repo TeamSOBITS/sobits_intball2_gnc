@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import (
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )
 from sobits_intball2_gnc.guidance.executor.guidance_executor import (
@@ -128,13 +128,14 @@ def test_defaults_and_relative_move_use_static_minco():
     assert sig.parameters["trajectory_tracking_mode"].default == "static_minco"
 
 
-def test_constraints_package_has_no_toppra_dependency(monkeypatch):
+def test_evaluation_and_envelope_have_no_toppra_dependency(monkeypatch):
     _block_toppra(monkeypatch)
-    mod = importlib.import_module("sobits_intball2_gnc.guidance.constraints")
-    assert hasattr(mod, "wrench_envelope_halfspaces")
-    assert hasattr(mod, "evaluate_trajectory_6dof_wrench_usage")
+    env_mod = importlib.import_module("sobits_intball2_gnc.common.dynamics.wrench_envelope")
+    eval_mod = importlib.import_module("sobits_intball2_gnc.guidance.evaluation")
+    assert hasattr(env_mod, "wrench_envelope_halfspaces")
+    assert hasattr(eval_mod, "evaluate_trajectory_6dof_wrench_usage")
     with pytest.raises(ImportError):
-        importlib.import_module("sobits_intball2_gnc.guidance.constraints.wrench_envelope_constraint")
+        importlib.import_module("sobits_intball2_gnc.guidance.planners.toppra.wrench_envelope_constraint")
 
 
 def test_static_toppra_raises_install_hint_when_toppra_missing(monkeypatch):

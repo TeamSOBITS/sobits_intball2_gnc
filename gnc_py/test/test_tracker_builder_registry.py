@@ -56,6 +56,12 @@ def test_default_registry_matches_trajectory_tracking_modes():
         "replan_gcopter",
         "replan_gusto",
         "replan_ct_scvx",
+        "replan_corridor_qp",
+        "replan_astrobee_qp",
+        "replan_dynus",
+        "direct_dial_mpc",
+        "direct_mppi",
+        "direct_ipc",
     }
     assert TRAJECTORY_TRACKING_MODES == frozenset(DEFAULT_TRACKER_BUILDERS.keys())
 
@@ -211,3 +217,18 @@ def test_tracker_builder_build_forwards_attitude_mode_and_look_at_target_fn():
         "face_travel": False,
         "look_at_target_fn": target_fn,
     }
+
+
+def test_direct_ipc_builder_rejects_via_waypoints():
+    builder = TrackerBuilder(
+        _DummyTf(), lambda _s: True, _DummyLogger(), 0.5, 0.05, 1.0, None, 3.2, None
+    )
+    ctx = builder.make_context(
+        p0=[0.0, 0.0, 0.0],
+        q0=[0.0, 0.0, 0.0, 1.0],
+        p_target=[1.0, 0.0, 0.0],
+        via_waypoints=[[0.5, 0.0, 0.0]],
+        attitude_mode="face_travel",
+    )
+    with pytest.raises(TrajectoryBuildError, match="via_waypoints"):
+        builder.build_from_context("direct_ipc", ctx, {"async_solve": False})

@@ -1,7 +1,7 @@
 # IntBall2 GNC parameters (ROS2 parameter file).
 #
-# Loaded by control_node, e.g.:
-#   ros2 run sobits_intball2_gnc control --ros-args --params-file <this file>
+# Loaded by jaxa_control_node and guidance_node, e.g.:
+#   ros2 launch sobits_intball2_gnc control.launch.py
 #
 # Each module declares/reads only the parameters it owns (dotted-name groups
 # = module). Self-position comes from TF (iss_body <- body) with Navigation
@@ -197,6 +197,50 @@
       ct_scvx_replan_period: 1.0                 # [s]
       ct_scvx_goal_facing_hold_m: 0.3            # [m] hold attitude this close to the goal
       ct_scvx_path_facing_max_rate_deg: 20.0     # [deg/s] turn rate limit
+      # replan_corridor_qp (piecewise-quintic corridor QP, 1 Hz replan); requires optional OSQP.
+      # Same conditions as replan_gcopter.
+      corridor_qp_local_max_vel: 0.15            # [m/s] local speed cap
+      corridor_qp_replan_period: 1.0             # [s]
+      corridor_qp_goal_facing_hold_m: 0.3        # [m] hold attitude this close to the goal
+      corridor_qp_path_facing_max_rate_deg: 20.0 # [deg/s] turn rate limit
+      # replan_astrobee_qp (degree-7 Hermite corridor QP, 1 Hz replan); requires optional OSQP.
+      # Same conditions as replan_gcopter.
+      astrobee_qp_local_max_vel: 0.15            # [m/s] local speed cap
+      astrobee_qp_replan_period: 1.0             # [s]
+      astrobee_qp_goal_facing_hold_m: 0.3        # [m] hold attitude this close to the goal
+      astrobee_qp_path_facing_max_rate_deg: 20.0 # [deg/s] turn rate limit
+      # replan_dynus (ST-SFC MINVO Bezier QP + safe/contingency + yaw B-spline, 1 Hz replan);
+      # requires optional OSQP. Supports face_travel and look_at; needs global_planner=astar
+      # and obstacle_source=depth.
+      dynus_local_max_vel: 0.15                  # [m/s] local speed cap
+      dynus_replan_period: 1.0                   # [s]
+      dynus_goal_facing_hold_m: 0.3              # [m] hold attitude this close to the goal
+      dynus_path_facing_max_rate_deg: 20.0       # [deg/s] turn rate limit
+      # direct_dial_mpc (10 Hz diffusion-annealed sampling MPC, direct translational force)
+      dial_mpc_local_max_vel: 0.15               # [m/s] local speed cap
+      dial_mpc_control_dt: 0.10                  # [s] 10 Hz MPC update period
+      dial_mpc_horizon: 25                       # ZOH rollout steps
+      dial_mpc_n_sample: 256                     # samples per diffusion stage
+      dial_mpc_n_diffuse: 3                      # diffusion annealing stages per online tick
+      dial_mpc_goal_facing_hold_m: 0.30          # [m] hold attitude this close to the goal
+      dial_mpc_path_facing_max_rate_deg: 18.0    # [deg/s] turn rate limit
+      dial_mpc_stale_timeout: 0.30               # [s] suppress direct_force_cmd above this solve age
+      # direct_mppi (1-stage MPPI preset of DIAL-MPC, direct translational force)
+      mppi_local_max_vel: 0.15                   # [m/s] local speed cap
+      mppi_control_dt: 0.10                      # [s] 10 Hz MPC update period
+      mppi_horizon: 25                           # ZOH rollout steps
+      mppi_n_sample: 512                         # samples per tick
+      mppi_goal_facing_hold_m: 0.30              # [m] hold attitude this close to the goal
+      mppi_path_facing_max_rate_deg: 18.0        # [deg/s] turn rate limit
+      mppi_stale_timeout: 0.30                   # [s] suppress direct_force_cmd above this solve age
+      # direct_ipc (10 Hz OSQP Safe-Flight-Corridor + sparse linear MPC, direct translational force)
+      ipc_local_max_vel: 0.15                    # [m/s] local speed cap
+      ipc_control_dt: 0.10                       # [s] 10 Hz MPC update period
+      ipc_horizon: 20                            # prediction horizon steps
+      ipc_mpc_dt: 0.35                           # [s] MPC discretization step
+      ipc_goal_facing_hold_m: 0.30               # [m] hold attitude this close to the goal
+      ipc_path_facing_max_rate_deg: 18.0         # [deg/s] turn rate limit
+      ipc_stale_timeout: 0.30                    # [s] suppress direct_force_cmd above this solve age
       obstacle_map_file: jem_octomap.bt      # static map, relative = share/maps/; "" = boxes only (read-only)
       obstacle_grid_resolution: 0.05         # [m] = jem_octomap.bt; 0.1 closed gaps in JAXA layout1 (read-only)
       obstacle_grid_inflation: 0.2           # [m] robot radius 0.1 + 0.1 margin, whole cells (read-only)
@@ -236,12 +280,17 @@
         duration_goal: 3.0                  # [s] ... for this long
         wait_cancel: 10.0                   # [s] or at profile duration + this
 
+    # Direct-force control mode parameters read by jaxa_control_node
+    direct_force:
+      max_force_norm: 0.25         # [N] max allowed ||f|| for /gnc/direct_force_cmd
+      timeout: 0.15                # [s] direct_force watchdog timeout
+      stamp_tolerance: 0.05        # [s] max |df_stamp - traj_stamp| sync tolerance
+      hold_latch_speed: 0.005      # [m/s] speed threshold to latch stationary hold
+
     control:
       # Period of the periodic "who owns the fans" status log [s]. 0.0 disables.
       status_log_period: 2.0
-      # Who turns the wrench into /ctl/duty (startup only). "builtin": this node.
-      # "jaxa_fsm": publish the total wrench to /ctl/wrench for JAXA's fsm, no duty;
-      # needs JAXA ctl_only in STAND_BY (NAV_OFF). docs/archive/achieved/2026-09-26_jaxa_fsm_double_duty_issue.md
+      # Legacy thrust-allocation selector (jaxa_control_node publishes /ctl/wrench to JAXA fsm).
       thrust_allocation: builtin
 
     # Translation-only direction-vector control (control/utils/translation_direction_controller.py).

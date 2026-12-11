@@ -379,7 +379,7 @@ def test_adopting_a_late_local_reports_the_reference_jump():
 
 def test_adopting_a_local_reports_the_share_of_the_wrench_envelope_it_uses():
     from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-    from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_envelope_halfspaces
+    from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_envelope_halfspaces
     allocator = ThrustAllocator()
     envelope = wrench_envelope_halfspaces(allocator.A, allocator.fj_max)
     tracker = _make_tracker(_IdealTrackingTf(), wrench_envelope=envelope, mass=3.216, inertia=0.0136)

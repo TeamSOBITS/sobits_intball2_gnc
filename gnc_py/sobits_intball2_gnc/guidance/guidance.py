@@ -21,6 +21,8 @@ from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from visualization_msgs.msg import Marker
 from ament_index_python.packages import get_package_share_directory
 
 from sobits_intball2_gnc.common.ros.tf_client import TfClient
@@ -30,7 +32,7 @@ from sobits_intball2_gnc.control.utils.singleton_lock import (
     acquire_singleton_lock,
 )
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import (
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )
 from sobits_intball2_gnc.guidance.guidance_params import (
@@ -52,6 +54,9 @@ from sobits_intball2_gnc.guidance.ros.ctl_command_action_server import (
     TERMINATE_SUCCESS,
     CtlCommandActionServer,
 )
+from sobits_intball2_gnc.guidance.ros.direct_force_publisher import (
+    DirectForcePublisher,
+)
 from sobits_intball2_gnc.guidance.ros.multi_dof_joint_trajectory_publisher import (
     MultiDOFJointTrajectoryPublisher,
 )
@@ -59,8 +64,17 @@ from sobits_intball2_gnc.guidance.ros.marker_array_publisher import MarkerArrayP
 from sobits_intball2_gnc.guidance.ros.marker_array_subscriber import MarkerArraySubscriber
 from sobits_intball2_gnc.guidance.ros.marker_publisher import MarkerPublisher
 from sobits_intball2_gnc.guidance.ros.depth_image_subscriber import DepthImageSubscriber
+from sobits_intball2_gnc.guidance.ros.look_at_marker_publisher import (
+    LOOK_AT_MARKERS_TOPIC,
+    LookAtMarkerPublisher,
+)
 from sobits_intball2_gnc.guidance.ros.path_publisher import PathPublisher
+from sobits_intball2_gnc.guidance.ros.method_label_publisher import MethodLabelPublisher
 from sobits_intball2_gnc.guidance.ros.point_marker_publisher import PointMarkerPublisher
+from sobits_intball2_gnc.guidance.ros.sfc_marker_publisher import (
+    SFC_MARKERS_TOPIC,
+    SfcMarkerPublisher,
+)
 from sobits_intball2_gnc.guidance.ros.speed_path_publisher import SpeedPathPublisher
 from sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory import MIN_SNAP_ORDERS
 from sobits_intball2_gnc.guidance.executor.tracker_builder import (
@@ -79,8 +93,12 @@ ACTION_NAME = "/gnc/move_to"
 TRAJECTORY_SPEED_PATH_TOPIC = "/gnc/trajectory_path_speed"
 LOCAL_TRAJECTORY_SPEED_PATH_TOPIC = "/gnc/trajectory_path_speed_local"
 GLOBAL_ASTAR_PATH_TOPIC = "/gnc/global_corridor_astar"
-RRT_STAR_LOCAL_PATH_TOPIC = "/gnc/rrt_star_local_path"
-RRT_STAR_TRACKING_POINT_TOPIC = "/gnc/rrt_star_tracking_point"
+LOCAL_PLAN_PATH_TOPIC = "/gnc/local_plan_path"
+TRACKING_POINT_TOPIC = "/gnc/tracking_point"
+METHOD_LABEL_TOPIC = "/gnc/guidance_method_label"
+METHOD_LABEL_PERIOD_S = 0.2
+CONTROL_STATUS_MARKER_TOPIC = "/gnc/control_status_marker"
+CONTROL_MODE_STALE_S = 2.0
 TF_STARTUP_TIMEOUT = 5.0
 # Separate lock file from control_node's: a leftover process once survived
 # kill as a child and answered /gnc/move_to alongside the new one,
@@ -167,6 +185,9 @@ class GuidanceNode(Node):
         self._setpoint_pub = MultiDOFJointTrajectoryPublisher(
             self, reference_frame=reference_frame
         )
+        self._direct_force_pub = DirectForcePublisher(
+            self, reference_frame=reference_frame
+        )
         self._checkpoint_pub = CheckpointPublisher(
             self, reference_frame=reference_frame
         )
@@ -181,10 +202,24 @@ class GuidanceNode(Node):
         )
         self._astar_path_pub = PathPublisher(
             self, GLOBAL_ASTAR_PATH_TOPIC, reference_frame=reference_frame)
-        self._rrt_star_path_pub = PathPublisher(
-            self, RRT_STAR_LOCAL_PATH_TOPIC, reference_frame=reference_frame)
-        self._rrt_star_tracking_point_pub = PointMarkerPublisher(
-            self, RRT_STAR_TRACKING_POINT_TOPIC, reference_frame=reference_frame)
+        self._local_plan_path_pub = PathPublisher(
+            self, LOCAL_PLAN_PATH_TOPIC, reference_frame=reference_frame)
+        self._tracking_point_pub = PointMarkerPublisher(
+            self, TRACKING_POINT_TOPIC, reference_frame=reference_frame)
+        self._method_label_pub = MethodLabelPublisher(self, METHOD_LABEL_TOPIC)
+        # The control-mode text is the control node's marker; BEST_EFFORT matches
+        # either reliability the publisher uses.
+        self._control_mode_text = None
+        self._control_mode_rx = 0.0
+        self._control_mode_sub = self.create_subscription(
+            Marker, CONTROL_STATUS_MARKER_TOPIC, self._on_control_status_marker,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self._method_label_timer = self.create_timer(
+            METHOD_LABEL_PERIOD_S, self._publish_method_label)
+        self._sfc_marker_pub = SfcMarkerPublisher(
+            self, SFC_MARKERS_TOPIC, reference_frame=reference_frame)
+        self._look_at_marker_pub = LookAtMarkerPublisher(
+            self, LOOK_AT_MARKERS_TOPIC, reference_frame=reference_frame)
 
         # Guidance-side TF velocity estimate (docs/
         # guidance_velocity_estimator_design.md): driven by its own low-rate
@@ -255,8 +290,10 @@ class GuidanceNode(Node):
             },
             speed_path_publisher=self._speed_path_pub,
             local_speed_path_publisher=self._local_speed_path_pub,
-            rrt_star_path_publisher=self._rrt_star_path_pub,
-            rrt_star_tracking_point_publisher=self._rrt_star_tracking_point_pub,
+            local_plan_path_publisher=self._local_plan_path_pub,
+            tracking_point_publisher=self._tracking_point_pub,
+            sfc_marker_publisher=self._sfc_marker_pub,
+            look_at_marker_publisher=self._look_at_marker_pub,
             max_accel=trajectory_max_force / trajectory_mass,
             wrench_envelope=wrench_envelope,
             mass=trajectory_mass,
@@ -282,6 +319,8 @@ class GuidanceNode(Node):
             stopping_wait_cancel=float(g("stopping.wait_cancel")),
             obstacle_map=self._obstacle_map,
             reference_route_callback=self._publish_reference_route,
+            direct_force_publisher=self._direct_force_pub,
+            stamp_fn=lambda: self.get_clock().now().to_msg(),
         )
         if self._obstacle_map is not None and self._obstacle_map.uses_depth:
             self._depth_timeout = float(g("depth.timeout"))
@@ -425,6 +464,36 @@ class GuidanceNode(Node):
         pos, _quat, stamp = pose
         self._vel_estimator.update(pos, stamp)
 
+    def _on_control_status_marker(self, msg) -> None:
+        self._control_mode_text = str(msg.text)
+        self._control_mode_rx = self.get_clock().now().nanoseconds * 1e-9
+
+    def _publish_method_label(self) -> None:
+        """Show the configured method and speeds on the RViz overlay.
+
+        The method applies from the next goal; the speed is the filtered TF estimate.
+        """
+        mode = str(self.get_parameter("guidance.trajectory_tracking_mode").value)
+        profile = str(self.get_parameter("guidance.motion_profile").value)
+        attitude = str(self.get_parameter("guidance.attitude_reference_mode").value)
+        key = mode.split("_", 1)[1] if mode.startswith(("replan_", "direct_")) else None
+        cap_name = "guidance.%s_local_max_vel" % key if key else "guidance.target_speed"
+        if not self.has_parameter(cap_name):
+            cap_name = "guidance.target_speed"
+        cap = float(self.get_parameter(cap_name).value)
+        est = self._vel_estimator.get()
+        speed = float(np.linalg.norm(est.vel)) if est is not None else float("nan")
+        lag = self._executor_logic.last_replan_lag_s
+        lag_text = "-" if lag is None else "%.3f s" % float(lag)
+        age = self.get_clock().now().nanoseconds * 1e-9 - self._control_mode_rx
+        control = self._control_mode_text if age < CONTROL_MODE_STALE_S else "?"
+        rows = (
+            (("control", control), (mode, "(%s)" % profile)),
+            (("attitude", attitude), ("cap", "%.1f cm/s" % (cap * 100.0))),
+            (("est", "%.1f cm/s" % (speed * 100.0)), ("replan lag", lag_text)),
+        )
+        self._method_label_pub.publish(rows)
+
     def _on_set_parameters(self, params) -> SetParametersResult:
         """Route the align-loop's Category-A parameters to GuidanceExecutor.
 
@@ -524,8 +593,9 @@ class GuidanceNode(Node):
 
     def _clear_goal_visualization(self) -> None:
         for pub in (self._speed_path_pub, self._local_speed_path_pub,
-                    self._astar_path_pub, self._rrt_star_path_pub,
-                    self._rrt_star_tracking_point_pub):
+                    self._astar_path_pub, self._local_plan_path_pub,
+                    self._tracking_point_pub, self._sfc_marker_pub,
+                    self._look_at_marker_pub):
             pub.clear()
 
     def _execute_goal(self, p_target, q_target, feedback_cb, is_cancel_requested,

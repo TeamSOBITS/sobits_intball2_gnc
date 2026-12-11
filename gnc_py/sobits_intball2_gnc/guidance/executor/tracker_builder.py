@@ -360,7 +360,7 @@ def _build_replan_rrt_star(ctx: PlanningContext, options: Dict[str, Any]) -> Tup
 
 def _build_replan_local(mode: str, ctx: PlanningContext, options: Dict[str, Any],
                         load_planner: Callable[[], Any]) -> Tuple[Any, Any]:
-    """Shared builder for the track-A local planners (``replan_gcopter``,
+    """Shared builder for trajectory-replanning local planners (``replan_gcopter``,
     ``replan_gusto``, ``replan_ct_scvx``). ``options``: ``local_max_vel``, ``replan_period``,
     ``goal_facing_hold_m``, ``path_facing_max_rate_deg``. Needs face_travel
     attitude, the shared A* ``reference_route`` and a depth obstacle map.
@@ -382,8 +382,8 @@ def _build_replan_local(mode: str, ctx: PlanningContext, options: Dict[str, Any]
         raise TrajectoryBuildError("%s needs wrench_envelope, mass and inertia" % mode)
 
     try:
-        from sobits_intball2_gnc.guidance.planners.common import (
-            local_plan,
+        from sobits_intball2_gnc.guidance.planners.common import local_plan
+        from sobits_intball2_gnc.guidance.trajectory_tracking import (
             replan_trajectory_tracker,
         )
         planner_cls = load_planner()
@@ -438,7 +438,7 @@ def _build_replan_local(mode: str, ctx: PlanningContext, options: Dict[str, Any]
 
 
 def _load_gcopter_planner():
-    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
         GcopterLocalPlanner,
     )
     return GcopterLocalPlanner
@@ -449,7 +449,7 @@ def _load_gusto_planner():
 
     if not getattr(sobits_intball2_gnc_cpp, "HAS_OSQP", False):
         raise ImportError("built without OSQP (run install_scripts/osqp.sh)")
-    from sobits_intball2_gnc.guidance.planners.gusto.gusto_local_planner import (
+    from sobits_intball2_gnc.guidance.planners.scp_gusto.gusto_local_planner import (
         GustoLocalPlanner,
     )
     return GustoLocalPlanner
@@ -474,8 +474,341 @@ def _build_replan_gusto(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
     return _build_replan_local("replan_gusto", ctx, options, _load_gusto_planner)
 
 
+def _load_corridor_qp_planner():
+    import sobits_intball2_gnc_cpp
+
+    if not getattr(sobits_intball2_gnc_cpp, "HAS_CORRIDOR_QP", False):
+        raise ImportError("built without OSQP (run install_scripts/osqp.sh)")
+    from sobits_intball2_gnc.guidance.planners.corridor_qp.corridor_qp_local_planner import (
+        CorridorQpLocalPlanner,
+    )
+    return CorridorQpLocalPlanner
+
+
+def _load_astrobee_qp_planner():
+    import sobits_intball2_gnc_cpp
+
+    if not getattr(sobits_intball2_gnc_cpp, "HAS_ASTROBEE_QP", False):
+        raise ImportError("built without OSQP (run install_scripts/osqp.sh)")
+    from sobits_intball2_gnc.guidance.planners.astrobee_qp.astrobee_qp_local_planner import (
+        AstrobeeQpLocalPlanner,
+    )
+    return AstrobeeQpLocalPlanner
+
+
 def _build_replan_ct_scvx(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
     return _build_replan_local("replan_ct_scvx", ctx, options, _load_ct_scvx_planner)
+
+
+def _build_replan_corridor_qp(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+    return _build_replan_local("replan_corridor_qp", ctx, options, _load_corridor_qp_planner)
+
+
+def _build_replan_astrobee_qp(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+    return _build_replan_local("replan_astrobee_qp", ctx, options, _load_astrobee_qp_planner)
+
+
+def _load_dynus_planner():
+    import sobits_intball2_gnc_cpp
+
+    if not getattr(sobits_intball2_gnc_cpp, "HAS_DYNUS", False):
+        raise ImportError("built without OSQP (run install_scripts/osqp.sh)")
+    from sobits_intball2_gnc.guidance.planners.dynus.dynus_local_planner import (
+        DynusLocalPlanner,
+    )
+    return DynusLocalPlanner
+
+
+def _build_replan_dynus(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+    """Builder for ``replan_dynus`` (supports ``face_travel`` and ``look_at``)."""
+    mode = "replan_dynus"
+    if ctx.attitude_mode not in ("face_travel", "look_at"):
+        raise TrajectoryBuildError(
+            "%s supports attitude_reference_mode in ('face_travel', 'look_at') (got %r)"
+            % (mode, ctx.attitude_mode)
+        )
+    if ctx.via_waypoints:
+        raise TrajectoryBuildError("%s does not take via_waypoints" % mode)
+    if ctx.reference_route is None:
+        raise TrajectoryBuildError("%s needs global_planner=astar" % mode)
+    obstacle_map = ctx.obstacle_map
+    if obstacle_map is None or not obstacle_map.uses_depth:
+        raise TrajectoryBuildError("%s needs obstacle_source=depth" % mode)
+    if ctx.wrench_envelope is None or ctx.mass is None or ctx.inertia is None:
+        raise TrajectoryBuildError("%s needs wrench_envelope, mass and inertia" % mode)
+
+    try:
+        from sobits_intball2_gnc.guidance.planners.common import local_plan
+        from sobits_intball2_gnc.guidance.trajectory_tracking import (
+            replan_trajectory_tracker,
+        )
+        planner_cls = _load_dynus_planner()
+    except ImportError as exc:
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode=%r requires its optional C++ bindings (%s); "
+            "rebuild sobits_intball2_gnc_cpp" % (mode, exc)
+        ) from exc
+    from sobits_intball2_gnc.guidance.search.reference_route import densify
+
+    p0 = np.asarray(ctx.p0, dtype=float)
+    goal = np.asarray(ctx.p_target, dtype=float)
+    route = np.asarray(ctx.reference_route, dtype=float).reshape(-1, 3)
+    route = np.asarray(densify(np.vstack((p0, route[1:-1], goal)), 0.25), dtype=float)
+    try:
+        planner = planner_cls(
+            route,
+            obstacle_map.grid,
+            obstacle_map.depth_bounds,
+            ctx.wrench_envelope,
+            ctx.mass,
+            ctx.inertia,
+            v_max=float(options.get("local_max_vel", 0.15)),
+            depth_inflation=obstacle_map.inflation,
+            attitude_mode=ctx.attitude_mode,
+            look_at_target_fn=ctx.look_at_target_fn,
+            forward_axis=ctx.forward_axis,
+            initial_quat=ctx.q0,
+        )
+        tracker = replan_trajectory_tracker.ReplanTrajectoryTracker(
+            p0,
+            goal,
+            pose_fn=ctx.pose_fn,
+            tf_fresh_fn=ctx.tf_fresh_fn,
+            q0=ctx.q0,
+            planner=planner,
+            obstacle_map=obstacle_map,
+            forward_axis=ctx.forward_axis,
+            replan_period=float(options.get("replan_period", 1.0)),
+            goal_facing_hold_m=float(options.get("goal_facing_hold_m", 0.3)),
+            path_facing_max_rate_deg=float(options.get("path_facing_max_rate_deg", 20.0)),
+            async_replan=True,
+        )
+    except ValueError as exc:
+        raise TrajectoryBuildError("%s: %s" % (mode, exc)) from exc
+    except local_plan.LocalPlanError as exc:
+        raise TrajectoryBuildError("%s initial plan failed (%s)" % (mode, exc)) from exc
+    if ctx.register_obstacle_tracker is not None:
+        ctx.register_obstacle_tracker(tracker)
+    if ctx.logger is not None:
+        ctx.logger.info(
+            "[TrackerBuilder] %s initial plan took %.3fs (%d route points)"
+            % (mode, tracker.last_replan_solve_seconds, len(route))
+        )
+    return tracker, None
+
+
+
+def _build_direct_dial_mpc_mode(
+    mode: str, ctx: PlanningContext, options: Dict[str, Any], preset: str
+) -> Tuple[Any, Any]:
+    """Shared builder for direct-force modes (``direct_dial_mpc``, ``direct_mppi``)."""
+    if ctx.attitude_mode == "look_at":
+        raise TrajectoryBuildError(
+            "%s does not support attitude_reference_mode='look_at' yet; "
+            "use 'face_travel' or 'fixed'" % mode
+        )
+    if ctx.via_waypoints:
+        raise TrajectoryBuildError("%s does not take via_waypoints" % mode)
+    if ctx.wrench_envelope is None or ctx.mass is None:
+        raise TrajectoryBuildError("%s needs wrench_envelope and mass" % mode)
+
+    try:
+        from sobits_intball2_gnc.guidance.planners.common import local_plan
+        from sobits_intball2_gnc.guidance.trajectory_tracking import (
+            direct_force_tracker,
+        )
+        from sobits_intball2_gnc.guidance.planners.dial_mpc.dial_mpc_local_planner import (
+            DialMpcConfig,
+            DialMpcLocalPlanner,
+        )
+    except ImportError as exc:
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode=%r failed to import dial_mpc (%s)" % (mode, exc)
+        ) from exc
+
+    p0 = np.asarray(ctx.p0, dtype=float)
+    goal = np.asarray(ctx.p_target, dtype=float)
+    if ctx.reference_route is not None:
+        from sobits_intball2_gnc.guidance.search.reference_route import densify
+
+        route = np.asarray(ctx.reference_route, dtype=float).reshape(-1, 3)
+        route = np.asarray(densify(np.vstack((p0, route[1:-1], goal)), 0.25), dtype=float)
+    else:
+        route = np.vstack((p0, goal))
+
+    cfg_overrides: Dict[str, Any] = {
+        "v_max": float(options.get("local_max_vel", 0.15)),
+    }
+    if "horizon" in options and options["horizon"] is not None:
+        cfg_overrides["horizon"] = int(options["horizon"])
+    if "n_sample" in options and options["n_sample"] is not None:
+        cfg_overrides["n_sample"] = int(options["n_sample"])
+    if "n_diffuse" in options and options["n_diffuse"] is not None:
+        cfg_overrides["n_diffuse"] = int(options["n_diffuse"])
+    if "n_diffuse_init" in options and options["n_diffuse_init"] is not None:
+        cfg_overrides["n_diffuse_init"] = int(options["n_diffuse_init"])
+
+    if preset == "mppi":
+        cfg = DialMpcConfig.mppi_preset(**cfg_overrides)
+    else:
+        cfg = DialMpcConfig.dial_mpc_preset(**cfg_overrides)
+
+    obstacle_map = ctx.obstacle_map
+    static_esdf = obstacle_map.static_esdf if obstacle_map is not None else None
+    try:
+        planner = DialMpcLocalPlanner(
+            route,
+            goal,
+            ctx.wrench_envelope,
+            ctx.mass,
+            config=cfg,
+            static_esdf=static_esdf,
+        )
+        tracker = direct_force_tracker.DirectForceTracker(
+            p0,
+            goal,
+            pose_fn=ctx.pose_fn,
+            tf_fresh_fn=ctx.tf_fresh_fn,
+            q0=ctx.q0,
+            planner=planner,
+            obstacle_map=obstacle_map,
+            velocity_fn=ctx.velocity_fn,
+            angular_velocity_fn=ctx.angular_velocity_fn,
+            wrench_envelope=ctx.wrench_envelope,
+            mass=ctx.mass,
+            forward_axis=ctx.forward_axis,
+            attitude_mode=ctx.attitude_mode,
+            look_at_target_fn=ctx.look_at_target_fn,
+            solve_period=float(options.get("control_dt", 0.10)),
+            stale_timeout_s=float(options.get("stale_timeout", 0.30)),
+            async_solve=bool(options.get("async_solve", True)),
+            goal_facing_hold_m=float(options.get("goal_facing_hold_m", 0.30)),
+            path_facing_max_rate_deg=float(options.get("path_facing_max_rate_deg", 18.0)),
+        )
+    except ValueError as exc:
+        raise TrajectoryBuildError("%s: %s" % (mode, exc)) from exc
+    except local_plan.LocalPlanError as exc:
+        raise TrajectoryBuildError("%s initial plan failed (%s)" % (mode, exc)) from exc
+
+    if ctx.register_obstacle_tracker is not None:
+        ctx.register_obstacle_tracker(tracker)
+    if ctx.logger is not None:
+        ctx.logger.info(
+            "[TrackerBuilder] %s initial solve took %.3fs (%d route points)"
+            % (mode, tracker.last_replan_solve_seconds or 0.0, len(route))
+        )
+    return tracker, None
+
+
+def _build_direct_dial_mpc(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+    return _build_direct_dial_mpc_mode("direct_dial_mpc", ctx, options, preset="dial_mpc")
+
+
+def _build_direct_mppi(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+    return _build_direct_dial_mpc_mode("direct_mppi", ctx, options, preset="mppi")
+
+
+def _build_direct_ipc(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
+    """Builder for ``direct_ipc`` (10 Hz OSQP SFC + sparse linear MPC with direct force)."""
+    mode = "direct_ipc"
+    if ctx.attitude_mode == "look_at":
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode=%r does not support attitude_mode='look_at' yet; "
+            "use 'face_travel' or 'fixed'" % mode
+        )
+    if ctx.via_waypoints:
+        raise TrajectoryBuildError("%s does not take via_waypoints" % mode)
+    if ctx.mass is None or ctx.mass <= 0.0:
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode=%r requires a positive vehicle mass" % mode
+        )
+    try:
+        from sobits_intball2_gnc.guidance.planners.ipc_mpc.ipc_mpc_local_planner import (
+            IpcMpcConfig,
+            IpcMpcLocalPlanner,
+            has_ipc_mpc,
+        )
+        from sobits_intball2_gnc.guidance.planners.common import local_plan
+        from sobits_intball2_gnc.guidance.trajectory_tracking import (
+            direct_force_tracker,
+        )
+    except ImportError as exc:
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode=%r failed to import ipc_mpc (%s)" % (mode, exc)
+        ) from exc
+
+    if not has_ipc_mpc():
+        raise TrajectoryBuildError(
+            "trajectory_tracking_mode=%r requires OSQP support in sobits_intball2_gnc_cpp "
+            "(HAS_IPC_MPC=False)" % mode
+        )
+
+    p0 = np.asarray(ctx.p0, dtype=float)
+    goal = np.asarray(ctx.p_target, dtype=float)
+    if ctx.reference_route is not None and len(ctx.reference_route) >= 2:
+        # No densify: the planner slices the route itself, and every extra vertex
+        # becomes one more corridor segment to build per solve.
+        route = np.asarray(ctx.reference_route, dtype=float).reshape(-1, 3)
+        route = np.vstack((p0, route[1:-1], goal))
+    else:
+        route = np.vstack((p0, goal))
+
+    cfg_overrides: Dict[str, Any] = {
+        "v_max": float(options.get("local_max_vel", 0.15)),
+    }
+    if "horizon" in options and options["horizon"] is not None:
+        cfg_overrides["horizon"] = int(options["horizon"])
+    if "mpc_dt" in options and options["mpc_dt"] is not None:
+        cfg_overrides["mpc_dt"] = float(options["mpc_dt"])
+
+    cfg = IpcMpcConfig(**cfg_overrides)
+    obstacle_map = ctx.obstacle_map
+    grid = getattr(obstacle_map, "grid", None)
+    bounds = getattr(obstacle_map, "depth_bounds", None)
+    try:
+        planner = IpcMpcLocalPlanner(
+            route,
+            goal,
+            ctx.wrench_envelope,
+            ctx.mass,
+            config=cfg,
+            grid=grid,
+            bounds=bounds,
+        )
+        tracker = direct_force_tracker.DirectForceTracker(
+            p0,
+            goal,
+            pose_fn=ctx.pose_fn,
+            tf_fresh_fn=ctx.tf_fresh_fn,
+            q0=ctx.q0,
+            planner=planner,
+            obstacle_map=ctx.obstacle_map,
+            velocity_fn=ctx.velocity_fn,
+            angular_velocity_fn=ctx.angular_velocity_fn,
+            wrench_envelope=ctx.wrench_envelope,
+            mass=ctx.mass,
+            forward_axis=ctx.forward_axis,
+            attitude_mode=ctx.attitude_mode,
+            look_at_target_fn=ctx.look_at_target_fn,
+            solve_period=float(options.get("control_dt", 0.10)),
+            stale_timeout_s=float(options.get("stale_timeout", 0.30)),
+            async_solve=bool(options.get("async_solve", True)),
+            goal_facing_hold_m=float(options.get("goal_facing_hold_m", 0.30)),
+            path_facing_max_rate_deg=float(options.get("path_facing_max_rate_deg", 18.0)),
+        )
+    except (ImportError, ValueError) as exc:
+        raise TrajectoryBuildError("%s: %s" % (mode, exc)) from exc
+    except local_plan.LocalPlanError as exc:
+        raise TrajectoryBuildError("%s initial plan failed (%s)" % (mode, exc)) from exc
+
+    if ctx.register_obstacle_tracker is not None:
+        ctx.register_obstacle_tracker(tracker)
+    if ctx.logger is not None:
+        ctx.logger.info(
+            "[TrackerBuilder] %s initial solve took %.3fs (%d route points)"
+            % (mode, tracker.last_replan_solve_seconds or 0.0, len(route))
+        )
+    return tracker, None
 
 
 DEFAULT_TRACKER_BUILDERS: Dict[str, BuilderFn] = {
@@ -487,6 +820,12 @@ DEFAULT_TRACKER_BUILDERS: Dict[str, BuilderFn] = {
     "replan_gcopter": _build_replan_gcopter,
     "replan_gusto": _build_replan_gusto,
     "replan_ct_scvx": _build_replan_ct_scvx,
+    "replan_corridor_qp": _build_replan_corridor_qp,
+    "replan_astrobee_qp": _build_replan_astrobee_qp,
+    "replan_dynus": _build_replan_dynus,
+    "direct_dial_mpc": _build_direct_dial_mpc,
+    "direct_mppi": _build_direct_mppi,
+    "direct_ipc": _build_direct_ipc,
 }
 
 TRAJECTORY_TRACKING_MODES = frozenset(DEFAULT_TRACKER_BUILDERS.keys())
@@ -516,6 +855,8 @@ class TrackerBuilder:
         obstacle_map=None,
         stop_profile_fn=None,
         registry: Optional[Mapping[str, BuilderFn]] = None,
+        velocity_fn=None,
+        angular_velocity_fn=None,
     ):
         self._tf = tf_client
         self._tf_fresh_fn = tf_fresh_fn
@@ -528,6 +869,8 @@ class TrackerBuilder:
         self._inertia = inertia
         self._obstacle_map = obstacle_map
         self._stop_profile_fn = stop_profile_fn
+        self._velocity_fn = velocity_fn
+        self._angular_velocity_fn = angular_velocity_fn
         self._obstacle_tracker = None
         self._registry: Dict[str, BuilderFn] = dict(
             DEFAULT_TRACKER_BUILDERS if registry is None else registry
@@ -573,6 +916,8 @@ class TrackerBuilder:
             inertia=self._inertia,
             pose_fn=None if self._tf is None else self._tf.get_pose,
             tf_fresh_fn=self._tf_fresh_fn,
+            velocity_fn=self._velocity_fn,
+            angular_velocity_fn=self._angular_velocity_fn,
             stop_profile_fn=self._stop_profile_fn,
             logger=self._log,
             register_obstacle_tracker=self._set_obstacle_tracker,
@@ -628,6 +973,12 @@ class TrackerBuilder:
         gcopter_options=None,
         gusto_options=None,
         ct_scvx_options=None,
+        corridor_qp_options=None,
+        astrobee_qp_options=None,
+        dynus_options=None,
+        dial_mpc_options=None,
+        mppi_options=None,
+        ipc_options=None,
         reference_route=None,
         attitude_mode=None,
         look_at_target_fn=None,
@@ -688,6 +1039,18 @@ class TrackerBuilder:
             options = dict(gusto_options or {})
         elif mode == "replan_ct_scvx":
             options = dict(ct_scvx_options or {})
+        elif mode == "replan_corridor_qp":
+            options = dict(corridor_qp_options or {})
+        elif mode == "replan_astrobee_qp":
+            options = dict(astrobee_qp_options or {})
+        elif mode == "replan_dynus":
+            options = dict(dynus_options or {})
+        elif mode == "direct_dial_mpc":
+            options = dict(dial_mpc_options or {})
+        elif mode == "direct_mppi":
+            options = dict(mppi_options or {})
+        elif mode == "direct_ipc":
+            options = dict(ipc_options or {})
         else:
             options = {}
         return self.build_from_context(mode, ctx, options)

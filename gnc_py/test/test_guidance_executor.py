@@ -4,7 +4,7 @@ import pytest
 
 from sobits_intball2_gnc.control.utils.quat_math import geodesic_angle
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import (
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )
 from sobits_intball2_gnc.guidance.utils.attitude_reference import (
@@ -1644,19 +1644,19 @@ class _Recorder:
         self.published.append(value)
 
 
-def test_run_trajectory_publishes_the_rrt_star_tracking_point_and_path():
+def test_run_trajectory_publishes_the_local_plan_path_and_tracking_point():
     goal = [0.55, 0.0, 0.0]
     path_pub, point_pub = _Recorder(), _Recorder()
     executor = _make_executor(
         FakeTf(goal, [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
         FakeCheckpointPublisher(), *_make_clock(dt_per_spin=0.05), FakeLogger(),
         target_speed=1.0, align_pos_tolerance_m=0.05, align_pos_settle_time=0.2,
-        align_pos_timeout=5.0, rrt_star_path_publisher=path_pub,
-        rrt_star_tracking_point_publisher=point_pub,
+        align_pos_timeout=5.0, local_plan_path_publisher=path_pub,
+        tracking_point_publisher=point_pub,
     )
     tracker = _UntimedTracker(goal)
     tracker.path = np.array([[0.0, 0.0, 0.0], goal])
-    executor._publish_rrt_star_path(tracker)
+    executor._publish_local_plan_path(tracker)
     status = executor._run_trajectory(tracker, goal, feedback_cb=lambda *a: None,
                                       is_cancel_requested=lambda: False)
     assert status == STATUS_SUCCESS
@@ -1820,3 +1820,33 @@ def test_execute_look_at_pre_align_rotates_toward_target_before_departure():
         [0.0, 0.0, 1.0],
         atol=1e-3,
     )
+
+
+@pytest.mark.parametrize("df_mode", ["direct_dial_mpc", "direct_mppi", "direct_ipc"])
+def test_execute_rejects_look_at_for_direct_force_modes_before_pre_align(df_mode):
+    sp = FakeSetpointPublisher()
+    cp = FakeCheckpointPublisher()
+    logger = FakeLogger()
+    executor = _make_executor(
+        FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+        sp,
+        cp,
+        *_make_clock(dt_per_spin=0.05),
+        logger,
+    )
+    pre_align_called = []
+    executor._pre_align_look_at = lambda *a, **kw: pre_align_called.append(True)
+    status = executor.execute(
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        attitude_mode="look_at",
+        look_at_target_position=[0.0, 2.0, 0.0],
+        pre_align=True,
+        trajectory_tracking_mode=df_mode,
+    )
+    assert status == STATUS_PLANNING_FAILED
+    assert not pre_align_called
+    assert len(sp.calls) == 0
+    assert len(cp.published) == 0

@@ -34,11 +34,10 @@ setup(
             'location_setting = sobits_intball2_gnc.navigation.location_setting:main',
             'octomap_marker_publisher = '
             'sobits_intball2_gnc.navigation.octomap_marker_publisher:main',
-            # Control-system orchestrator (the single control node).
-            'control = sobits_intball2_gnc.control.control:main',
-            # JAXA-controller baseline (exclusive with control; control_jaxa.launch.py).
-            'jaxa_control = sobits_intball2_gnc.control.jaxa_control:main',
+            # Unified JAXA C++ controller node (control.launch.py).
+            'jaxa_control = sobits_intball2_gnc.control.control:main',
             # ROS wrapper manual tests and move commands.
+            'direct_force_subscriber = sobits_intball2_gnc.control.ros.direct_force_subscriber:main',
             'fan_duty_publisher = sobits_intball2_gnc.control.ros.fan_duty_publisher:main',
             'imu_subscriber = sobits_intball2_gnc.control.ros.imu_subscriber:main',
             'set_operation_type_client = '

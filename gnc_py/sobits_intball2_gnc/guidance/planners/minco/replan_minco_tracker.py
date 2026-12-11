@@ -76,7 +76,7 @@ import threading
 import numpy as np
 
 from sobits_intball2_gnc.control.utils.quat_math import quat_conj, quat_log, quat_mul
-from sobits_intball2_gnc.guidance.constraints.wrench_evaluation import (
+from sobits_intball2_gnc.guidance.evaluation.wrench_evaluation import (
     evaluate_trajectory_6dof_wrench_usage,
 )
 from sobits_intball2_gnc.guidance.planners.minco.minco_local_planner import MincoLocalPlanner

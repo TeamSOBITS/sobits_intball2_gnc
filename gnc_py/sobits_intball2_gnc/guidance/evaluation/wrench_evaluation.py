@@ -18,7 +18,7 @@ from sobits_intball2_gnc.control.utils.quat_math import (
     rotvec_rates_to_body_rates,
     unwrap_rotvec,
 )
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_usage
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_usage
 
 
 def _normalize_quats(quats):

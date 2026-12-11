@@ -8,7 +8,7 @@ marker is one box keyed by ``(ns, id)``: ``pose.position`` is its center,
 ``scale`` its full size (orientation is ignored). ``ADD``/``MODIFY`` set a box,
 ``DELETE`` drops one, ``DELETEALL`` drops all. The topic is the single entry
 point for obstacles not in the static map, so a perception source can later
-publish the same message instead of ``test/manual/virtual_obstacle.py``.
+publish the same message directly.
 
 Each marker's ``frame_id`` is validated against the expected reference frame,
 like ``control/ros/pose_array_subscriber.py``. Named after its message type,

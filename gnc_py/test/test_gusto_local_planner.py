@@ -6,14 +6,14 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_envelope_halfspaces
-from sobits_intball2_gnc.guidance.planners.gusto.gusto_local_planner import (
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_envelope_halfspaces
+from sobits_intball2_gnc.guidance.planners.scp_gusto.gusto_local_planner import (
     GustoConfig,
     GustoLocalPlanner,
     GustoPlanError,
     _attitude_reference,
 )
-from sobits_intball2_gnc.guidance.planners.gusto.gusto_trajectory import GustoTrajectory
+from sobits_intball2_gnc.guidance.planners.scp_gusto.gusto_trajectory import GustoTrajectory
 from sobits_intball2_gnc.guidance.search.reference_route import densify
 
 
@@ -235,7 +235,7 @@ def test_envelope_world_matches_benchmark_yaw_ref_expectations():
 
 def test_missing_osqp_raises_gusto_plan_error(monkeypatch):
     cpp = _require_gusto_cpp()
-    import sobits_intball2_gnc.guidance.planners.gusto.gusto_local_planner as glp
+    import sobits_intball2_gnc.guidance.planners.scp_gusto.gusto_local_planner as glp
 
     bounds = ([-0.5, -1.5, -1.0], [2.5, 1.5, 1.0])
     grid = cpp.OccupancyGrid(0.05, 0.2)

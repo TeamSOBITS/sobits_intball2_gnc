@@ -5,14 +5,14 @@ import pytest
 from scipy.spatial import cKDTree
 
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_envelope_halfspaces
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_envelope_halfspaces
 from sobits_intball2_gnc.guidance.planners.ct_scvx.ct_scvx_local_planner import (
     CtScvxConfig,
     CtScvxLocalPlanner,
     CtScvxPlanError,
     _sample_hermite_plan,
 )
-from sobits_intball2_gnc.guidance.planners.gusto.gusto_trajectory import GustoTrajectory
+from sobits_intball2_gnc.guidance.planners.scp_gusto.gusto_trajectory import GustoTrajectory
 from sobits_intball2_gnc.guidance.search.reference_route import densify
 
 

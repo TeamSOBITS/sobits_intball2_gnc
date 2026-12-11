@@ -1,24 +1,13 @@
-"""Launch the IntBall2 control node (control_node) with its ROS2 parameter file.
+"""Launch the unified IntBall2 control node (``jaxa_control_node``).
 
-Loads ``config/gnc_params.yaml`` (installed to the package share directory) into
-the ``control`` orchestrator node so TF-corrected IMU hover runs with the tuned
-gains. Override the parameter file with ``params_file:=<path>`` to try a
-different tuning without editing the installed file.
-
-Runs with Navigation OFF: self-position comes from the TF tree, so nothing here
-needs the JAXA navigation stack.
-
-``use_sim_time`` is enabled (2026-08-19): the simulator's ``/clock`` is now
-bridged from ROS1 (see ``/root/bridge/bridge_topics.yaml``), so this node's ROS
-clock tracks simulation time. Previously it did not, and the control loop used
-``time.monotonic()`` (wall-clock) for its own timing while comparing against
-TF stamps (sim time) -- under CPU load, Gazebo's real-time factor drops below
-1 and the two clocks desync, which was traced to a control-loop tracking
-failure (see docs/archive/achieved/2026-08-19_recording_cpu_load_control_degradation.md). Aligning this
-node to sim time removes that mismatch.
+Starts the single C++ JAXA-controller-backed control node:
 
     ros2 launch sobits_intball2_gnc control.launch.py
     ros2 launch sobits_intball2_gnc control.launch.py params_file:=/abs/path.yaml
+
+``gnc_params.yaml`` supplies the TF frames, timeouts and velocity-filter alpha;
+``jaxa_control.yaml`` supplies the JAXA controller gains. JAXA's fsm allocates
+the wrench, so JAXA ctl_only must stay in STAND_BY (Navigation OFF).
 """
 import os
 
@@ -30,27 +19,29 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description() -> LaunchDescription:
-    default_params = os.path.join(
-        get_package_share_directory("sobits_intball2_gnc"),
-        "config",
-        "gnc_params.yaml",
+    config_dir = os.path.join(
+        get_package_share_directory("sobits_intball2_gnc"), "config"
     )
-
     params_file_arg = DeclareLaunchArgument(
         "params_file",
-        default_value=default_params,
+        default_value=os.path.join(config_dir, "gnc_params.yaml"),
         description="Path to the ROS2 parameter file for the control node.",
     )
-
-    control_node = Node(
+    jaxa_params_file_arg = DeclareLaunchArgument(
+        "jaxa_params_file",
+        default_value=os.path.join(config_dir, "jaxa_control.yaml"),
+        description="JAXA controller parameters (copied from JAXA ctl_only/ctl.yaml).",
+    )
+    node = Node(
         package="sobits_intball2_gnc",
-        executable="control",
-        # Must match the node name in code so the params file's `/**` (or a
-        # named block) is applied to it.
-        name="control_node",
-        parameters=[LaunchConfiguration("params_file"), {"use_sim_time": True}],
+        executable="jaxa_control",
+        name="jaxa_control_node",
+        parameters=[
+            LaunchConfiguration("params_file"),
+            LaunchConfiguration("jaxa_params_file"),
+            {"use_sim_time": True},
+        ],
         output="screen",
         emulate_tty=True,
     )
-
-    return LaunchDescription([params_file_arg, control_node])
+    return LaunchDescription([params_file_arg, jaxa_params_file_arg, node])

@@ -5,7 +5,7 @@ from scipy.spatial.transform import Rotation
 
 from sobits_intball2_gnc.control.utils.quat_math import geodesic_angle, quat_rotate
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import (
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )
 from sobits_intball2_gnc.guidance.utils.attitude_reference import (

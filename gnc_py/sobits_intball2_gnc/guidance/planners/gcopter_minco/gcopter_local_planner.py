@@ -10,7 +10,7 @@ from scipy.linalg import lu_factor, lu_solve
 from scipy.spatial import cKDTree
 import sobits_intball2_gnc_cpp as _cpp
 
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_usage
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_usage
 from sobits_intball2_gnc.guidance.planners.common.local_guide import (
     LocalGuide,
     LocalGuideConfig,
@@ -18,8 +18,9 @@ from sobits_intball2_gnc.guidance.planners.common.local_guide import (
 from sobits_intball2_gnc.guidance.planners.common.local_plan import (
     LocalPlan,
     LocalPlanError,
+    corridor_segments_to_halfspaces,
 )
-from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_trajectory import GcopterTrajectory
+from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_trajectory import GcopterTrajectory
 
 
 class GcopterPlanError(LocalPlanError):
@@ -398,6 +399,7 @@ class GcopterLocalPlanner:
             reused=mode in ("reuse", "hold"),
             replan_failure=mode == "fallback",
             info=info,
+            sfc_halfspaces=getattr(active, "sfc_halfspaces", None),
         )
 
     def plan(
@@ -673,6 +675,7 @@ class GcopterLocalPlanner:
                 reused=False,
                 replan_failure=False,
                 info=info,
+                sfc_halfspaces=corridor_segments_to_halfspaces(corridors),
             )
         except (RuntimeError, np.linalg.LinAlgError) as exc:
             tail_fb, _ = self._guide.reuse_tail(

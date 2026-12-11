@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared interfaces and utilities for track-A local replanning planners."""
+"""Shared interfaces and utilities for local replanning planners."""
 
 from sobits_intball2_gnc.guidance.planners.common.local_guide import (
     LocalGuide,
@@ -10,9 +10,6 @@ from sobits_intball2_gnc.guidance.planners.common.local_plan import (
     LocalPlan,
     LocalPlanError,
 )
-from sobits_intball2_gnc.guidance.planners.common.replan_trajectory_tracker import (
-    ReplanTrajectoryTracker,
-)
 
 __all__ = [
     "LocalGuide",
@@ -20,5 +17,4 @@ __all__ = [
     "LocalPlan",
     "LocalPlanError",
     "PolylineRoute",
-    "ReplanTrajectoryTracker",
 ]

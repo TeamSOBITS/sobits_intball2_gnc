@@ -6,7 +6,7 @@ rotation-vector offset from a reference orientation ``q0``, see
 :func:`sobits_intball2_gnc.control.utils.quat_math.quat_log`/``quat_exp``)
 through ``toppra`` (Pham & Pham, arXiv:1707.07239) and time-parameterizes it
 subject to the vehicle's actual combined force+torque actuation envelope
-(:mod:`~sobits_intball2_gnc.guidance.constraints.actuation_envelope`, see below),
+(:mod:`~sobits_intball2_gnc.common.dynamics.wrench_envelope`, see below),
 plus per-axis velocity limits -- see
 ``docs/archive/achieved/2026-08-28_constrained_trajectory_generation_research.md`` for the
 design rationale and the open questions this implementation resolves:
@@ -25,7 +25,7 @@ design rationale and the open questions this implementation resolves:
   WrenchEnvelopeConstraint` wired to ``inv_dyn(q, qd, qdd) = M @ qdd``
   (``M = diag(mass, mass, mass, inertia, inertia, inertia)``) plus the exact
   half-space representation of that achievable region
-  (:func:`~sobits_intball2_gnc.guidance.constraints.actuation_envelope.
+  (:func:`~sobits_intball2_gnc.common.dynamics.wrench_envelope.
   wrench_envelope_halfspaces`) replaces the old
   ``JointAccelerationConstraint`` box. ``WrenchEnvelopeConstraint`` (not
   plain ``toppra.constraint.SecondOrderConstraint``) because the envelope is
@@ -139,7 +139,7 @@ class ToppraTrajectory:
         inertia: vehicle inertia, isotropic [kg*m^2]
             (``trajectory_controller.inertia``).
         wrench_envelope: ``(F, g)`` half-space representation (see
-            :func:`~sobits_intball2_gnc.guidance.constraints.actuation_envelope.
+            :func:`~sobits_intball2_gnc.common.dynamics.wrench_envelope.
             wrench_envelope_halfspaces`) of the vehicle's actual achievable
             combined force+torque region, i.e. ``{[F;T] : F @ [F;T] <= g}``
             -- computed once from the real fan geometry/``fj_max``, static

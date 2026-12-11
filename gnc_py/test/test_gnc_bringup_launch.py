@@ -1,4 +1,4 @@
-"""gnc_bringup.launch.py picks the control launch file from ``controller``."""
+"""gnc_bringup.launch.py launches the unified ``jaxa_control_node`` via ``control.launch.py``."""
 import importlib.util
 import os
 
@@ -7,6 +7,7 @@ from launch import LaunchContext
 from launch.actions import IncludeLaunchDescription
 
 LAUNCH = os.path.join(os.path.dirname(__file__), "..", "launch", "gnc_bringup.launch.py")
+PKG_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
 def load():
@@ -27,18 +28,31 @@ def included_file(module, controller):
     return os.path.basename(source.location)
 
 
-def test_default_controller_is_jaxa():
-    desc = load().generate_launch_description()
+def test_default_controller_is_jaxa(monkeypatch, tmp_path):
+    mod = load()
+    fake_urdf_dir = tmp_path / "urdf"
+    fake_urdf_dir.mkdir()
+    (fake_urdf_dir / "iss.urdf").write_text("<robot name='iss'/>", encoding="utf-8")
+    (fake_urdf_dir / "ib2.urdf").write_text("<robot name='ib2'/>", encoding="utf-8")
+
+    def fake_share(pkg):
+        if pkg == "intball2_programs":
+            return str(tmp_path)
+        if pkg == "sobits_intball2_gnc":
+            return PKG_ROOT
+        raise KeyError(pkg)
+
+    monkeypatch.setattr(mod, "get_package_share_directory", fake_share)
+    desc = mod.generate_launch_description()
     arg = next(a for a in desc.entities if getattr(a, "name", None) == "controller")
     assert arg.default_value[0].text == "jaxa"
 
 
-@pytest.mark.parametrize("controller,launch_file", [
-    ("jaxa", "control_jaxa.launch.py"), ("sobits", "control.launch.py")])
-def test_controller_selects_launch_file(controller, launch_file):
-    assert included_file(load(), controller) == launch_file
+def test_controller_selects_jaxa_launch_file():
+    assert included_file(load(), "jaxa") == "control.launch.py"
 
 
-def test_unknown_controller_is_an_error():
+@pytest.mark.parametrize("controller", ["sobits", "bogus"])
+def test_unknown_or_retired_controller_is_an_error(controller):
     with pytest.raises(ValueError):
-        included_file(load(), "bogus")
+        included_file(load(), controller)

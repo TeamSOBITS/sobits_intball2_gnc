@@ -21,6 +21,7 @@ skipped rather than replayed.
   (``fallback_events``); a failed replan with nothing left to follow sets
   ``failed`` and the executor ends the goal.
 """
+import inspect
 import threading
 import time
 
@@ -87,12 +88,20 @@ class ReplanTrajectoryTracker:
         self.last_replan_lag_seconds = None
         self.last_replan_source = None
         self.plans = []
+        self._sfc_version = 0
+        self._planner_accepts_t_now = self._detect_t_now_support(planner)
 
         t0 = time.perf_counter()
-        self._active = self._solve(p0_arr, _ZERO3.copy(), None, 0.0)
+        self._active = self._solve(p0_arr, _ZERO3.copy(), None, 0.0, t_now=0.0)
         self.last_replan_solve_seconds = time.perf_counter() - t0
         self.plans.append(self._active.info)
-        self._q = self._facing(self._active.trajectory.sample(0.0)[1], p0_arr, rate_limited=False)
+        if getattr(self._active, "sfc_halfspaces", None):
+            self._sfc_version = 1
+        q_init = self._sample_active_quat(0.0)
+        if q_init is not None:
+            self._q = q_init
+        else:
+            self._q = self._facing(self._active.trajectory.sample(0.0)[1], p0_arr, rate_limited=False)
 
     @property
     def total_duration(self):
@@ -113,18 +122,62 @@ class ReplanTrajectoryTracker:
         times = np.append(np.arange(0.0, traj.duration, _PATH_PREVIEW_DT), traj.duration)
         return traj.sample_many(times)[0]
 
+    @property
+    def local_speed_samples(self):
+        """``[(pos, speed), ...]`` samples of the active trajectory for RViz speed coloring."""
+        traj = self._active.trajectory
+        times = np.append(np.arange(0.0, traj.duration, _PATH_PREVIEW_DT), traj.duration)
+        positions, velocities, _accels = traj.sample_many(times)
+        speeds = np.linalg.norm(velocities, axis=1)
+        return [(p.tolist(), float(s)) for p, s in zip(positions, speeds)]
+
+    @property
+    def sfc_halfspaces(self):
+        """Safe Flight Corridor ``[(A, b), ...]`` of the active plan, if any."""
+        return getattr(self._active, "sfc_halfspaces", None)
+
+    @property
+    def sfc_version(self) -> int:
+        """Monotonic counter incremented only when a new plan updates the SFC."""
+        return int(self._sfc_version)
+
     def set_obstacle_grid(self, grid):
         # Depth mode integrates into one grid in place; the planner reads it each solve.
         self._planner.grid = grid
 
-    def _solve(self, p, v, active, t_active):
+    @staticmethod
+    def _detect_t_now_support(planner):
+        try:
+            sig = inspect.signature(planner.plan)
+        except (TypeError, ValueError):
+            return False
+        return (
+            "t_now" in sig.parameters
+            or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+        )
+
+    def _sample_active_quat(self, tau):
+        fn = getattr(self._active, "sample_quat", None)
+        if fn is None:
+            fn = getattr(self._active.trajectory, "sample_quat", None)
+        if callable(fn):
+            q = fn(tau)
+            if q is not None:
+                return np.asarray(q, dtype=float)
+        return None
+
+    def _solve(self, p, v, active, t_active, t_now=None):
         static = self._map.static_points
         depth = np.asarray(self._map.depth_occupied_cells(), dtype=float).reshape(-1, 3)
+        if self._planner_accepts_t_now:
+            return self._planner.plan(
+                p, v, static, depth, active=active, t_active=t_active, t_now=t_now
+            )
         return self._planner.plan(p, v, static, depth, active=active, t_active=t_active)
 
-    def _solve_in_background(self, p, v, active, t_active):
+    def _solve_in_background(self, p, v, active, t_active, t_now):
         try:
-            self._pending_result = self._solve(p, v, active, t_active)
+            self._pending_result = self._solve(p, v, active, t_active, t_now=t_now)
         except LocalPlanError as error:
             self._pending_result = error
 
@@ -134,7 +187,7 @@ class ReplanTrajectoryTracker:
         if not self._async:
             t0 = time.perf_counter()
             try:
-                result = self._solve(p, v, self._active, t_active)
+                result = self._solve(p, v, self._active, t_active, t_now=t)
             except LocalPlanError as error:
                 result = error
             self._adopt(result, t, 0.0, "sync", time.perf_counter() - t0)
@@ -144,7 +197,7 @@ class ReplanTrajectoryTracker:
         self._pending_result = None
         self._pending_thread = threading.Thread(
             target=self._solve_in_background,
-            args=(np.asarray(p, dtype=float), v, self._active, t_active), daemon=True)
+            args=(np.asarray(p, dtype=float), v, self._active, t_active, t), daemon=True)
         self._pending_thread.start()
 
     def _adopt(self, result, start_t, lag, source, wall_s=None):
@@ -161,6 +214,8 @@ class ReplanTrajectoryTracker:
             return
         self._active = result
         self._t_active = start_t
+        if getattr(result, "sfc_halfspaces", None):
+            self._sfc_version += 1
         self.last_replan_occurred = True
         self.last_replan_solve_seconds = result.info.get("solve_s", wall_s)
         self.last_replan_lag_seconds = lag
@@ -219,6 +274,10 @@ class ReplanTrajectoryTracker:
             v_ref, a_ref = _ZERO3.copy(), _ZERO3.copy()
             if self._active.reaches_goal and self._goal_reached_t is None:
                 self._goal_reached_t = t
-        self._q = self._facing(v_ref, p_ref, rate_limited=True, dt=dt)
+        q_plan = self._sample_active_quat(tau)
+        if q_plan is not None:
+            self._q = q_plan
+        else:
+            self._q = self._facing(v_ref, p_ref, rate_limited=True, dt=dt)
         self._p_hold = np.asarray(p_ref, dtype=float)
         return self._p_hold.copy(), np.asarray(v_ref, dtype=float), np.asarray(a_ref, dtype=float), self._q.copy()

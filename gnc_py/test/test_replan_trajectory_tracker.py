@@ -9,7 +9,7 @@ from sobits_intball2_gnc.guidance.executor.tracker_builder import (
     TrackerBuilder,
     TrajectoryBuildError,
 )
-from sobits_intball2_gnc.guidance.planners.common import replan_trajectory_tracker as rt
+from sobits_intball2_gnc.guidance.trajectory_tracking import replan_trajectory_tracker as rt
 from sobits_intball2_gnc.guidance.planners.common.local_plan import LocalPlanError
 
 GOAL = np.array([2.0, 0.0, 0.0])
@@ -224,7 +224,7 @@ def _ctx(**kw):
     return PlanningContext(**base)
 
 
-@pytest.mark.parametrize("mode", ["replan_gcopter", "replan_gusto", "replan_ct_scvx"])
+@pytest.mark.parametrize("mode", ["replan_gcopter", "replan_gusto", "replan_ct_scvx", "replan_corridor_qp", "replan_astrobee_qp"])
 @pytest.mark.parametrize("kw, msg", [
     ({"attitude_mode": "fixed"}, "face_travel"),
     ({"attitude_mode": "look_at"}, "face_travel"),
@@ -236,3 +236,35 @@ def test_builder_rejects_unsupported_conditions(mode, kw, msg):
     builder = TrackerBuilder(None, None, None, 0.15, 0.05, 0.3, None, 3.2, 0.0136)
     with pytest.raises(TrajectoryBuildError, match=msg):
         builder.build_from_context(mode, _ctx(**kw), {})
+
+
+def test_sample_quat_and_t_now_hooks_when_supported():
+    q_custom = np.array([0.0, 0.0, np.sin(np.pi / 4.0), np.cos(np.pi / 4.0)])
+    t_now_calls = []
+
+    class QuatPlanner(FakePlanner):
+        def plan(self, p0, v0, static_points, depth_points, active=None, t_active=0.0, t_now=None):
+            t_now_calls.append(t_now)
+            plan = super().plan(p0, v0, static_points, depth_points, active=active, t_active=t_active)
+            plan.sample_quat = lambda _tau: q_custom.copy()
+            return plan
+
+    planner, pose = QuatPlanner(), Pose([0.0, 0.0, 0.0])
+    tracker = make_tracker(planner, pose)
+    _, _, _, q0 = tracker.sample(0.0)
+    assert np.allclose(q0, q_custom)
+    _, _, _, q1 = tracker.sample(1.0)
+    assert np.allclose(q1, q_custom)
+    assert t_now_calls == [0.0, 1.0]
+
+
+@pytest.mark.parametrize("kw, msg", [
+    ({"attitude_mode": "fixed"}, "face_travel"),
+    ({"reference_route": None}, "global_planner=astar"),
+    ({"obstacle_map": SimpleNamespace(uses_depth=False)}, "obstacle_source=depth"),
+    ({"obstacle_map": None}, "obstacle_source=depth"),
+])
+def test_builder_rejects_unsupported_conditions_dynus(kw, msg):
+    builder = TrackerBuilder(None, None, None, 0.15, 0.05, 0.3, None, 3.2, 0.0136)
+    with pytest.raises(TrajectoryBuildError, match=msg):
+        builder.build_from_context("replan_dynus", _ctx(**kw), {})

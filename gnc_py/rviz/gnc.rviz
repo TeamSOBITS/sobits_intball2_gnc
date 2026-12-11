@@ -289,7 +289,7 @@ Visualization Manager:
         speed_path: true
       Topic:
         Depth: 5
-        Durability Policy: Volatile
+        Durability Policy: Transient Local
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
@@ -318,7 +318,7 @@ Visualization Manager:
       Length: 0.30000001192092896
       Line Style: Billboards
       Line Width: 0.029999999329447746
-      Name: "Guidance: RRT* local path"
+      Name: "Guidance: local plan path"
       Offset:
         X: 0
         Y: 0
@@ -334,11 +334,11 @@ Visualization Manager:
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /gnc/rrt_star_local_path
+        Value: /gnc/local_plan_path
       Value: true
     - Class: rviz_default_plugins/Marker
       Enabled: true
-      Name: "Guidance: RRT* tracking point"
+      Name: "Guidance: tracking point"
       Namespaces:
         point: true
       Topic:
@@ -347,7 +347,52 @@ Visualization Manager:
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /gnc/rrt_star_tracking_point
+        Value: /gnc/tracking_point
+      Value: true
+    - Alpha: 0.85
+      Arrow Width: 0.03
+      Class: rviz_default_plugins/Wrench
+      Enabled: true
+      Force Arrow Scale: 5
+      Force Color: 255; 140; 0
+      History Length: 1
+      Name: "Guidance: direct force command"
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        Filter size: 10
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /gnc/direct_force_cmd
+      Torque Arrow Scale: 1
+      Torque Color: 255; 255; 0
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: "Guidance: SFC corridor"
+      Namespaces:
+        sfc_edges: true
+        sfc_faces: false
+      Topic:
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /gnc/sfc_markers
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: "Guidance: look-at FOV & LOS"
+      Namespaces:
+        look_at_frustum: true
+        look_at_los: true
+        look_at_target: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /gnc/look_at_markers
       Value: true
     - Alpha: 1
       Buffer Length: 1
@@ -376,6 +421,29 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /gnc/global_corridor_astar
+      Value: true
+    - Class: rviz_2d_overlay_plugins/TextOverlay
+      Enabled: true
+      Name: "Guidance: method and speed"
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /gnc/guidance_method_label
+      Value: true
+    - Class: rviz_default_plugins/Marker
+      Enabled: false
+      Name: "Control: active mode status"
+      Namespaces:
+        control_status: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        Filter size: 10
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /gnc/control_status_marker
       Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
@@ -415,19 +483,33 @@ Visualization Manager:
         Value: /octomap_marker
       Value: false
     - Class: rviz_default_plugins/MarkerArray
-      Enabled: false
+      Enabled: true
       Name: "Obstacles: spawn_model markers"
       Namespaces:
         {}
       Topic:
         Depth: 5
-        Durability Policy: Volatile
+        Durability Policy: Transient Local
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /spawned_model_markers
-      Value: false
+      Value: true
     - Class: rviz_default_plugins/Image
       Enabled: true
+      Max Value: 1
+      Median window: 5
+      Min Value: 0
+      Name: "Main camera: image"
+      Normalize Range: true
+      Topic:
+        Depth: 1
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /camera_main/image_raw
+      Value: true
+    - Class: rviz_default_plugins/Image
+      Enabled: false
       Max Value: 1
       Median window: 5
       Min Value: 0
@@ -437,9 +519,9 @@ Visualization Manager:
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
-        Reliability Policy: Reliable
+        Reliability Policy: Best Effort
         Value: /virtual_camera/main/depth
-      Value: true
+      Value: false
     - Alpha: 1
       Autocompute Intensity Bounds: false
       Autocompute Value Bounds:

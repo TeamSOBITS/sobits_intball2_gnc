@@ -22,7 +22,7 @@ from sobits_intball2_gnc.guidance.planners.common.local_plan import (
     LocalPlan,
     LocalPlanError,
 )
-from sobits_intball2_gnc.guidance.planners.gusto.gusto_trajectory import GustoTrajectory
+from sobits_intball2_gnc.guidance.planners.scp_gusto.gusto_trajectory import GustoTrajectory
 
 
 class GustoPlanError(LocalPlanError):

@@ -1,7 +1,7 @@
 """Unit tests for the test-only MINCO candidate selection policy."""
 import numpy as np
 
-from global_minco_candidate_selector import densify_polyline, select_first_safe
+from helpers.global_minco_candidate_selector import densify_polyline, select_first_safe
 
 
 class _Grid:

@@ -5,8 +5,8 @@ import pytest
 from scipy.spatial import cKDTree
 
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_envelope_halfspaces
-from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_trajectory import GcopterTrajectory
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_envelope_halfspaces
+from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_trajectory import GcopterTrajectory
 from sobits_intball2_gnc.guidance.search.reference_route import densify
 
 
@@ -96,7 +96,7 @@ def _make_wrench_envelope():
 
 
 def _make_planner(cpp, route_pts, bounds, grid):
-    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
         GcopterLocalPlanner,
     )
 
@@ -213,7 +213,7 @@ def _face_travel_wrench6_loop(mass, inertia, vel, acc, jrk, v_eps=0.05):
 def test_face_travel_wrench6_matches_per_sample_reference():
     from types import SimpleNamespace
 
-    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
         GcopterLocalPlanner,
     )
 
@@ -231,7 +231,7 @@ def test_face_travel_wrench6_matches_per_sample_reference():
 
 def test_sample_times_rejects_invalid_and_oversized_duration():
     _require_gcopter_cpp()
-    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
         _MAX_SAMPLE_STEPS,
         GcopterPlanError,
         _sample_times,
@@ -264,7 +264,7 @@ def test_sample_times_rejects_invalid_and_oversized_duration():
 
 def test_time_stretch_aborts_on_worsening_violation(monkeypatch):
     cpp = _require_gcopter_cpp()
-    from sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner import (
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
         GcopterConfig,
         GcopterLocalPlanner,
         GcopterPlanError,
@@ -313,7 +313,7 @@ def test_time_stretch_aborts_on_worsening_violation(monkeypatch):
 
 def test_time_stretch_aborts_when_exceeding_t_max_s(monkeypatch):
     cpp = _require_gcopter_cpp()
-    import sobits_intball2_gnc.guidance.planners.gcopter.gcopter_local_planner as glp
+    import sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner as glp
 
     bounds = ([-0.5, -1.5, -1.0], [2.5, 1.5, 1.0])
     grid = cpp.OccupancyGrid(0.05, 0.2)

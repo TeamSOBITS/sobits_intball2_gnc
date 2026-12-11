@@ -10,7 +10,7 @@ executor.tracker_builder.TrackerBuilder`) -> a sim-clock-paced publish loop onto
 ``test/manual/send_curve_via_naventry_to_*_facing_direction.py`` scripts have
 so far done ad hoc per-script.
 
-Like :class:`~sobits_intball2_gnc.control.utils.hover_controller.HoverController`,
+Like :class:`~sobits_intball2_gnc.control.utils.tracking_controller.JaxaTrackingController`,
 this class does not subclass ``Node`` or import ``rclpy``: it is driven by
 already-constructed ROS I/O wrappers (``tf_client``, ``setpoint_publisher``,
 ``checkpoint_publisher``) and two injected callables (``clock_seconds_fn``,
@@ -85,6 +85,36 @@ DEFAULT_CAMERA_FORWARD_AXIS = {
 }
 
 
+
+DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S = 0.30
+DIRECT_FORCE_MODES = frozenset({"direct_dial_mpc", "direct_mppi", "direct_ipc"})
+_NS_PER_SEC = 1_000_000_000
+
+
+class _ClockStamp:
+    """Lightweight ROS-free ``Time``-like stamp ``(sec, nanosec)`` fallback."""
+
+    __slots__ = ("sec", "nanosec")
+
+    def __init__(self, sec: int, nanosec: int) -> None:
+        self.sec = int(sec)
+        self.nanosec = int(nanosec)
+
+
+def _is_nonzero_stamp(stamp) -> bool:
+    if stamp is None:
+        return False
+    ns = int(getattr(stamp, "sec", 0)) * _NS_PER_SEC + int(getattr(stamp, "nanosec", 0))
+    return ns > 0
+
+
+def _seconds_to_stamp(seconds: float):
+    ns = int(round(float(seconds) * _NS_PER_SEC))
+    if ns <= 0:
+        return None
+    return _ClockStamp(ns // _NS_PER_SEC, ns % _NS_PER_SEC)
+
+
 def _goal_position(tracker, p_target):
     """The tracker's own goal when it can move it (an obstacle over the requested one)."""
     goal = getattr(tracker, "goal_position", None)
@@ -139,8 +169,9 @@ class GuidanceExecutor:
                  align_tolerance_deg=3.0, align_timeout=60.0,
                  align_settle_time=0.5, rate=50.0,
                  camera_forward_axis=None, speed_path_publisher=None,
-                 local_speed_path_publisher=None, rrt_star_path_publisher=None,
-                 rrt_star_tracking_point_publisher=None,
+                 local_speed_path_publisher=None, local_plan_path_publisher=None,
+                 tracking_point_publisher=None, sfc_marker_publisher=None,
+                 look_at_marker_publisher=None,
                  path_preview_points=20, max_accel=None,
                  align_pos_tolerance_m=0.05, align_pos_settle_time=0.5,
                  align_pos_timeout=10.0, tf_staleness_timeout=1.0,
@@ -152,15 +183,23 @@ class GuidanceExecutor:
                  stopping_profile_kwargs=None, stopping_tolerance_pos=0.30,
                  stopping_tolerance_att=1.0, stopping_duration_goal=3.0,
                  stopping_wait_cancel=10.0, obstacle_map=None,
-                 reference_route_callback=None):
+                 reference_route_callback=None,
+                 direct_force_publisher=None,
+                 stamp_fn=None,
+                 direct_force_stale_timeout=DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S):
         self._tf = tf_client
         self._setpoint_pub = setpoint_publisher
+        self._direct_force_pub = direct_force_publisher
+        self._stamp_fn = stamp_fn
+        self._direct_force_stale_timeout = float(direct_force_stale_timeout)
         self._checkpoint_pub = checkpoint_publisher
         self._clock_seconds = clock_seconds_fn
         self._spin = spin_fn
         self._obstacle_map = obstacle_map
         self._reference_route_callback = reference_route_callback
         self._log = logger
+        # Latest adopted replan lag, read by the node for the RViz overlay.
+        self.last_replan_lag_s = None
         self._target_speed = float(target_speed)
         # Vehicle's achievable acceleration [m/s^2], e.g.
         # trajectory_controller.max_force / mass -- replan_minco's
@@ -208,10 +247,13 @@ class GuidanceExecutor:
         # docstring.
         self._speed_path_pub = speed_path_publisher
         self._local_speed_path_pub = local_speed_path_publisher
-        # Optional RViz-only views of the replan_rrt_star tracker: its waypoint path
-        # (PathPublisher, on every new path) and tracking point (PointMarkerPublisher).
-        self._rrt_star_path_pub = rrt_star_path_publisher
-        self._rrt_star_tracking_point_pub = rrt_star_tracking_point_publisher
+        # Optional RViz-only views: local plan path (PathPublisher), tracking point
+        # (PointMarkerPublisher), Safe Flight Corridor (SfcMarkerPublisher), and
+        # look-at frustum/LOS (LookAtMarkerPublisher).
+        self._local_plan_path_pub = local_plan_path_publisher
+        self._tracking_point_pub = tracking_point_publisher
+        self._sfc_marker_pub = sfc_marker_publisher
+        self._look_at_marker_pub = look_at_marker_publisher
         self._path_preview_points = int(path_preview_points)
         # Real actuator-derived budget for the static/TOPP-RA path (docs/
         # 2026-08-28_constrained_trajectory_generation_research.md,
@@ -219,7 +261,7 @@ class GuidanceExecutor:
         # "追記（2026-08-28 その2）") -- None (any of the three, or
         # max_angular_rate) makes static-mode goals abort.
         # wrench_envelope is a static (F, g) half-space pair from
-        # actuation_envelope.wrench_envelope_halfspaces -- passed straight
+        # wrench_envelope.wrench_envelope_halfspaces -- passed straight
         # through to ToppraTrajectory, not touched here.
         self._wrench_envelope = wrench_envelope
         self._mass = None if mass is None else float(mass)
@@ -244,6 +286,8 @@ class GuidanceExecutor:
             self._max_angular_rate, self._wrench_envelope,
             self._mass, self._inertia, obstacle_map=self._obstacle_map,
             stop_profile_fn=self._brake.profile_from if self._brake.available else None,
+            velocity_fn=velocity_fn,
+            angular_velocity_fn=angular_velocity_fn,
         )
         self._aligner = AttitudeAligner(
             tf_client, checkpoint_publisher, spin_fn, clock_seconds_fn, logger,
@@ -337,7 +381,25 @@ class GuidanceExecutor:
                 gusto_local_max_vel=0.15, gusto_replan_period=1.0,
                 gusto_goal_facing_hold_m=0.3, gusto_path_facing_max_rate_deg=20.0,
                 ct_scvx_local_max_vel=0.15, ct_scvx_replan_period=1.0,
-                ct_scvx_goal_facing_hold_m=0.3, ct_scvx_path_facing_max_rate_deg=20.0):
+                ct_scvx_goal_facing_hold_m=0.3, ct_scvx_path_facing_max_rate_deg=20.0,
+                corridor_qp_local_max_vel=0.15, corridor_qp_replan_period=1.0,
+                corridor_qp_goal_facing_hold_m=0.3, corridor_qp_path_facing_max_rate_deg=20.0,
+                astrobee_qp_local_max_vel=0.15, astrobee_qp_replan_period=1.0,
+                astrobee_qp_goal_facing_hold_m=0.3, astrobee_qp_path_facing_max_rate_deg=20.0,
+                dynus_local_max_vel=0.15, dynus_replan_period=1.0,
+                dynus_goal_facing_hold_m=0.3, dynus_path_facing_max_rate_deg=20.0,
+                dial_mpc_local_max_vel=0.15, dial_mpc_control_dt=0.10,
+                dial_mpc_horizon=25, dial_mpc_n_sample=256, dial_mpc_n_diffuse=3,
+                dial_mpc_goal_facing_hold_m=0.30, dial_mpc_path_facing_max_rate_deg=18.0,
+                dial_mpc_stale_timeout=DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S,
+                mppi_local_max_vel=0.15, mppi_control_dt=0.10,
+                mppi_horizon=25, mppi_n_sample=512,
+                mppi_goal_facing_hold_m=0.30, mppi_path_facing_max_rate_deg=18.0,
+                mppi_stale_timeout=DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S,
+                ipc_local_max_vel=0.15, ipc_control_dt=0.10,
+                ipc_horizon=20, ipc_mpc_dt=0.35,
+                ipc_goal_facing_hold_m=0.30, ipc_path_facing_max_rate_deg=18.0,
+                ipc_stale_timeout=DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S):
         """Run one move-to-target goal; returns a ``STATUS_*`` constant.
 
         ``rrt_star_*``: ``"replan_rrt_star"`` only (Nishishita et al., IAC 2022).
@@ -485,6 +547,12 @@ class GuidanceExecutor:
         except ValueError as exc:
             self._log.warn("[GuidanceExecutor] %s, aborting" % exc)
             return STATUS_ABORTED
+        if mode == "look_at" and trajectory_tracking_mode in DIRECT_FORCE_MODES:
+            self._log.error(
+                "[GuidanceExecutor] %s does not support attitude_mode='look_at' yet; "
+                "use 'face_travel' or 'fixed', aborting" % trajectory_tracking_mode
+            )
+            return STATUS_PLANNING_FAILED
         effective_face_travel = mode == "face_travel"
 
         forward_axis = self._camera_forward_axis.get(look_at_camera)
@@ -612,20 +680,69 @@ class GuidanceExecutor:
                     local_max_vel=ct_scvx_local_max_vel, replan_period=ct_scvx_replan_period,
                     goal_facing_hold_m=ct_scvx_goal_facing_hold_m,
                     path_facing_max_rate_deg=ct_scvx_path_facing_max_rate_deg),
+                corridor_qp_options=dict(
+                    local_max_vel=corridor_qp_local_max_vel, replan_period=corridor_qp_replan_period,
+                    goal_facing_hold_m=corridor_qp_goal_facing_hold_m,
+                    path_facing_max_rate_deg=corridor_qp_path_facing_max_rate_deg),
+                astrobee_qp_options=dict(
+                    local_max_vel=astrobee_qp_local_max_vel, replan_period=astrobee_qp_replan_period,
+                    goal_facing_hold_m=astrobee_qp_goal_facing_hold_m,
+                    path_facing_max_rate_deg=astrobee_qp_path_facing_max_rate_deg),
+                dynus_options=dict(
+                    local_max_vel=dynus_local_max_vel, replan_period=dynus_replan_period,
+                    goal_facing_hold_m=dynus_goal_facing_hold_m,
+                    path_facing_max_rate_deg=dynus_path_facing_max_rate_deg),
+                dial_mpc_options=dict(
+                    local_max_vel=dial_mpc_local_max_vel, control_dt=dial_mpc_control_dt,
+                    horizon=int(dial_mpc_horizon), n_sample=int(dial_mpc_n_sample),
+                    n_diffuse=int(dial_mpc_n_diffuse),
+                    goal_facing_hold_m=dial_mpc_goal_facing_hold_m,
+                    path_facing_max_rate_deg=dial_mpc_path_facing_max_rate_deg,
+                    stale_timeout=dial_mpc_stale_timeout),
+                mppi_options=dict(
+                    local_max_vel=mppi_local_max_vel, control_dt=mppi_control_dt,
+                    horizon=int(mppi_horizon), n_sample=int(mppi_n_sample),
+                    goal_facing_hold_m=mppi_goal_facing_hold_m,
+                    path_facing_max_rate_deg=mppi_path_facing_max_rate_deg,
+                    stale_timeout=mppi_stale_timeout),
+                ipc_options=dict(
+                    local_max_vel=ipc_local_max_vel, control_dt=ipc_control_dt,
+                    horizon=int(ipc_horizon), mpc_dt=ipc_mpc_dt,
+                    goal_facing_hold_m=ipc_goal_facing_hold_m,
+                    path_facing_max_rate_deg=ipc_path_facing_max_rate_deg,
+                    stale_timeout=ipc_stale_timeout),
             )
         except TrajectoryBuildError as exc:
             self._log.error("[GuidanceExecutor] %s, aborting" % exc)
             return STATUS_PLANNING_FAILED
 
-        if self._speed_path_pub is not None and traj is not None:
-            self._publish_speed_path_preview(traj)
-        self._publish_local_speed_path_preview(tracker)
-        self._publish_rrt_star_path(tracker)
+        try:
+            if mode != "look_at" and self._look_at_marker_pub is not None:
+                self._look_at_marker_pub.clear()
+            if self._speed_path_pub is not None and traj is not None:
+                self._publish_speed_path_preview(traj)
+            self._publish_local_speed_path_preview(tracker)
+            self._publish_local_plan_path(tracker)
+            self._publish_sfc_markers(tracker)
 
-        status = self._run_trajectory(tracker, p_target, feedback_cb, is_cancel_requested)
-        if status != STATUS_SUCCESS:
-            return status
-        p_arrival = _goal_position(tracker, p_target)
+            status = self._run_trajectory(
+                tracker,
+                p_target,
+                feedback_cb,
+                is_cancel_requested,
+                attitude_mode=mode,
+                look_at_target_fn=look_at_target_fn,
+                forward_axis=resolved_forward_axis,
+            )
+            if status != STATUS_SUCCESS:
+                return status
+            p_arrival = _goal_position(tracker, p_target)
+        finally:
+            if self._look_at_marker_pub is not None:
+                self._look_at_marker_pub.clear()
+            close_fn = getattr(tracker, "close", None)
+            if callable(close_fn):
+                close_fn()
 
         if align_at_arrival:
             return self._align_at_arrival(
@@ -820,17 +937,85 @@ class GuidanceExecutor:
             return q_target
         return compute_camera_relative_quat(q_target, main_axis, forward_axis)
 
-    def _publish_local_speed_path_preview(self, tracker):
-        local_traj = getattr(tracker, "local_trajectory", None)
-        if self._local_speed_path_pub is None or local_traj is None:
-            return
-        self._publish_speed_path_preview(local_traj, self._local_speed_path_pub)
+    @staticmethod
+    def _has_local_speed_visualization(tracker) -> bool:
+        return (
+            getattr(tracker, "local_trajectory", None) is not None
+            or getattr(tracker, "local_speed_samples", None) is not None
+            or getattr(tracker, "predicted_positions", None) is not None
+        )
 
-    def _publish_rrt_star_path(self, tracker):
-        path = getattr(tracker, "path", None)
-        if self._rrt_star_path_pub is None or path is None:
+    def _publish_local_speed_path_preview(self, tracker):
+        if self._local_speed_path_pub is None:
             return
-        self._rrt_star_path_pub.publish([(point, (0.0, 0.0, 0.0, 1.0)) for point in path])
+        local_traj = getattr(tracker, "local_trajectory", None)
+        if local_traj is not None:
+            self._publish_speed_path_preview(local_traj, self._local_speed_path_pub)
+            return
+        speed_samples = getattr(tracker, "local_speed_samples", None)
+        if speed_samples is not None:
+            if len(speed_samples) >= 2:
+                self._local_speed_path_pub.publish(speed_samples)
+            return
+        pred_pos = getattr(tracker, "predicted_positions", None)
+        if pred_pos is None:
+            return
+        pos_arr = np.asarray(pred_pos, dtype=float)
+        if pos_arr.ndim != 2 or pos_arr.shape[1] != 3 or len(pos_arr) < 2:
+            return
+        pred_spd = getattr(tracker, "predicted_speeds", None)
+        if pred_spd is not None:
+            spd_arr = np.asarray(pred_spd, dtype=float).reshape(-1)
+            if len(spd_arr) != len(pos_arr):
+                spd_arr = np.zeros(len(pos_arr), dtype=float)
+        else:
+            spd_arr = np.zeros(len(pos_arr), dtype=float)
+        self._local_speed_path_pub.publish(
+            [(pos.tolist(), float(spd)) for pos, spd in zip(pos_arr, spd_arr)]
+        )
+
+    def _publish_local_plan_path(self, tracker):
+        # Velocity-bearing local trajectories and MPC rollouts publish to
+        # /gnc/trajectory_path_speed_local instead to avoid overlapping lines.
+        if self._local_plan_path_pub is None or self._has_local_speed_visualization(tracker):
+            return
+        path = getattr(tracker, "path", None)
+        if path is None:
+            return
+        self._local_plan_path_pub.publish([(point, (0.0, 0.0, 0.0, 1.0)) for point in path])
+
+    def _publish_sfc_markers(self, tracker):
+        if self._sfc_marker_pub is None:
+            return
+        has_sfc = (
+            hasattr(type(tracker), "sfc_halfspaces")
+            or "sfc_halfspaces" in getattr(tracker, "__dict__", {})
+        )
+        if not has_sfc:
+            return
+        sfc = getattr(tracker, "sfc_halfspaces", None)
+        if not sfc:
+            self._sfc_marker_pub.clear()
+            return
+        version = getattr(tracker, "sfc_version", None)
+        self._sfc_marker_pub.publish(sfc, version=version)
+
+    def _publish_look_at_markers(self, attitude_mode, look_at_target_fn, forward_axis, pos, quat):
+        if self._look_at_marker_pub is None:
+            return
+        if attitude_mode != "look_at" or look_at_target_fn is None:
+            self._look_at_marker_pub.clear()
+            return
+        target_pos = look_at_target_fn()
+        if target_pos is None:
+            self._look_at_marker_pub.clear()
+            return
+        self._look_at_marker_pub.publish(
+            pos,
+            quat,
+            target_pos,
+            camera_forward_axis=forward_axis,
+        )
 
     def _publish_speed_path_preview(self, traj, publisher=None):
         """Publish ``traj``'s current shape to ``self._speed_path_pub``, for
@@ -848,7 +1033,17 @@ class GuidanceExecutor:
             [(p, np.linalg.norm(v)) for p, v, _a, _q in samples]
         )
 
-    def _run_trajectory(self, tracker, p_target, feedback_cb, is_cancel_requested):
+    def _run_trajectory(
+        self,
+        tracker,
+        p_target,
+        feedback_cb,
+        is_cancel_requested,
+        *,
+        attitude_mode=None,
+        look_at_target_fn=None,
+        forward_axis=None,
+    ):
         t_start = self._clock_seconds()
         # Set once, the tick the planned duration first elapses -- kept
         # independent of tracker.total_duration itself so the replanning
@@ -868,6 +1063,13 @@ class GuidanceExecutor:
         # count them, and a once-per-goal log hid every fallback after the first).
         fallback_logged = False
         fallbacks_logged = 0
+        # Inspect class/instance dict once so @property path getters (which may
+        # sample the full trajectory) are not invoked on every 50 Hz tick.
+        has_path = (
+            hasattr(type(tracker), "path")
+            or "path" in getattr(tracker, "__dict__", {})
+        )
+        look_at_cleared = False
         while True:
             if is_cancel_requested():
                 return STATUS_CANCELED
@@ -875,8 +1077,32 @@ class GuidanceExecutor:
             sample_t = min(elapsed, tracker.total_duration)
             p, v, a, q = tracker.sample(sample_t)
             omega_des, alpha_des = tracker.last_body_angular
-            self._setpoint_pub.publish(p, v, a, q, omega_des, alpha_des)
+            if getattr(tracker, "supports_direct_force", False):
+                shared_stamp = (
+                    self._stamp_fn()
+                    if self._stamp_fn is not None
+                    else _seconds_to_stamp(self._clock_seconds())
+                )
+                self._setpoint_pub.publish(
+                    p, v, a, q, omega_des, alpha_des, stamp=shared_stamp
+                )
+                f_world = getattr(tracker, "last_direct_force", None)
+                solve_age = getattr(tracker, "last_solve_age", None)
+                stale_limit = getattr(
+                    tracker, "stale_timeout_s", self._direct_force_stale_timeout
+                )
+                if (
+                    self._direct_force_pub is not None
+                    and f_world is not None
+                    and _is_nonzero_stamp(shared_stamp)
+                    and (solve_age is None or float(solve_age) <= float(stale_limit))
+                    and np.all(np.isfinite(f_world))
+                ):
+                    self._direct_force_pub.publish(f_world, stamp=shared_stamp)
+            else:
+                self._setpoint_pub.publish(p, v, a, q, omega_des, alpha_des)
             if getattr(tracker, "last_replan_occurred", False):
+                self.last_replan_lag_s = getattr(tracker, "last_replan_lag_seconds", None)
                 self._log.info(
                     "[GuidanceExecutor] replanning: re-planned trajectory at "
                     "t=%.2fs (solve=%.3fs, lag=%.3fs, source=%s, collides=%s, jump=%.3fm, wrench_use=%.2f)"
@@ -891,9 +1117,33 @@ class GuidanceExecutor:
                 if self._speed_path_pub is not None and getattr(tracker, "trajectory", None) is not None:
                     self._publish_speed_path_preview(tracker.trajectory)
                 self._publish_local_speed_path_preview(tracker)
-                self._publish_rrt_star_path(tracker)
-            if self._rrt_star_tracking_point_pub is not None and hasattr(tracker, "path"):
-                self._rrt_star_tracking_point_pub.publish(p)
+                self._publish_local_plan_path(tracker)
+                self._publish_sfc_markers(tracker)
+            if self._tracking_point_pub is not None and has_path:
+                self._tracking_point_pub.publish(p)
+            if attitude_mode == "look_at" and self._look_at_marker_pub is not None:
+                target_pos = look_at_target_fn() if look_at_target_fn is not None else None
+                if target_pos is None:
+                    if not look_at_cleared:
+                        self._look_at_marker_pub.clear()
+                        look_at_cleared = True
+                else:
+                    look_at_cleared = False
+                    live_pose = self._tf.get_pose()
+                    if live_pose is not None and self._tf_pose_fresh(live_pose[2]):
+                        cur_p, cur_q = live_pose[0], live_pose[1]
+                    else:
+                        cur_p, cur_q = p, q
+                    self._look_at_marker_pub.publish(
+                        cur_p,
+                        cur_q,
+                        target_pos,
+                        camera_forward_axis=(
+                            forward_axis
+                            if forward_axis is not None
+                            else DEFAULT_CAMERA_FORWARD_AXIS["main"]
+                        ),
+                    )
             fallback_events = getattr(tracker, "fallback_events", None)
             if fallback_events is not None:
                 new_reasons = fallback_events[fallbacks_logged:]
