@@ -24,14 +24,12 @@ message volume of forwarding the raw ``/tf`` firehose through the bridge.
 This does NOT replace the general ``/tf`` bridge: other nodes (waypoint
 registration, RViz, Guidance's arbitrary-frame lookups via
 :class:`TfClient`) keep using it unchanged. This is an additional, narrow
-channel for this specific feedback path only -- currently wired up in
-``control.py``'s ``ControlNode`` alone.
+channel for this specific feedback path only.
 
 Interface deliberately mirrors :class:`TfClient` (``get_pose()`` ->
 ``(pos, quat, stamp)`` or ``None``, ``wait_for_frame()``, ``ready``) so
-:class:`~sobits_intball2_gnc.control.utils.hover_controller.HoverController`
-and its ``PoseCorrector``/``TrajectoryController`` need no changes -- only the
-object ``control.py`` injects as ``tf_client`` differs.
+:class:`~sobits_intball2_gnc.control.utils.tracking_controller.JaxaTrackingController`
+needs no changes when ``control.py`` injects it as ``tf_client``.
 """
 import time
 

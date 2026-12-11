@@ -9,11 +9,9 @@ whether JAXA's controller is idle before feeding JAXA's fsm itself.
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data, QoSProfile
 
+from sobits_intball2_gnc.common.utils.control_authority import jaxa_ctl_idle_type
+
 CTL_STATUS_TOPIC = "/ctl/status"
-# ctl_only publishes a continuous wrench only at or above this status type
-# (Ctl::navinfoCallback, ib2_msgs/CtlStatusType); DOCKING_STAND_BY also does.
-KEEP_POSE = 10
-DOCKING_STAND_BY = 65
 
 
 class CtlStatusSubscriber:
@@ -42,4 +40,4 @@ class CtlStatusSubscriber:
         ``ctl_only`` is not publishing its own wrench."""
         if self._type is None or now - self._received_t > timeout:
             return False
-        return self._type < KEEP_POSE and self._type != DOCKING_STAND_BY
+        return jaxa_ctl_idle_type(self._type)

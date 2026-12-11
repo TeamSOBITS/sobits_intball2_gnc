@@ -2,7 +2,8 @@
 """IMU subscriber for IntBall2 (`/imu/imu`, ``ib2_msgs/IMU``).
 
 ROS I/O wrapper (does not subclass Node): keeps the latest body-frame gyro and
-accelerometer readings so the hover controller can read them each control tick.
+accelerometer readings along with the ROS clock receive time (``last_received_t``)
+so the control node can check IMU freshness each tick.
 ``ib2_msgs`` is imported lazily so the package builds without it present.
 """
 import rclpy
@@ -11,8 +12,6 @@ from rclpy.qos import qos_profile_sensor_data, QoSProfile
 
 IMU_TOPIC = "/imu/imu"
 
-# This package's default QoS for streaming sensor topics (best-effort), see
-# docs/archive/achieved/2026-08-20_future_design_notes.md 6-2.
 DEFAULT_QOS = qos_profile_sensor_data
 
 
@@ -31,6 +30,7 @@ class ImuSubscriber:
         self._node = node
         self._gyro = None   # [gx, gy, gz]
         self._acc = None    # [ax, ay, az]
+        self._last_received_t = None
         from ib2_msgs.msg import IMU
         self._sub = node.create_subscription(IMU, topic, self._callback, qos_profile)
         node.get_logger().info(f"[ImuSubscriber] subscribing {topic}")
@@ -38,6 +38,7 @@ class ImuSubscriber:
     def _callback(self, msg) -> None:
         self._gyro = [msg.gyro_x, msg.gyro_y, msg.gyro_z]
         self._acc = [msg.acc_x, msg.acc_y, msg.acc_z]
+        self._last_received_t = self._node.get_clock().now().nanoseconds * 1e-9
 
     @property
     def gyro(self):
@@ -48,6 +49,11 @@ class ImuSubscriber:
     def acc(self):
         """Latest body-frame linear acceleration [m/s^2], or None."""
         return self._acc
+
+    @property
+    def last_received_t(self):
+        """This node's ROS clock time [s] when the last IMU sample arrived, or None."""
+        return self._last_received_t
 
     @property
     def ready(self) -> bool:

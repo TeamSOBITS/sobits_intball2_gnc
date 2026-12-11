@@ -4,8 +4,8 @@ import pytest
 
 from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_envelope_halfspaces
-from teleop_reference_py import TeleopLimits, TeleopReference
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_envelope_halfspaces
+from helpers.teleop_reference_py import TeleopLimits, TeleopReference
 
 DT = 0.02
 Q0 = [0.0, 0.0, 0.0, 1.0]
@@ -168,7 +168,7 @@ def test_key_values_are_clipped():
 
 
 def test_make_limits_follow_the_fan_envelope():
-    from teleop_reference_py import axis_maxima, make_limits
+    from helpers.teleop_reference_py import axis_maxima, make_limits
     plant = ThrustAllocator()
     env = wrench_envelope_halfspaces(plant.A, plant.fj_max)
     m = axis_maxima(env)
@@ -181,7 +181,7 @@ def test_make_limits_follow_the_fan_envelope():
 
 
 def test_error_limits_follow_the_speed_caps():
-    from teleop_reference_py import error_limits
+    from helpers.teleop_reference_py import error_limits
     assert error_limits(0.05, 0.1)[0] == pytest.approx(0.020)
     assert error_limits(0.10, 0.2)[0] == pytest.approx(0.035)
     assert error_limits(0.15, 0.3)[0] == pytest.approx(0.050)
@@ -191,7 +191,7 @@ def test_error_limits_follow_the_speed_caps():
 
 
 def test_limits_for_levels_scale_with_the_setting():
-    from teleop_reference_py import limits_for_levels
+    from helpers.teleop_reference_py import limits_for_levels
     plant = ThrustAllocator()
     env = wrench_envelope_halfspaces(plant.A, plant.fj_max)
     slow = limits_for_levels(env, MASS, INERTIA, 0.05, 0.5, 2.0, 0.5)

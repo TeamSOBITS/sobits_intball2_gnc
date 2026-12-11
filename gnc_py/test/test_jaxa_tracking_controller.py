@@ -10,7 +10,7 @@ from sobits_intball2_gnc.control.utils.jaxa_control_params import (
     make_position_controller,
     unflatten,
 )
-from sobits_intball2_gnc.control.utils.jaxa_tracking_controller import (
+from sobits_intball2_gnc.control.utils.tracking_controller import (
     JaxaTrackingController,
     ema_alpha,
 )
@@ -123,3 +123,40 @@ def test_release_drops_old_target_and_holds_the_pose_seen_next():
     f, t = c.step(2.0, ([3.0, 1.0, 0.0], Q0, 2.0), G0, None, None)
     assert np.allclose(f, 0.0) and np.allclose(t, 0.0) and c.status == "holding"
     assert c.velocity == [0.0, 0.0, 0.0]
+
+
+def test_direct_force_sim_time_rewind_does_not_return_stale_cached_wrench():
+    from sobits_intball2_gnc.control.utils.control_mode_manager import ControlMode
+
+    c = make()
+    # Enter DIRECT_FORCE at t=10.0 with a nonzero direct-force command.
+    f_df, _ = c.step(
+        10.0,
+        ([0.0, 0.0, 0.0], Q0, 10.0),
+        G0,
+        setpoint([0.0, 0.0, 0.0]),
+        10.0,
+        setpoint_stamp=10.0,
+        direct_force=[0.10, 0.0, 0.0],
+        direct_force_t=10.0,
+        direct_force_stamp=10.0,
+    )
+    assert c.mode == ControlMode.DIRECT_FORCE
+    assert f_df[0] == pytest.approx(0.10, abs=1e-6)
+
+    # Sim-time rewind (t=0.5, stamp=0.5) with stale direct_force_t=10.0 and setpoint_t=10.0:
+    # must NOT short-circuit and return the stale cached [0.10, 0, 0] DIRECT_FORCE wrench.
+    f_rew, _ = c.step(
+        0.5,
+        ([0.0, 0.0, 0.0], Q0, 0.5),
+        G0,
+        setpoint([0.0, 0.0, 0.0]),
+        10.0,
+        setpoint_stamp=10.0,
+        direct_force=[0.10, 0.0, 0.0],
+        direct_force_t=10.0,
+        direct_force_stamp=10.0,
+    )
+    assert c.updated
+    assert c.mode == ControlMode.HOLD
+    assert np.allclose(f_rew, 0.0, atol=1e-9)

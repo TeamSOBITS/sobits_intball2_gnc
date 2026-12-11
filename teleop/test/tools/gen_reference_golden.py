@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the Python TeleopReference's output for fixed scenarios (golden data for the C++ port).
 
-Run from the repo root (needs gnc_py/test/teleop_reference_py.py, scipy):
+Run from the repo root (needs gnc_py/test/helpers/teleop_reference_py.py, scipy):
     python3 teleop/test/tools/gen_reference_golden.py
 Writes teleop/test/data/{reference_golden.csv, limits_golden.csv, envelope_golden.csv}.
 """
@@ -12,11 +12,11 @@ import numpy as np
 import yaml
 
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints.actuation_envelope import wrench_envelope_halfspaces
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_envelope_halfspaces
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "gnc_py", "test"))
-from teleop_reference_py import TeleopReference, limits_for_levels  # noqa: E402
+from helpers.teleop_reference_py import TeleopReference, limits_for_levels  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARAMS = os.path.join(ROOT, "..", "..", "gnc_py", "config", "gnc_params.yaml")

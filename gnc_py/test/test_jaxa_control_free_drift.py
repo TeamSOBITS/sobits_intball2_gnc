@@ -18,7 +18,7 @@ def node_and_client():
     args = ["--ros-args", "--params-file", os.path.join(CONFIG, "gnc_params.yaml"),
             "--params-file", os.path.join(CONFIG, "jaxa_control.yaml"), "-p", "use_sim_time:=false"]
     rclpy.init(args=args)
-    from sobits_intball2_gnc.control.jaxa_control import JaxaControlNode
+    from sobits_intball2_gnc.control.control import JaxaControlNode
     node = JaxaControlNode()
     helper = rclpy.create_node("free_drift_test_client")
     yield node, helper

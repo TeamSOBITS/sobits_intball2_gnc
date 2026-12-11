@@ -4,32 +4,25 @@
 ROS I/O wrapper (does not subclass Node): receives a single-point moving
 target (``trajectory_msgs/MultiDOFJointTrajectory``, ``points[0]`` only,
 expressed in the TF reference frame) from the Guidance node, and exposes the
-latest ``p_des``/``v_des``/``a_des``/``q_des`` for the trajectory controller
-(Phase 3a).
+latest ``p_des``/``v_des``/``a_des``/``q_des``/``omega_des``/``alpha_des``,
+the message ``header.stamp`` (``last_stamp`` / ``last_stamp_ns``), and the ROS
+clock receive time (``last_received_t``).
 
 The array's ``frame_id`` is validated against the expected reference frame,
 same policy as ``PoseArraySubscriber``: a message in the wrong frame is
 discarded wholesale rather than silently followed to the wrong place.
-
-Unlike TF (a pull source), this is a push subscription: liveness is judged
-by comparing the caller's clock against ``last_received_t``, not by polling.
-The caller decides the staleness timeout (see ``trajectory_controller.timeout``
-in ``config/gnc_params.yaml``) and computes it against ``last_received_t``.
-``last_received_t`` is stamped with this node's ROS clock (not
-``time.monotonic()``) so it is directly comparable to the ``t`` ``ControlNode``
-passes into ``HoverController.step()``, which is the same node's ROS clock --
-with ``use_sim_time=true`` and ``/clock`` bridged from the simulator, both are
-sim time (see docs/archive/achieved/2026-08-19_recording_cpu_load_control_degradation.md).
 """
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from trajectory_msgs.msg import MultiDOFJointTrajectory
 
+from sobits_intball2_gnc.control.ros.direct_force_subscriber import stamp_to_ns
+
 TRAJECTORY_TOPIC = "/gnc/trajectory_setpoint"
 
 # Default QoS for this package's streaming state topics: best-effort, small
-# buffer of the latest samples (see docs/archive/achieved/2026-08-20_future_design_notes.md 6-2).
+# buffer of the latest samples.
 DEFAULT_QOS = QoSProfile(
     depth=5,
     durability=DurabilityPolicy.VOLATILE,
@@ -42,11 +35,9 @@ def frame_accepted(frame: str, expected_frame: str) -> bool:
     """True when a message's ``frame_id`` may be used.
 
     Pure predicate extracted out of the ROS callback so it is testable
-    without starting rclpy (this package's convention: ROS-agnostic pure
-    functions get unit tests, ROS I/O wrappers do not). An empty
-    ``expected_frame`` accepts anything ("unspecified" caller); an empty
-    incoming ``frame`` is also accepted (message didn't set one). Any other
-    mismatch is rejected -- same policy as ``PoseArraySubscriber``.
+    without starting rclpy. An empty ``expected_frame`` accepts anything;
+    an empty incoming ``frame`` is also accepted. Any other mismatch is
+    rejected -- same policy as ``PoseArraySubscriber``.
     """
     return not expected_frame or not frame or frame == expected_frame
 
@@ -75,7 +66,9 @@ class MultiDOFJointTrajectorySubscriber:
         self._q_des = None
         self._omega_des = None
         self._alpha_des = None
-        self._last_received_t = None  # caller's monotonic clock, set on accept
+        self._last_stamp = None       # msg.header.stamp [s], set on accept (None if unset/<=0)
+        self._last_stamp_ns = None    # msg.header.stamp [ns], set on accept (None if unset/<=0)
+        self._last_received_t = None  # node ROS clock [s], set on accept
         self._sub = node.create_subscription(
             MultiDOFJointTrajectory, topic, self._callback, qos_profile
         )
@@ -87,8 +80,6 @@ class MultiDOFJointTrajectorySubscriber:
     def _callback(self, msg: MultiDOFJointTrajectory) -> None:
         frame = msg.header.frame_id
         if not frame_accepted(frame, self._expected_frame):
-            # Reject wholesale: a setpoint in the wrong frame is worse than
-            # sticking with the last valid one.
             self._node.get_logger().warn(
                 "[MultiDOFJointTrajectorySubscriber] discarding setpoint in "
                 "frame '%s': expected '%s'" % (frame, self._expected_frame)
@@ -114,6 +105,9 @@ class MultiDOFJointTrajectorySubscriber:
         self._a_des = [accel.linear.x, accel.linear.y, accel.linear.z]
         self._omega_des = [velocity.angular.x, velocity.angular.y, velocity.angular.z]
         self._alpha_des = [accel.angular.x, accel.angular.y, accel.angular.z]
+        stamp_ns = stamp_to_ns(msg.header.stamp)
+        self._last_stamp_ns = stamp_ns
+        self._last_stamp = None if stamp_ns is None else stamp_ns * 1e-9
         self._last_received_t = self._node.get_clock().now().nanoseconds * 1e-9
 
     @property
@@ -138,11 +132,7 @@ class MultiDOFJointTrajectorySubscriber:
 
     @property
     def q_des(self):
-        """Latest desired orientation [x, y, z, w] (reference frame), or None.
-
-        Unused by Phase 3a's translation-only trajectory_controller; exposed
-        for Phase 3b's attitude tracking.
-        """
+        """Latest desired orientation [x, y, z, w] (reference frame), or None."""
         return self._q_des
 
     @property
@@ -156,6 +146,16 @@ class MultiDOFJointTrajectorySubscriber:
         """Latest desired angular acceleration [x, y, z] in the ``q_des``
         body frame, or None."""
         return self._alpha_des
+
+    @property
+    def last_stamp(self):
+        """``header.stamp`` [s] of the last accepted setpoint, or None if unset/non-positive."""
+        return self._last_stamp
+
+    @property
+    def last_stamp_ns(self):
+        """``header.stamp`` [ns] of the last accepted setpoint, or None if unset/non-positive."""
+        return self._last_stamp_ns
 
     @property
     def last_received_t(self):

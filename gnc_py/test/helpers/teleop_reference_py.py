@@ -55,7 +55,7 @@ def axis_maxima(envelope):
     for i in range(6):
         c = np.zeros(6)
         c[i] = -1.0
-        res = linprog(c, A_ub=f, b_ub=g, bounds=[(None, None)] * 6)
+        res = linprog(c, A_ub=f, b_ub=g, bounds=[(None, None)] * 6, method="highs")
         if not res.success:
             raise ValueError("axis_maxima: envelope is unbounded or empty along axis %d" % i)
         out.append(-res.fun)

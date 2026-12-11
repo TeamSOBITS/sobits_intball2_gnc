@@ -1,16 +1,18 @@
-"""Unit tests for guidance/constraints/wrench_evaluation.py (plain-value, no ROS)."""
+"""Unit tests for guidance/evaluation/wrench_evaluation.py (plain-value, no ROS)."""
 import numpy as np
 import pytest
 
 from sobits_intball2_gnc.control.utils.quat_math import quat_exp, quat_mul
 from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
-from sobits_intball2_gnc.guidance.constraints import (
+from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
+    wrench_envelope_halfspaces,
+)
+from sobits_intball2_gnc.guidance.evaluation import (
     angular_rates_from_quaternions,
     compute_body_wrenches,
     evaluate_3dof_wrench_usage,
     evaluate_6dof_wrench_usage,
     evaluate_trajectory_6dof_wrench_usage,
-    wrench_envelope_halfspaces,
 )
 from sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory import (
     MinSnapTrajectory,
