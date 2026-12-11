@@ -78,7 +78,6 @@ CLAUDE.md
 # docsは明示許可ファイル以外pushしない
 /docs/*
 !/docs/issue.md
-!/docs/gazebo_verification.md
 # READMEに載せる画像だけは追跡する
 !/docs/images/
 # GCOPTERヘッダ（MITライセンス）。ベンダリングせずinstall.shでclone取得する
