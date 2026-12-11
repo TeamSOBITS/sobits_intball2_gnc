@@ -22,7 +22,7 @@ teleop/
 
 ## キーボードテレオペ
 
-1. `gnc_bringup.launch.py` を起動します（制御ノードも起動します．既定は `jaxa_control_node`，`controller:=sobits` で `control_node`）．テレオペ側の RViz を使うため，こちらの RViz は止めます．
+1. `gnc_bringup.launch.py` を起動します（統合制御ノード `jaxa_control_node` も起動します）．テレオペ側の RViz を使うため，こちらの RViz は止めます．
    ```sh
    ros2 launch sobits_intball2_gnc gnc_bringup.launch.py use_rviz:=false
    ```
@@ -169,8 +169,15 @@ ros2 launch sobits_intball2_teleop joycon.launch.py
 
 テストもビルドするには `--cmake-args -DBUILD_TESTING=ON` を付けます（付けないと古いテストのバイナリが残ります）．
 
+ワークスペースのルートへ移動します．
+
 ```sh
 cd ~/colcon_ws
+```
+
+テスト有効で `sobits_intball2_teleop` をビルドします．
+
+```sh
 colcon build --packages-select sobits_intball2_teleop --cmake-args -DBUILD_TESTING=ON
 ```
 
@@ -187,8 +194,20 @@ colcon build --packages-select sobits_intball2_teleop --cmake-args -DBUILD_TESTI
 
 `test_backend` と `test_panel` は ROS の通信を使います．シミュレータと別の `ROS_DOMAIN_ID` で 1 つずつ実行してください．同じドメインで同時に実行すると，テスト同士のトピックが混ざって失敗することがあります．
 
+ビルドディレクトリへ移動します．
+
 ```sh
 cd ~/colcon_ws/build/sobits_intball2_teleop
+```
+
+`test_backend` を実行します．
+
+```sh
 ROS_DOMAIN_ID=93 ./test_backend
+```
+
+`test_panel` をオフスクリーンモードで実行します．
+
+```sh
 ROS_DOMAIN_ID=93 QT_QPA_PLATFORM=offscreen ./test_panel
 ```

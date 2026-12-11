@@ -20,9 +20,9 @@ python3 gnc_py/tools/gazebo/<script>.py --help
 ## 目的別の入口
 
 - `move_to` の検証: `move_to_full_analysis.py`（追従誤差・ファンの飽和・指令と実現の wrench を 1 回で出力），`move_to_cancel_brake_test.py`，`move_to_with_disturbance.py`
-- 自己位置の確認・姿勢維持: `get_pose.py`，`hold_checkpoint.py`
-- 障害物の配置・可視化: `spawn_obstacle.py`，`virtual_obstacle.py`，`publish_global_astar_bounds.py`
-- 基礎診断・ステレオ検証: `measure_pose_stability.py`，`capture_stereo_depth.py`，`compare_stereo_depth_to_octomap.py`
+- 状態・自己位置の確認: `sim_status.py`（ノード・時計・トピック・自己位置・機体を誰が制御しているか．制御する主体がいなければ FATAL），`get_pose.py`
+- 障害物の配置: `spawn_obstacle.py`
+- ノードの停止: `stop_nodes.py`（`--list` で対象を確認。ノード名の完全一致だけを SIGINT で止め、自分自身と親は対象にしない。`--force` で SIGKILL）
 
 ## `move_to_full_analysis.py` の使い方
 
