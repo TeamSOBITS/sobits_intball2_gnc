@@ -113,6 +113,44 @@ def resolve_mesh_uri(
     return None
 
 
+def _dae_node_local_matrix(node: ET.Element, strip_fn) -> np.ndarray:
+    """Compute the 4x4 local transform matrix of a Collada <node>."""
+    mat = np.eye(4, dtype=np.float64)
+    for child in node:
+        tag = strip_fn(child.tag)
+        if not child.text:
+            continue
+        vals = np.fromstring(child.text.strip(), sep=" ", dtype=np.float64)
+        if tag == "matrix" and vals.size == 16:
+            mat = mat @ vals.reshape(4, 4)
+        elif tag == "translate" and vals.size == 3:
+            t = np.eye(4, dtype=np.float64)
+            t[:3, 3] = vals
+            mat = mat @ t
+        elif tag == "scale" and vals.size == 3:
+            s = np.diag([vals[0], vals[1], vals[2], 1.0])
+            mat = mat @ s
+        elif tag == "rotate" and vals.size == 4:
+            axis = vals[:3]
+            norm = float(np.linalg.norm(axis))
+            if norm > 1e-12:
+                ux, uy, uz = axis / norm
+                ang = np.deg2rad(vals[3])
+                c, s = float(np.cos(ang)), float(np.sin(ang))
+                omc = 1.0 - c
+                r = np.eye(4, dtype=np.float64)
+                r[:3, :3] = np.array(
+                    [
+                        [c + ux * ux * omc, ux * uy * omc - uz * s, ux * uz * omc + uy * s],
+                        [uy * ux * omc + uz * s, c + uy * uy * omc, uy * uz * omc - ux * s],
+                        [uz * ux * omc - uy * s, uz * uy * omc + ux * s, c + uz * uz * omc],
+                    ],
+                    dtype=np.float64,
+                )
+                mat = mat @ r
+    return mat
+
+
 def load_dae_triangles(dae_path: Path) -> tuple[np.ndarray, np.ndarray]:
     """Parse triangle vertices (N, 3) and face indices (M, 3) from a Collada `.dae` file."""
     tree = ET.parse(str(dae_path))
@@ -121,6 +159,53 @@ def load_dae_triangles(dae_path: Path) -> tuple[np.ndarray, np.ndarray]:
     def _strip(tag: str) -> str:
         return tag.split("}", 1)[-1] if "}" in tag else tag
 
+    # Parse asset unit scale and up_axis
+    unit_scale = 1.0
+    up_axis = "Z_UP"
+    for child in root:
+        if _strip(child.tag) == "asset":
+            for sub in child:
+                stag = _strip(sub.tag)
+                if stag == "unit" and "meter" in sub.attrib:
+                    try:
+                        unit_scale = float(sub.attrib["meter"])
+                    except ValueError:
+                        pass
+                elif stag == "up_axis" and sub.text:
+                    up_axis = sub.text.strip().upper()
+
+    root_tf = np.eye(4, dtype=np.float64)
+    if unit_scale != 1.0:
+        root_tf[:3, :3] *= unit_scale
+    if up_axis == "Y_UP":
+        rot_x = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
+        root_tf = rot_x @ root_tf
+    elif up_axis == "X_UP":
+        rot_y = np.array([[0, 0, 1, 0], [0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
+        root_tf = rot_y @ root_tf
+
+    # Collect world transforms for <instance_geometry> nodes in <library_visual_scenes>
+    geom_transforms: dict[str, list[np.ndarray]] = {}
+
+    def _walk_scene_node(node: ET.Element, parent_mat: np.ndarray) -> None:
+        cur_mat = parent_mat @ _dae_node_local_matrix(node, _strip)
+        for child in node:
+            ctag = _strip(child.tag)
+            if ctag == "instance_geometry":
+                gid = child.attrib.get("url", "").lstrip("#")
+                if gid:
+                    geom_transforms.setdefault(gid, []).append(cur_mat)
+            elif ctag == "node":
+                _walk_scene_node(child, cur_mat)
+
+    for child in root:
+        if _strip(child.tag) == "library_visual_scenes":
+            for vs in child:
+                if _strip(vs.tag) == "visual_scene":
+                    for n in vs:
+                        if _strip(n.tag) == "node":
+                            _walk_scene_node(n, root_tf)
+
     all_verts: list[np.ndarray] = []
     all_faces: list[np.ndarray] = []
     vert_offset = 0
@@ -128,6 +213,7 @@ def load_dae_triangles(dae_path: Path) -> tuple[np.ndarray, np.ndarray]:
     for geom in root.iter():
         if _strip(geom.tag) != "geometry":
             continue
+        geom_id = geom.attrib.get("id", "")
         mesh = None
         for child in geom:
             if _strip(child.tag) == "mesh":
@@ -217,9 +303,13 @@ def load_dae_triangles(dae_path: Path) -> tuple[np.ndarray, np.ndarray]:
                     else np.zeros((0, 3), dtype=np.int64)
                 )
 
-            all_verts.append(verts)
-            all_faces.append(faces_arr)
-            vert_offset += verts.shape[0]
+            tfs = geom_transforms.get(geom_id) or [root_tf]
+            raw_faces = faces_arr - vert_offset
+            for tf in tfs:
+                tf_verts = verts @ tf[:3, :3].T + tf[:3, 3]
+                all_verts.append(tf_verts)
+                all_faces.append(raw_faces + vert_offset)
+                vert_offset += tf_verts.shape[0]
 
     if not all_verts or not all_faces:
         raise ValueError(f"No triangle geometry found in Collada file: {dae_path}")
