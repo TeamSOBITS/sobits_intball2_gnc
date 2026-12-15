@@ -14,23 +14,19 @@ gnc_cpp/
 │   ├── perception/        # depth_renderer（占有格子から深度画像を生成），mesh_voxels（.daeメッシュのボクセル化），
 │   │                      # virtual_camera_node（仮想深度カメラのROSノード）
 │   ├── guidance/
-│   │   ├── common/        # 局所ソルバ共通部品（corridor_builder，ヘッダオンリーの minco_utils・osqp_helper）
+│   │   ├── common/        # 局所ソルバ共通部品（corridor_builder［box / emvp / firi 切替式 SFC 生成］，ヘッダオンリーの minco_utils・osqp_helper・sdlp）
 │   │   ├── minco/         # MINCO軌道生成（minco_planner，制約点，時間配分，wrench envelope）
 │   │   ├── gcopter_minco/ # 安全飛行回廊＋6-DoF MINCO ソルバ（gcopter_minco_solver）
 │   │   ├── scp_gusto/     # GuSTO SCP ソルバ（scp_gusto_solver，OSQP 任意依存）
-│   │   ├── ct_scvx/       # 連続時間 SCvx ソルバ（ct_scvx_solver，OSQP 任意依存）
-│   │   ├── corridor_qp/   # SFC＋Minimum-Snap/Jerk QP ソルバ（corridor_qp_solver，OSQP 任意依存）
-│   │   ├── astrobee_qp/   # Astrobee 方式 QP 軌道最適化ソルバ（astrobee_qp_solver，OSQP 任意依存）
-│   │   ├── dynus/         # DYNUS 方式動的障害物対応プランナ（dynus_solver，OSQP 任意依存）
-│   │   ├── dial_mpc/      # 拡散アニーリング型サンプリングベース MPC（dial_mpc_solver，MPPI プリセット含む）
+│   │   ├── scvx/          # FOH-SCvx ソルバ（scvx_solver，OSQP 任意依存）
+│   │   ├── dial_mpc/      # 拡散アニーリング型サンプリングベース MPC（dial_mpc_solver）
 │   │   ├── ipc_mpc/       # 統合計画・制御 MPC ソルバ（ipc_mpc_solver，OSQP 任意依存）
 │   │   ├── rebound/       # 衝突した区間を押し出す rebound（EGO-Planner系）
 │   │   ├── search/        # global_a_star（出発前の共通経路），local_a_star（reboundの誘導経路）
 │   │   └── rrt_star/      # 局所経路計画（OMPL RRT*，任意依存．install_scripts/ompl_rrt.sh で導入）
 │   └── control/           # JAXA制御器（位置・姿勢・推力配分）の移植
 ├── python/                # pybind11バインディング（bindings.cpp，array_conversion.hpp，gcopter_minco_bindings.cpp，
-│                          # rrt_star_planner_bindings.cpp，scp_gusto_bindings.cpp，ct_scvx_bindings.cpp，
-│                          # corridor_qp_bindings.cpp，astrobee_qp_bindings.cpp，dynus_bindings.cpp，
+│                          # rrt_star_planner_bindings.cpp，scp_gusto_bindings.cpp，scvx_bindings.cpp，
 │                          # dial_mpc_bindings.cpp，ipc_mpc_bindings.cpp）
 ├── config/                # wrench_envelope.csv
 ├── cmake/                 # config.hpp.in
@@ -43,7 +39,7 @@ gnc_cpp/
 `python/` のバインディングが Python モジュール `sobits_intball2_gnc_cpp` として公開します．`gnc_py` 側は `import sobits_intball2_gnc_cpp` で使います．公開シンボルは `python/*.cpp` を参照してください．
 
 - OMPL（`ros-humble-ompl`）は任意依存です．未導入でも `sobits_intball2_gnc_cpp` 本体はビルド・動作し（`HAS_OMPL = False`），`replan_rrt_star` を使う場合のみ `bash install_scripts/ompl_rrt.sh` を実行してから `sobits_intball2_gnc_cpp` を再ビルドします．
-- OSQP（v0.6.3）も任意依存です．未導入でも `sobits_intball2_gnc_cpp` 本体はビルド・動作し（`HAS_OSQP = False`），`replan_gusto`・`replan_ct_scvx`・`direct_ipc`・`replan_corridor_qp`・`replan_astrobee_qp`・`replan_dynus` を使う場合のみ `bash install_scripts/osqp.sh` を実行して `gnc_cpp/third_party/osqp/install` にビルドしてから `sobits_intball2_gnc_cpp` を再ビルドします（CMake オプション `-DGNC_ENABLE_OSQP=AUTO|ON|OFF`，既定 `AUTO`）．
+- OSQP（v0.6.3）も任意依存です．未導入でも `sobits_intball2_gnc_cpp` 本体はビルド・動作し（`HAS_OSQP = False`），`replan_gusto`・`replan_scvx`・`direct_ipc` を使う場合のみ `bash install_scripts/osqp.sh` を実行して `gnc_cpp/third_party/osqp/install` にビルドしてから `sobits_intball2_gnc_cpp` を再ビルドします（CMake オプション `-DGNC_ENABLE_OSQP=AUTO|ON|OFF`，既定 `AUTO`）．
 
 ## 仮想カメラ（シム専用）
 
@@ -116,4 +112,4 @@ python3 gnc_py/tools/gazebo/spawn_obstacle.py clear
 
 ## 外部由来のコード
 
-`control/jaxa_*`（JAXA Int-Ball2 simulator 移植），`guidance/minco/`・`guidance/rebound/`・`guidance/gcopter_minco/`・`third_party/gcopter`（GCOPTER・EGO-Planner-v2 由来），および `third_party/osqp`（OSQP 任意依存）の出典とライセンス一覧は，ルート [README.md](../README.md#第三者コードとライセンス) を参照してください．
+`control/jaxa_*`（JAXA Int-Ball2 simulator 移植），`guidance/minco/`・`guidance/rebound/`・`guidance/gcopter_minco/`・`guidance/common/sdlp.hpp`・`third_party/gcopter`（GCOPTER・EGO-Planner-v2 由来），および `third_party/osqp`（OSQP 任意依存）の出典とライセンス一覧は，ルート [README.md](../README.md#第三者コードとライセンス) を参照してください．

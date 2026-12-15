@@ -31,23 +31,20 @@ warm・straightのMINCO解き直しが失敗するまでに時間がかかり、
 depthで見えた面だけが障害物になり、箱の奥の見えていない部分を通る計画で接触する（両手法に共通）。候補は(1)見えた面の奥を一定厚さ占有にする、(2)未観測を占有とみなす、(3)横を通るときカメラを障害物へ向ける。詳細: `docs/archive/minco_astar_reference_global.md`（1.2）
 
 ### [G] 微小移動指令のデッドゾーン
-5cm未満のような微小指令でもA*→Hermite→TOPP-RAのフルパイプラインが走り、`static_minco`時は3〜5秒ブロックする。閾値未満は即`STATUS_SUCCEEDED`で返す。詳細: `docs/archive/2026-09-20_jaxa_to_sobits_backport_candidates.md`（B-2）
+5cm未満のような微小指令でもA*→軌道生成のフルパイプラインが走り、`static_minco`時は3〜5秒ブロックする。閾値未満は即`STATUS_SUCCEEDED`で返す。詳細: `docs/archive/2026-09-20_jaxa_to_sobits_backport_candidates.md`（B-2）
 
 ### [G] K分離(2自由度版)、短距離レグでのduration悪化が未改良
 MINCOの姿勢waypoint密度↑時のduration悪化は圧縮できた（+133%→+21%等）が、短距離レグでは悪化が
 残ったまま（`docs/archive/2026-09-01_replan_speedup_options_overview.md`）。要改良。
 
-### [G] attitude_reference_mode=look_at 本体実装
-対象TFフレーム名を`guidance.look_at_target_frame`（`ros2 param`）で受ける設計までは確定済みだが、`_run_trajectory`ループ内で毎tick TFルックアップして姿勢を再計算する本体が未着手。現在選択すると`face_travel`にフォールバックし警告ログのみ出す。TFロスト時のフォールバック方針（直前の`q_des`保持 or goal中断）も未決定。
-
-### [G] pre_align と look_at 併用時の事前整列目標方向
-現在の実装は`face_travel`時のみ`v_early`方向に事前整列。`look_at`本体実装時に、事前整列先を「初期タンジェント」から「look-at対象方向」に切り替える設計が必要。
+### [G] attitude_reference_mode=look_at の他手法展開
+`replan_rrt_star` では `attitude_reference_mode=look_at`（TFフレーム・固定点注視）に対応済みだが、他の軌道追従・局所再計画・直接並進力手法への展開が未実装。現状は `replan_rrt_star` 以外での `look_at` 指定は入口ガードで拒否している。
 
 ### [G] 移動前のロール事前回転（到着後の`align_at_arrival`高速化狙い）
 `attitude_reference_mode`(`face_travel`/`look_at`)はピッチ・ヨー（進行方向を向く方向）を経路に応じて決めるが、その向きを軸にした回転（ロール）は決めない。移動中ロールが放置されると到着時に大きなロール誤差が残り、`align_at_arrival`の補正が遅くなる（角度が大きいほど遅く・精度も悪化する、`docs/archive/achieved/2026-08-21_tf_correction_align_slow_investigation.md`のゲイン実測で確認済み）。移動中にロールも回転させると貴重な推力が減ってしまう。そのため、移動前に、到着後のロールだけでも合わせておくことで、事後回転の高速化が狙えるはず。優先度中
 
 ### [G] 経路の補間方式（直線移動モード）
-waypoint間を滑らかに補間するか、ただの直線でつなぐか未検討。姿勢モードとは直交する軌道生成側の話。`BaseTrajectoryGenerator`に3つ目の実装を追加するか、既存`HermiteSplineTrajectoryGenerator`のパラメータで代替できないか検討する。
+waypoint間を滑らかに補間するか、ただの直線でつなぐか未検討。姿勢モードとは直交する軌道生成側の話。`BaseTrajectoryGenerator`に直線補間用の実装を追加するか検討する。
 
 ### [G] wrench_envelope_safety_marginのさらなる調整余地
 `guidance.wrench_envelope_safety_margin=0.7`＋`thrust_allocator.minimax_objective=true`で
@@ -104,10 +101,10 @@ face travelなしでは`body_frame_wrench`を渡しておらず、単位姿勢�
 face travel・障害物回避のシムは`nav_entry`↔`inspection_entry_1`の1ルートだけで、ほかの形は動作未確認。詳細: `docs/archive/achieved/2026-09-23_replanning_minco_v3_remaining_tasks.md`（§5）
 
 ### [G] min snap（`static_min_snap`）のシム検証
-コア（`min_snap_trajectory_generator.py`）と`min_snap` profileは実装済み（単体テストのみ）。シムでgoalを送り、`fast`（TOPP-RA）と追従誤差・所要時間を比べる。wrench envelopeを考えないので、経由点ありのルートでファンが飽和しないかも確認する。
+コア（`min_snap_trajectory_generator.py`）および `motion_profile: custom` + `trajectory_tracking_mode: static_min_snap` は実装済み（単体テストのみ）。シムでgoalを送り、`fast`（`static_minco`）と追従誤差・所要時間を比べる。wrench envelopeを考えないので、経由点ありのルートでファンが飽和しないかも確認する。
 
 ### [C] 姿勢FFの既定ON化判断（残りの検証）
-`trajectory_controller.attitude_feedforward`は既定`false`のまま。`static_toppra`の1ルートではON時に移動中の姿勢誤差が最大3.23°→0.51°だったが、新コードでのOFF再計測と`static_minco`・`replan_minco`での検証が未実施。これらを済ませてから既定をONにするか決める。詳細: `docs/archive/achieved/2026-09-23_attitude_feedforward_implementation_and_sim_verification.md`
+`trajectory_controller.attitude_feedforward`は既定`false`のまま。過去の1ルート検証ではON時に移動中の姿勢誤差が最大3.23°→0.51°だったが、現行コードでのOFF再計測と`static_minco`・`replan_minco`での検証が未実施。これらを済ませてから既定をONにするか決める。詳細: `docs/archive/achieved/2026-09-23_attitude_feedforward_implementation_and_sim_verification.md`
 
 ### [C] omega_errを数値微分から解析値へ置き換え
 現状50Hzの数値微分（`att_filter_alpha=1.0`で無フィルタ）でノイズと位相遅れを抱えている。姿勢FF導入（2026-09-23、`docs/archive/achieved/2026-09-23_attitude_feedforward_implementation_and_sim_verification.md`）で`w_des`が取れるようになったため、`omega_imu - R(qe)*w_des`で解析的に算出できる。詳細: `docs/archive/2026-09-20_jaxa_to_sobits_backport_candidates.md`（A-2）
@@ -116,7 +113,7 @@ face travel・障害物回避のシムは`nav_entry`↔`inspection_entry_1`の1�
 `lsq_linear`（反復ソルバ、計算時間が非決定的）に時間上限を設け、超過・失敗時はJAXA型の行列配分（事前計算行列の積と最小値減算のみ、固定時間）に落とす。詳細: 同上（B-4）
 
 ### [C] 追従誤差ガード（`Dtc`相当）の追加
-追従誤差が閾値を超えても軌道を中断しない。特に`static_toppra`・`static_minco`は開ループのため機体位置に関わらず基準時刻が進み続け、外乱・衝突を検知できない。閾値超過で中断時制動（`GuidanceExecutor.brake()`、`docs/archive/achieved/2026-09-24_cancel_stopping_profile_implementation_and_sim_verification.md`）経由のholdへ落とすガードが必要。詳細: 同上（C-1）
+追従誤差が閾値を超えても軌道を中断しない。特に`static_minco`・`static_min_snap`は開ループのため機体位置に関わらず基準時刻が進み続け、外乱・衝突を検知できない。閾値超過で中断時制動（`GuidanceExecutor.brake()`、`docs/archive/achieved/2026-09-24_cancel_stopping_profile_implementation_and_sim_verification.md`）経由のholdへ落とすガードが必要。詳細: 同上（C-1）
 
 ### [C] trajectory_controller のTF速度推定ノイズ調査
 move_to中に`f_des`が瞬間的に0.68N超まで跳ねる事象を観測、計画側（`a_des`/`v_des`）はほぼ無風
@@ -157,14 +154,8 @@ JAXAは`ki`と飽和付き積分器（`fi_max=0.02`）が配線済み（現状`k
 ### [運用] シム/bridge/gnc_bringup起動順序によるホバー保持不能の再発調査
 シム・ROS1↔ROS2ブリッジ・`gnc_bringup.launch.py`の起動順序やタイミングのズレが原因と思われる、ホバー保持ができなくなる現象が複数回再発している（`/ctl/duty`のforeign publisher競合は原因ではないと確認済み）。`control_node`再起動で復帰することは確認済みだが（ただし`control_node`だけの再起動でも機体が流れて回転した例がある、`docs/archive/achieved/2026-09-23_replanning_minco_v3_remaining_tasks.md`§10）、根本原因（起動順・タイミング依存の何か）は未特定。再現条件の特定と恒久対策が必要。TFのデータや時間が汚染され自己位置が汚染される可能性。シム起動→bridge起動→ホバー制御（`control.launch.py`）起動、のタイミングが早すぎる（TF/センサーデータが安定する前に`control_node`が動き出す）と、機体が急速旋回し続ける現象を確認。再現条件の有力候補: `control_node`（ホバー）起動済みの状態でシム・bridgeを再起動すると発生する。各起動ステップ間に十分な待機・データ安定確認を挟む運用ルールが必要。
 
-### [運用] 障害物回避時の壁との余裕を格子地図で測る
-箱を避けて-x側などへ回り込むと壁に近づく可能性があるが、壁との余裕を測るスクリプトも記録もない。詳細: `docs/archive/achieved/2026-09-24_obstacle_avoidance_production_integration_plan.md`
-
 ### [運用] 単体テストの点検で残った項目
 kdの符号（速度誤差≠0）、本番のminimax重み、HoverControllerの上限、setpointの`_callback`、打ち切り300秒、ROSなし環境でのtest collection失敗など（10・16は対応済み）。詳細: `docs/archive/achieved/2026-09-26_unit_test_audit.md`（未完了）
-
-### [運用] gnc_cpp を `-DBUILD_TESTING=ON` でビルドすると、実験用の実行ファイルでコンパイルエラーになる
-テストを付けてビルドすると gnc_cpp が通らない。`test/experiment_firi_jem_corridor.cpp`・`test/experiment_gcopter_free_internal_points.cpp` が、GCOPTER の `geo_utils.hpp`（113行目の `std::set<Eigen::Vector3d, filterLess>`）で止まる（GCC 11 の `static assertion failed: comparison object must be invocable as const`。`filterLess::operator()` に `const` がないため）。READMEの手順（テストなし）では起きない。GCOPTER は `install.sh` で取得しリポジトリに入っていないので、実験用の実行ファイルを `BUILD_TESTING` とは別のオプションに分けるか、取得後に修正を当てるかを決める（2026-12-09 に確認）。
 
 ### [運用] ROS1↔ROS2ブリッジの本番トピック構成方針
 GNC最小構成（`/clock`・`/tf`・`/tf_static`・`/imu/imu`・`/gnc/body_pose_raw`等）に絞るだけで`/tf`の負荷耐性が大幅改善することは確証済み。これを正式運用にするか、`bridge_topics.yaml`を用途別複数用意する仕組みにするか、方針を固める必要がある。詳細: `docs/archive/achieved/2026-08-19_recording_cpu_load_control_degradation.md`
@@ -175,17 +166,11 @@ GNC最小構成（`/clock`・`/tf`・`/tf_static`・`/imu/imu`・`/gnc/body_pose
 ### [将来] 仮想カメラに実物のステレオの効果を入れる
 理想カメラ（`virtual_camera.launch.py`）は完成・シム検証済み。実物に近づけるため、実測で分かった効果を1つずつ入り切りできる形で足す: 近すぎると穴でなく奥に出る（0.18mで58%が奥）、端の欠け（左32px・右約100px）、z²に比例する距離の誤差、穴、暗い床の偽の手前の点、縁の飛び点、周期・遅延（実物は約3Hz）。あわせて障害物の何割が写ったかのログ。詳細: `docs/archive/achieved/2026-09-26_virtual_obstacle_sensor_requirements.md`「実物の効果」、根拠は同じ場所の`2026-09-28_stereo_camera_measurement.md`
 
-### [将来] 計画側で仮想カメラの深度を使う
-guidance_nodeは今も`/guidance/virtual_obstacles`（箱をそのまま）を読んでおり、視野の外・陰・裏側まで分かっている。`/virtual_camera/<camera>/depth`を受けて格子に投影する形に変える: `ObstacleMap`を点で受ける、記憶（ずっと覚える／見通せたら消す／N秒で忘れる、既知の地図と見えた点の層を分ける）、`OccupancyGrid`に消す機能（作り直すかC++に足すか）、地図が10〜30Hzで変わる前提でのtrackerの解き直しの扱い、未観測を空きとみなすか。検出距離（既定0.25〜3.0m）と止まれる距離（約0.65m）の関係も確かめる。方針はEGO v2と同じ（log-odds＋レイキャスト）で、既知の地図の層・ロック・固定範囲の3点だけ変える。詳細: `docs/archive/2026-09-28_virtual_camera_depth_mapping_plan.md`
-
 ### [将来] MPCC姿勢/トルク統合の実行可能性課題
 並進のみのMPCCはprogress stall解決済み・強擾乱250〜1000tickでinfeasible/予算超過ゼロを確認済み。しかし姿勢/トルク統合プロトタイプでは、弱擾乱時にACADOS_MINSTEPで解が不可解になる、強擾乱時は並進と姿勢が8ファンの推力予算を奪い合い並進収束が4mm→407mmへ悪化する、という新課題が判明。ソルバ時間も13〜15ms/tickに増加（100ms予算内ではある）。本番導入するか自体が未定。詳細: `docs/archive/2026-08-29_mpcc_attitude_torque_integration_plan.md`
 
 ### [将来] 並進・姿勢分離の妥当性を数値で正当化
 Watterson, Smith & Kumar (IROS 2016)は「全軸の推力能力が同程度なら分離が妥当」と明言しているが、Int-Ball2の包絡は方向によって約58%の開き（`|b|`が0.002516/0.002835/0.003969の3種類）があり、この前提が成立していない可能性がある。定量化できれば位置と姿勢を統合的に最適化する設計判断の根拠になる（論文化する場合は新規性の主張の中核にもなり得る）。
-
-### [将来] 急カーブでの定量比較データ取得（論文用、動作可否は確認済み）
-TOPP-RA staticでどんな急カーブでも曲がれること自体は確認済みで、これは動作可否の課題ではない。残るのはIAC-22（振幅0.4m・長さ6.0m・ウェイポイント間隔0.5m）と同条件から曲率をきつくしていき、先読み距離方式が破綻する点との対比データを取る作業で、論文執筆時にのみ必要。ISS船内でRRT*が出す回避経路が実際にどの程度の曲率を要求するかは別途確認が要る。
 
 ---
 

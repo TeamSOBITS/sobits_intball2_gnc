@@ -7,17 +7,12 @@ waypoint 列から，時間の関数としての滑らかな目標軌道（位�
 | `static_minco`（既定） | MINCO | 24 面レンチ包絡を考慮して一度だけ計画 | 不要 |
 | `replan_minco` | MINCO | 大域軌道＋1 秒ごとの局所再計画・障害物回避 | 不要 |
 | `static_min_snap` | minimum snap | 比較用．並進のみ（`target_speed`・`max_accel` で時間スケーリング，姿勢は開始時固定） | 不要 |
-| `replan_rrt_star` | OMPL RRT\* | 衝突時の局所再計画（B スプライン平滑化） | 要（`install_scripts/ompl_rrt.sh`） |
-| `static_toppra` | TOPP-RA | 時間最適経路パラメータ化 | 要（`install_scripts/toppra.sh`） |
-| `replan_gcopter` | GCOPTER + MINCO | 安全飛行回廊（SFC）＋6-DoF MINCO による 1 Hz 非同期局所再計画（`face_travel`・`astar`・`depth` 専用） | 不要 |
+| `replan_rrt_star` | OMPL RRT\* | 衝突時の局所再計画（B スプライン平滑化，`look_at` 対応） | 要（`install_scripts/ompl_rrt.sh`） |
+| `replan_gcopter` | GCOPTER + MINCO | 安全飛行回廊（SFC）＋6-DoF MINCO による 1 Hz 非同期局所再計画（`face_travel`・`astar`・`depth` 専用，既定 `gcopter_sfc_backend: box`） | 不要 |
 | `replan_gusto` | GuSTO SCP | 逐次凸計画法（GuSTO）による 1 Hz 非同期局所再計画（条件は `replan_gcopter` と共通） | 要（`install_scripts/osqp.sh`） |
-| `replan_ct_scvx` | CT-SCvx | 連続時間制約充足付き逐次凸化（CT-SCvx）による 1 Hz 非同期局所再計画（条件は `replan_gcopter` と共通） | 要（`install_scripts/osqp.sh`） |
-| `replan_corridor_qp` | SFC + QP | 安全飛行回廊（SFC）上の多項式 QP による 1 Hz 非同期局所再計画（条件は `replan_gcopter` と共通） | 要（`install_scripts/osqp.sh`） |
-| `replan_astrobee_qp` | Astrobee QP | NASA Astrobee 方式の凸 QP による 1 Hz 非同期局所再計画（条件は `replan_gcopter` と共通） | 要（`install_scripts/osqp.sh`） |
-| `replan_dynus` | DYNUS | 動的障害物・能動 Yaw を考慮した MINVO 基底 QP による 1 Hz 非同期局所再計画（条件は `replan_gcopter` と共通） | 要（`install_scripts/osqp.sh`） |
+| `replan_scvx` | FOH-SCvx | サブサンプリング FOH 離散化による逐次凸化（SCvx）での 1 Hz 非同期局所再計画（条件は `replan_gcopter` と共通） | 要（`install_scripts/osqp.sh`） |
 | `direct_dial_mpc` | DIAL-MPC | 拡散アニーリング型サンプリングベース MPC による 10 Hz 非同期直接並進力制御（`DirectForceTracker`） | 不要 |
-| `direct_mppi` | MPPI | `direct_dial_mpc` の単段サンプリング（MPPI）プリセットによる 10 Hz 非同期直接並進力制御 | 不要 |
-| `direct_ipc` | IPC-MPC | 安全飛行回廊（SFC）付き線形化 MPC（OSQP）による 10 Hz 非同期直接並進力制御 | 要（`install_scripts/osqp.sh`） |
+| `direct_ipc` | IPC-MPC | 安全飛行回廊（SFC）付き線形化 MPC（OSQP）による 10 Hz 非同期直接並進力制御（既定 `ipc_mpc_sfc_backend: firi`） | 要（`install_scripts/osqp.sh`） |
 
 ## 目次
 
@@ -46,14 +41,10 @@ guidance/
 │   ├── minco/                    # static_minco / replan_minco（MINCO + rebound障害物回避）
 │   ├── min_snap/                 # static_min_snap（並進オンリー：target_speed / max_accel）
 │   ├── rrt_star/                 # replan_rrt_star（OMPL RRT*＋Bスプライン，任意依存）
-│   ├── toppra/                   # static_toppra（TOPP-RA，任意依存）
 │   ├── gcopter_minco/            # replan_gcopter（SFC＋6-DoF MINCO 局所再計画）
 │   ├── scp_gusto/                # replan_gusto（GuSTO SCP 局所再計画，OSQP 任意依存）
-│   ├── ct_scvx/                  # replan_ct_scvx（連続時間 SCvx 局所再計画，OSQP 任意依存）
-│   ├── corridor_qp/              # replan_corridor_qp（SFC＋QP 局所再計画，OSQP 任意依存）
-│   ├── astrobee_qp/              # replan_astrobee_qp（Astrobee 方式 QP 局所再計画，OSQP 任意依存）
-│   ├── dynus/                    # replan_dynus（DYNUS 方式局所再計画，OSQP 任意依存）
-│   ├── dial_mpc/                 # direct_dial_mpc / direct_mppi（10 Hz サンプリングベース直接並進力 MPC）
+│   ├── scvx/                     # replan_scvx（FOH-SCvx 局所再計画，OSQP 任意依存）
+│   ├── dial_mpc/                 # direct_dial_mpc（10 Hz 拡散アニーリング型サンプリングベース直接並進力 MPC）
 │   └── ipc_mpc/                  # direct_ipc（10 Hz SFC＋OSQP 直接並進力 MPC，OSQP 任意依存）
 ├── trajectory_tracking/          # 追従器（Base / Static / Replan / DirectForce）
 ├── align/                        # 事前・到着時の姿勢合わせ（SLERP + 台形ランプ）
@@ -150,7 +141,7 @@ python3 gnc_py/tools/gazebo/move_to_cancel_brake_test.py inspection_entry_2
 | --- | --- | --- |
 | `fast`（既定） | 障害物がない場所を速く移動 | `static_minco`，`attitude_reference_mode: fixed`，出発前・到着時の姿勢合わせなし，障害物回避なし |
 | `avoidance` | 深度または仮想障害物を避けて移動 | `replan_minco`，`attitude_reference_mode: face_travel`，出発前・到着時の姿勢合わせあり，1 秒ごとの非同期再計画，障害物回避あり，A\* 大域経路，local 速度上限 `0.15 m/s` |
-| `custom` | 個別パラメータをそのまま使用（比較・実験・注視移動） | プロファイルによる上書きなし．`guidance.trajectory_tracking_mode`（`static_min_snap`・`replan_rrt_star`・`static_toppra`・`replan_gcopter`・`replan_gusto`・`replan_ct_scvx`・`replan_corridor_qp`・`replan_astrobee_qp`・`replan_dynus`・`direct_dial_mpc`・`direct_mppi`・`direct_ipc` 等）や `attitude_reference_mode: look_at` を直接指定 |
+| `custom` | 個別パラメータをそのまま使用（比較・実験・注視移動） | プロファイルによる上書きなし．`guidance.trajectory_tracking_mode`（`static_min_snap`・`replan_rrt_star`・`replan_gcopter`・`replan_gusto`・`replan_scvx`・`direct_dial_mpc`・`direct_ipc` 等）や `attitude_reference_mode: look_at` を直接指定 |
 
 障害物回避プロファイルへ切り替えます．
 
@@ -170,9 +161,8 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 
 - `avoidance` を使うには，起動時に `guidance.obstacle_source: depth` または `boxes` を設定しておく必要があります．`depth` で新鮮な深度フレームを受け取っていない場合は goal を abort します．
 - `replan_rrt_star` は C++（`gnc_cpp/src/guidance/rrt_star/local_planner.cpp`）で計算します．任意依存のため，利用前に `bash install_scripts/ompl_rrt.sh` を実行して `sobits_intball2_gnc_cpp` を再ビルドしてください．
-- `static_toppra` も任意依存です．利用前に `bash install_scripts/toppra.sh` を実行してください．
-- `replan_gcopter`・`replan_gusto`・`replan_ct_scvx`・`replan_corridor_qp`・`replan_astrobee_qp`・`replan_dynus` および `direct_dial_mpc`・`direct_mppi`・`direct_ipc` は `motion_profile: custom`，`attitude_reference_mode: face_travel`，`global_planner: astar`，`obstacle_source: depth` が必要です（`via_waypoints` は非対応）．
-- `replan_gusto`・`replan_ct_scvx`・`replan_corridor_qp`・`replan_astrobee_qp`・`replan_dynus`・`direct_ipc` は C++ ソルバが任意依存の OSQP を使用するため，利用前に `bash install_scripts/osqp.sh` を実行して `sobits_intball2_gnc_cpp` を再ビルドしてください．
+- `replan_gcopter`・`replan_gusto`・`replan_scvx` および `direct_dial_mpc`・`direct_ipc` は `motion_profile: custom`，`attitude_reference_mode: face_travel`，`global_planner: astar`，`obstacle_source: depth` が必要です（`via_waypoints` は非対応）．
+- `replan_gusto`・`replan_scvx`・`direct_ipc` は C++ ソルバが任意依存の OSQP を使用するため，利用前に `bash install_scripts/osqp.sh` を実行して `sobits_intball2_gnc_cpp` を再ビルドしてください．
 
 [上に戻る](#目次)
 
@@ -187,14 +177,10 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
    - `replan_minco`: ゴールまでの global 軌道を一度だけ作り，先読み距離先までの local 軌道を 1 秒ごとに作り直します（EGO-Planner-v2 と同じ構成）．最初の global 軌道を作れなければ `static_minco` へフォールバックします．
    - `static_min_snap`: minimum snap（Mellinger & Kumar 2011）で一度だけ計画した軌道．区間時間を区間の長さに比例して決め，比を最適化し（`min_snap_optimize_segment_times`），速度 `target_speed`・加速度上限（`max_accel`）のどちらかが上限ちょうどになるように時間スケーリングします．24 面レンチ包絡は考慮せず，移動中の姿勢は開始時のまま固定です（`face_travel` / `look_at` は無視されます）．
    - `replan_rrt_star`（任意依存: OMPL）: OMPL `RRTstar` → `partialShortcutPath` → `smoothBSpline` の経路を作り，追従点（`v_des = a_des = 0`）を出力します（Nishishita et al., IAC-22 相当）．残りの経路が衝突したら別スレッドで再計画し，姿勢は共通の `guidance.attitude_reference_mode` に従います．時間で決まる軌道がないため，追従点がゴールに達してから位置の収束を待ちます．
-   - `static_toppra`（任意依存: `toppra`）: TOPP-RA による時間最適経路パラメータ化軌道．
    - `replan_gcopter`: 共通の `planners/common/`（大域 A\* 経路の先読み・局所誘導）と `trajectory_tracking/`（非同期追従器 `ReplanTrajectoryTracker`）上で，安全飛行回廊（SFC）と 6-DoF MINCO を C++ で解く 1 Hz 局所再計画（`face_travel`・`global_planner: astar`・`obstacle_source: depth` 専用）．
    - `replan_gusto`（任意依存: OSQP）: `replan_gcopter` と同じ共通基盤上で，GuSTO 方式の逐次凸計画法（SCP）を C++＋OSQP で解く 1 Hz 局所再計画．
-   - `replan_ct_scvx`（任意依存: OSQP）: `replan_gcopter` と同じ共通基盤上で，連続時間制約充足付き逐次凸化（CT-SCvx）を C++＋OSQP で解く 1 Hz 局所再計画．
-   - `replan_corridor_qp`（任意依存: OSQP）: `replan_gcopter` と同じ共通基盤上で，安全飛行回廊（SFC）上の多項式 QP を C++＋OSQP で解く 1 Hz 局所再計画．
-   - `replan_astrobee_qp`（任意依存: OSQP）: `replan_gcopter` と同じ共通基盤上で，NASA Astrobee 方式の凸 QP を C++＋OSQP で解く 1 Hz 局所再計画．
-   - `replan_dynus`（任意依存: OSQP）: `replan_gcopter` と同じ共通基盤上で，動的障害物追跡と能動 Yaw を含む DYNUS 方式 MINVO QP を C++＋OSQP で解く 1 Hz 局所再計画．
-   - `direct_dial_mpc` / `direct_mppi` / `direct_ipc`（`direct_ipc` は OSQP 任意依存）: `DirectForceTracker` 上で 10 Hz 非同期 MPC ソルバを実行し，world 座標系の並進力指令を `/gnc/direct_force_cmd`（50 Hz 保持・タイムアウト監視付き）へ，同期した姿勢参照を `/gnc/trajectory_setpoint` へ出力します．予測ホライズンは `/gnc/trajectory_path_speed_local` に可視化されます．
+   - `replan_scvx`（任意依存: OSQP）: `replan_gcopter` と同じ共通基盤上で，サブサンプリング FOH 離散化による逐次凸化（FOH-SCvx，Malyuta et al. 2022）を C++＋OSQP で解く 1 Hz 局所再計画．
+   - `direct_dial_mpc` / `direct_ipc`（`direct_ipc` は OSQP 任意依存）: `DirectForceTracker` 上で 10 Hz 非同期 MPC ソルバを実行し，world 座標系の並進力指令を `/gnc/direct_force_cmd`（50 Hz 保持・タイムアウト監視付き）へ，同期した姿勢参照を `/gnc/trajectory_setpoint` へ出力します．予測ホライズンは `/gnc/trajectory_path_speed_local` に可視化されます．
    - 軌道を作れないときは goal を `TERMINATE_ABORTED` で返し，4 と同じ制動で停止します．
    - 計画時間が過ぎても，位置誤差が `align_pos_tolerance_m` 以下に `align_pos_settle_time` 秒続くまで待ちます（最大 `align_pos_timeout` 秒）．
 3. **到着時の姿勢合わせ**（`align_at_arrival`）: 目標姿勢へ合わせます．`/gnc/checkpoints` で静止保持，最大 `align_timeout` 秒．
@@ -230,7 +216,7 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | `/gnc/global_corridor_astar` | `nav_msgs/Path` | `global_planner: astar` で出発前に作った A\* shortcut 後の折線（transient local，表示のみ） |
 | `/gnc/local_plan_path` | `nav_msgs/Path` | `replan_rrt_star` 等の局所計画経路の RViz 表示（transient local，表示のみ） |
 | `/gnc/tracking_point` | `visualization_msgs/Marker` | 追従点マーカー（表示のみ） |
-| `/gnc/guidance_method_label` | `rviz_2d_overlay_msgs/OverlayText` | RViz 左上の状態表示（制御モード・手法・姿勢・速度上限・推定速度・再計画の遅れ，5 Hz，表示のみ，`rviz_2d_overlay_msgs` が無ければ発行しない） |
+| `/gnc/guidance_method_label` | `rviz_2d_overlay_msgs/OverlayText` | RViz 左上の状態表示（制御モード・実効手法/プロファイル・姿勢・再計画の遅れ・推定速度 `est speed`・速度上限 `speed cap`，5 Hz，表示のみ，`rviz_2d_overlay_msgs` が無ければ発行しない） |
 | `/gnc/sfc_markers` | `visualization_msgs/MarkerArray` | Safe Flight Corridor の多面体ワイヤーフレーム／半透明面の RViz 表示（再構築時のみ更新，transient local） |
 | `/gnc/look_at_markers` | `visualization_msgs/MarkerArray` | `look_at` 時のカメラ FOV フラスタム・注視対象・視線（LOS）の RViz 表示 |
 | `/guidance/obstacles_active` | `visualization_msgs/MarkerArray` | 現在の障害物地図に入っている仮想の箱の一覧（RViz 表示，transient local） |
@@ -256,7 +242,7 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | パラメータ名 | 役割 | デフォルト値 |
 | --- | --- | --- |
 | `guidance.motion_profile` | 移動プロファイル（`fast` / `avoidance` / `custom`）．`fast` / `avoidance` は対応する追従・姿勢・MINCO 回避設定を goal ごとに上書きし，`custom` は上書きしない | `fast` |
-| `guidance.trajectory_tracking_mode` | 軌道追従・直接力方式（`static_minco` / `static_min_snap` / `replan_minco` / `replan_rrt_star`［任意］ / `static_toppra`［任意］ / `replan_gcopter` / `replan_gusto`［任意］ / `replan_ct_scvx`［任意］ / `replan_corridor_qp`［任意］ / `replan_astrobee_qp`［任意］ / `replan_dynus`［任意］ / `direct_dial_mpc` / `direct_mppi` / `direct_ipc`［任意］） | `static_minco` |
+| `guidance.trajectory_tracking_mode` | 軌道追従・直接力方式（`static_minco` / `static_min_snap` / `replan_minco` / `replan_rrt_star`［任意］ / `replan_gcopter` / `replan_gusto`［任意］ / `replan_scvx`［任意］ / `direct_dial_mpc` / `direct_ipc`［任意］） | `static_minco` |
 | `guidance.via_waypoints` | 経由点の TF フレーム名の配列（順に経由）．`['']` で経由なし | `['']` |
 | `guidance.attitude_reference_mode` | 移動中の姿勢参照（`fixed` / `face_travel` / `look_at`）．`fast` / `avoidance` ではプロファイルが上書き（明示指定時は維持） | `face_travel` |
 | `guidance.look_at_target_frame` | `look_at` で注視する TF フレーム名（非空なら最優先・動的対象に対応） | `""` |
@@ -324,6 +310,7 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | `guidance.gcopter_replan_period` | 局所再計画周期 [s] | `1.0` |
 | `guidance.gcopter_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
 | `guidance.gcopter_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
+| `guidance.gcopter_sfc_backend` | 安全飛行回廊（SFC）生成バックエンド（`box` / `emvp` / `firi`，ゴール開始時反映） | `box` |
 
 ### GuSTO 局所再計画（`replan_gusto`，任意依存: OSQP）
 
@@ -336,49 +323,16 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | `guidance.gusto_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
 | `guidance.gusto_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
 
-### CT-SCvx 局所再計画（`replan_ct_scvx`，任意依存: OSQP）
+### FOH-SCvx 局所再計画（`replan_scvx`，任意依存: OSQP）
 
-`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_ct_scvx` で使用します（要 `install_scripts/osqp.sh`＋`sobits_intball2_gnc_cpp` 再ビルド，および `replan_gcopter` と同じ前提条件）．
-
-| パラメータ名 | 役割 | デフォルト値 |
-| --- | --- | --- |
-| `guidance.ct_scvx_local_max_vel` | 局所軌道の速度上限 [m/s] | `0.15` |
-| `guidance.ct_scvx_replan_period` | 局所再計画周期 [s] | `1.0` |
-| `guidance.ct_scvx_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
-| `guidance.ct_scvx_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
-
-### Corridor QP 局所再計画（`replan_corridor_qp`，任意依存: OSQP）
-
-`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_corridor_qp` で使用します（要 `install_scripts/osqp.sh`＋`sobits_intball2_gnc_cpp` 再ビルド，および `replan_gcopter` と同じ前提条件）．
+`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_scvx` で使用します（要 `install_scripts/osqp.sh`＋`sobits_intball2_gnc_cpp` 再ビルド，および `replan_gcopter` と同じ前提条件）．
 
 | パラメータ名 | 役割 | デフォルト値 |
 | --- | --- | --- |
-| `guidance.corridor_qp_local_max_vel` | 局所軌道の速度上限 [m/s] | `0.15` |
-| `guidance.corridor_qp_replan_period` | 局所再計画周期 [s] | `1.0` |
-| `guidance.corridor_qp_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
-| `guidance.corridor_qp_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
-
-### Astrobee QP 局所再計画（`replan_astrobee_qp`，任意依存: OSQP）
-
-`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_astrobee_qp` で使用します（要 `install_scripts/osqp.sh`＋`sobits_intball2_gnc_cpp` 再ビルド，および `replan_gcopter` と同じ前提条件）．
-
-| パラメータ名 | 役割 | デフォルト値 |
-| --- | --- | --- |
-| `guidance.astrobee_qp_local_max_vel` | 局所軌道の速度上限 [m/s] | `0.15` |
-| `guidance.astrobee_qp_replan_period` | 局所再計画周期 [s] | `1.0` |
-| `guidance.astrobee_qp_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
-| `guidance.astrobee_qp_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
-
-### DYNUS 局所再計画（`replan_dynus`，任意依存: OSQP）
-
-`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: replan_dynus` で使用します（要 `install_scripts/osqp.sh`＋`sobits_intball2_gnc_cpp` 再ビルド，および `replan_gcopter` と同じ前提条件）．
-
-| パラメータ名 | 役割 | デフォルト値 |
-| --- | --- | --- |
-| `guidance.dynus_local_max_vel` | 局所軌道の速度上限 [m/s] | `0.15` |
-| `guidance.dynus_replan_period` | 局所再計画周期 [s] | `1.0` |
-| `guidance.dynus_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
-| `guidance.dynus_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
+| `guidance.scvx_local_max_vel` | 局所軌道の速度上限 [m/s] | `0.15` |
+| `guidance.scvx_replan_period` | 局所再計画周期 [s] | `1.0` |
+| `guidance.scvx_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.3` |
+| `guidance.scvx_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `20.0` |
 
 ### DIAL-MPC 直接並進力制御（`direct_dial_mpc`）
 
@@ -393,21 +347,7 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | `guidance.dial_mpc_n_diffuse` | 拡散アニーリング反復回数 | `3` |
 | `guidance.dial_mpc_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.30` |
 | `guidance.dial_mpc_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `18.0` |
-| `guidance.dial_mpc_stale_timeout` | ソルバ応答途絶とみなす経過時間閾値 [s] | `0.30` |
-
-### MPPI 直接並進力制御（`direct_mppi`）
-
-`guidance.motion_profile: custom` かつ `guidance.trajectory_tracking_mode: direct_mppi` で使用します（追加依存なし，`replan_gcopter` と同じ前提条件）．
-
-| パラメータ名 | 役割 | デフォルト値 |
-| --- | --- | --- |
-| `guidance.mppi_local_max_vel` | 局所目標速度の上限 [m/s] | `0.15` |
-| `guidance.mppi_control_dt` | 10 Hz 非同期ソルバの制御周期 [s] | `0.10` |
-| `guidance.mppi_horizon` | MPC 予測ホライズンステップ数 | `25` |
-| `guidance.mppi_n_sample` | ロールアウト標本数 | `512` |
-| `guidance.mppi_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.30` |
-| `guidance.mppi_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `18.0` |
-| `guidance.mppi_stale_timeout` | ソルバ応答途絶とみなす経過時間閾値 [s] | `0.30` |
+| `guidance.dial_mpc_stale_timeout` | ソルバ応答途絶とみなす経過時間閾値 [s] | `0.80`（yaml） / `0.30`（コード既定） |
 
 ### IPC-MPC 直接並進力制御（`direct_ipc`，任意依存: OSQP）
 
@@ -421,7 +361,8 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | `guidance.ipc_mpc_dt` | MPC 内部離散化時間刻み [s] | `0.35` |
 | `guidance.ipc_goal_facing_hold_m` | ゴールからこの距離 [m] 以内では姿勢を固定 | `0.30` |
 | `guidance.ipc_path_facing_max_rate_deg` | `face_travel` 時の姿勢回転速度上限 [deg/s] | `18.0` |
-| `guidance.ipc_stale_timeout` | ソルバ応答途絶とみなす経過時間閾値 [s] | `0.30` |
+| `guidance.ipc_stale_timeout` | ソルバ応答途絶とみなす経過時間閾値 [s] | `0.80`（yaml） / `0.30`（コード既定） |
+| `guidance.ipc_mpc_sfc_backend` | 安全飛行回廊（SFC）生成バックエンド（`box` / `emvp` / `firi`，ゴール開始時反映） | `firi` |
 
 ### 姿勢合わせ・到着判定
 
