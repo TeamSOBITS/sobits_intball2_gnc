@@ -134,6 +134,62 @@ def test_human_mesh_capsule_fallback_and_dae_discovery(tmp_path: Path, monkeypat
     assert sc.obstacles[0].source_mode == "dae"
 
 
+def test_load_dae_triangles_applies_visual_scene_matrix(tmp_path: Path):
+    dae_text = textwrap.dedent(
+        """\
+        <?xml version="1.0" encoding="utf-8"?>
+        <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+          <asset>
+            <unit name="meter" meter="1"/>
+            <up_axis>Z_UP</up_axis>
+          </asset>
+          <library_geometries>
+            <geometry id="tri-mesh" name="tri">
+              <mesh>
+                <source id="tri-positions">
+                  <float_array id="tri-positions-array" count="9">0 0 0 1 0 0 0 2 0</float_array>
+                </source>
+                <vertices id="tri-vertices">
+                  <input semantic="POSITION" source="#tri-positions"/>
+                </vertices>
+                <triangles count="1">
+                  <input semantic="VERTEX" source="#tri-vertices" offset="0"/>
+                  <p>0 1 2</p>
+                </triangles>
+              </mesh>
+            </geometry>
+          </library_geometries>
+          <library_visual_scenes>
+            <visual_scene id="Scene" name="Scene">
+              <node id="Parent" type="NODE">
+                <matrix sid="transform">1 0 0 10  0 1 0 20  0 0 1 30  0 0 0 1</matrix>
+                <node id="Child" type="NODE">
+                  <matrix sid="transform">0 -1 0 0  1 0 0 0  0 0 2 0  0 0 0 1</matrix>
+                  <instance_geometry url="#tri-mesh"/>
+                </node>
+              </node>
+            </visual_scene>
+          </library_visual_scenes>
+        </COLLADA>
+        """
+    )
+    dae_file = tmp_path / "transformed.dae"
+    dae_file.write_text(dae_text, encoding="utf-8")
+
+    verts, faces = load_dae_triangles(dae_file)
+    expected = np.array(
+        [
+            [10.0, 20.0, 30.0],   # (0, 0, 0) -> (10, 20, 30)
+            [10.0, 21.0, 30.0],   # (1, 0, 0) -> (0, 1, 0) + (10, 20, 30)
+            [8.0, 20.0, 30.0],    # (0, 2, 0) -> (-2, 0, 0) + (10, 20, 30)
+        ],
+        dtype=np.float64,
+    )
+    assert verts.shape == (3, 3)
+    assert faces.shape == (1, 3)
+    assert np.allclose(verts, expected, atol=1e-6)
+
+
 def test_look_at_metrics_computation():
     ssot = load_defaults()
     n = 50
