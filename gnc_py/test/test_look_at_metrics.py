@@ -248,3 +248,39 @@ class TestMoveToFullAnalysisCliDefaults:
             mod.resolve_snapshot_topic("main", "/custom/image_raw")
             == "/custom/image_raw"
         )
+
+
+class TestDualBodyAndCameraMetrics:
+    def test_dual_metrics_reports_both_body_and_camera_los_error(self):
+        from sobits_intball2_gnc.guidance.evaluation.look_at_metrics import (
+            compute_camera_pos_from_body,
+            evaluate_look_at_dual,
+        )
+        from sobits_intball2_gnc.guidance.utils.attitude_reference import compute_look_at_quat
+
+        t_bc = np.array([0.14, 0.05, 0.0])
+        target = np.array([2.0, 0.0, 0.0])
+        body_pos = np.array([[0.0, 0.0, 0.0], [0.5, 0.2, 0.0], [1.0, -0.3, 0.1]])
+        body_quat = np.array([
+            compute_look_at_quat(bp, target, camera_offset_body=t_bc)
+            for bp in body_pos
+        ])
+        t = np.array([0.0, 1.0, 2.0])
+
+        dual = evaluate_look_at_dual(
+            t, body_pos, body_quat, target, camera_offset_body=t_bc, camera="stereo"
+        )
+        # Camera-frame LOS error is ~0 deg; body-center pointing error reflects lateral parallax (> 1 deg)
+        assert dual["summary"]["theta_err_mean_deg"] < 1e-5
+        assert dual["summary"]["camera_theta_err_mean_deg"] == pytest.approx(
+            dual["summary"]["theta_err_mean_deg"], abs=1e-12
+        )
+        assert dual["summary"]["body_theta_err_mean_deg"] > 1.0
+        assert dual["body_theta_err_deg"].shape == (3,)
+
+        # Backwards compatibility: evaluate_look_at without body_pos/body_quat keeps legacy keys
+        cam_pos = compute_camera_pos_from_body(body_pos, body_quat, camera_offset_body=t_bc)
+        legacy = evaluate_look_at(t, cam_pos, body_quat, target, camera="stereo")
+        assert "body_theta_err_deg" not in legacy
+        assert "body_theta_err_mean_deg" not in legacy["summary"]
+        assert legacy["summary"]["theta_err_mean_deg"] < 1e-5

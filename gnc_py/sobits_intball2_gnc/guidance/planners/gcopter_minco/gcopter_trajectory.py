@@ -94,12 +94,22 @@ class GcopterTrajectory:
         pos, vel, acc = self.sample_many([float(t)])
         return pos[0], vel[0], acc[0]
 
+    def sample_jerk_many(self, times) -> np.ndarray:
+        """Sample jerk ``(N, 3)`` at an array of timestamps clipped to ``[0, duration]``."""
+        t_arr = np.asarray(times, dtype=float)
+        if t_arr.ndim != 1:
+            raise ValueError("times must be a 1D array")
+        if t_arr.size == 0:
+            return np.zeros((0, 3), dtype=float)
+
+        idx, tau = self._locate(t_arr)
+        cf = self.coeffs[idx]
+        jw = np.stack([6.0 * np.ones_like(tau), 24.0 * tau, 60.0 * (tau ** 2)], axis=1)
+        return np.einsum("nk,njk->nj", jw, cf[:, :, 3:6])
+
     def sample_jerk(self, t: float):
         """Sample jerk ``(3,)`` at scalar ``t`` clipped to ``[0, duration]``."""
-        idx, tau_arr = self._locate([float(t)])
-        c = self.coeffs[int(idx[0])]
-        tau = float(tau_arr[0])
-        return 6.0 * c[:, 3] + 24.0 * c[:, 4] * tau + 60.0 * c[:, 5] * (tau ** 2)
+        return self.sample_jerk_many([float(t)])[0]
 
     def slice_from(self, t: float) -> "GcopterTrajectory":
         """Build an exact GcopterTrajectory for the remaining portion from ``t``."""

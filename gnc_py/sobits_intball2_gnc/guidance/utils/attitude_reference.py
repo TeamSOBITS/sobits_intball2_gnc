@@ -23,6 +23,7 @@ from sobits_intball2_gnc.control.utils.quat_math import quat_conj, quat_mul
 IDENTITY_QUAT = np.array([0.0, 0.0, 0.0, 1.0])
 ATTITUDE_MODES = frozenset({"fixed", "face_travel", "look_at"})
 DEFAULT_LOOK_AT_MIN_DISTANCE = 1e-3
+DEFAULT_CAMERA_OFFSET_MARGIN = 0.05
 
 
 def resolve_attitude_mode(attitude_mode=None, face_travel=True):
@@ -93,11 +94,64 @@ def compute_q_des(v_des, prev_q_des, speed_threshold, forward_axis=(1.0, 0.0, 0.
     )
 
 
+def _effective_look_at_axis(forward_axis, dist, camera_offset_body=(0.0, 0.0, 0.0),
+                            margin=DEFAULT_CAMERA_OFFSET_MARGIN):
+    """Return the unit body-frame vector that aligns an offset camera's optical axis
+    with a target at distance ``dist`` from the body center.
+
+    For a camera rigidly mounted at body-frame position ``t_bc = camera_offset_body``
+    with unit optical axis ``f_b = forward_axis / ||forward_axis||``, exact
+    line-of-sight aiming requires ``R @ (t_bc + s * f_b) = target_pos - own_pos``
+    for ``s > 0``. Equating norms gives ``s = sqrt(dist^2 - ||t_perp||^2) - t_par``,
+    where ``t_par = dot(t_bc, f_b)`` and ``t_perp = t_bc - t_par * f_b``.
+
+    When ``camera_offset_body`` is zero (default) or ``dist <= ||t_bc|| + margin``
+    (near-field singularity guard), falls back cleanly to body-center aiming ``f_b``.
+    """
+    fwd = np.asarray(forward_axis, dtype=float)
+    fwd_norm = float(np.linalg.norm(fwd))
+    if fwd_norm < 1e-12:
+        raise ValueError("forward_axis must be non-zero")
+    f_unit = fwd / fwd_norm
+
+    if camera_offset_body is None:
+        return f_unit
+    t_bc = np.asarray(camera_offset_body, dtype=float).reshape(-1)
+    if t_bc.size != 3 or not np.all(np.isfinite(t_bc)):
+        raise ValueError("camera_offset_body must be a finite 3-vector")
+    t_norm = float(np.linalg.norm(t_bc))
+    if t_norm < 1e-12:
+        return f_unit
+    if not np.isfinite(dist) or dist <= t_norm + float(margin):
+        return f_unit
+
+    t_par = float(np.dot(t_bc, f_unit))
+    t_perp = t_bc - t_par * f_unit
+    perp_sq = float(np.dot(t_perp, t_perp))
+    radicand = float(dist) * float(dist) - perp_sq
+    if radicand <= 0.0:
+        return f_unit
+    s = float(np.sqrt(radicand)) - t_par
+    if s <= 0.0:
+        return f_unit
+    v_body = t_bc + s * f_unit
+    v_norm = float(np.linalg.norm(v_body))
+    if v_norm < 1e-12:
+        return f_unit
+    return v_body / v_norm
+
+
 def compute_look_at_q_des(own_pos, target_pos, prev_q_des, forward_axis=(1.0, 0.0, 0.0),
                           min_distance=DEFAULT_LOOK_AT_MIN_DISTANCE,
-                          dt=None, max_angular_rate=None):
+                          dt=None, max_angular_rate=None,
+                          camera_offset_body=(0.0, 0.0, 0.0)):
     """Return ``q_des`` that points ``forward_axis`` (body frame) from ``own_pos``
     toward ``target_pos`` with roll preservation, rate limiting, and singularity hold.
+
+    If ``camera_offset_body`` (``t_bc``) is non-zero and ``dist > ||t_bc|| + margin``,
+    the body orientation is solved so the offset camera's optical axis passes
+    exactly through ``target_pos`` (enabling stereo single-eye aiming); inside the
+    near-field singularity radius it falls back cleanly to body-center aiming.
 
     If ``target_pos`` or ``own_pos`` is ``None`` (e.g. TF missing), contains
     non-finite values, or ``||target_pos - own_pos|| < min_distance``,
@@ -110,11 +164,18 @@ def compute_look_at_q_des(own_pos, target_pos, prev_q_des, forward_axis=(1.0, 0.
     target_pos = np.asarray(target_pos, dtype=float)
     if own_pos.shape != (3,) or target_pos.shape != (3,):
         return _hold_quat(prev_q_des)
+    direction = target_pos - own_pos
+    if not np.all(np.isfinite(direction)):
+        return _hold_quat(prev_q_des)
+    dist = float(np.linalg.norm(direction))
+    effective_axis = _effective_look_at_axis(
+        forward_axis, dist, camera_offset_body=camera_offset_body
+    )
     return _align_axis_q_des(
-        target_pos - own_pos,
+        direction,
         min_distance,
         prev_q_des,
-        forward_axis=forward_axis,
+        forward_axis=effective_axis,
         dt=dt,
         max_angular_rate=max_angular_rate,
     )
@@ -124,7 +185,8 @@ def compute_attitude_q_des(attitude_mode, *, prev_q_des, v_des=None, own_pos=Non
                            target_pos=None, speed_threshold=0.02,
                            forward_axis=(1.0, 0.0, 0.0),
                            min_distance=DEFAULT_LOOK_AT_MIN_DISTANCE,
-                           dt=None, max_angular_rate=None):
+                           dt=None, max_angular_rate=None,
+                           camera_offset_body=(0.0, 0.0, 0.0)):
     """Dispatch ``q_des`` computation for ``fixed``, ``face_travel``, or ``look_at``."""
     mode = resolve_attitude_mode(attitude_mode)
     if mode == "fixed":
@@ -148,16 +210,19 @@ def compute_attitude_q_des(attitude_mode, *, prev_q_des, v_des=None, own_pos=Non
         min_distance=min_distance,
         dt=dt,
         max_angular_rate=max_angular_rate,
+        camera_offset_body=camera_offset_body,
     )
 
 
-def compute_look_at_quat(own_pos, target_pos, forward_axis=(1.0, 0.0, 0.0)):
+def compute_look_at_quat(own_pos, target_pos, forward_axis=(1.0, 0.0, 0.0),
+                         camera_offset_body=(0.0, 0.0, 0.0)):
     """Return the quaternion that points ``forward_axis`` (body frame) at
     ``target_pos`` from ``own_pos`` (both in the same reference frame).
 
     A one-shot version of the "look at a point" policy (docs/
     movement_mode_design.md): unlike :func:`compute_look_at_q_des`, there is no
-    ``prev_q_des``/rate-limiting/singularity-hold here.
+    ``prev_q_des``/rate-limiting/singularity-hold here. Supports optional
+    ``camera_offset_body`` with near-field fallback to body-center aiming.
 
     Raises ``ValueError`` if ``own_pos`` and ``target_pos`` coincide (no
     direction to look at).
@@ -165,10 +230,13 @@ def compute_look_at_quat(own_pos, target_pos, forward_axis=(1.0, 0.0, 0.0)):
     own_pos = np.asarray(own_pos, dtype=float)
     target_pos = np.asarray(target_pos, dtype=float)
     direction = target_pos - own_pos
-    distance = np.linalg.norm(direction)
+    distance = float(np.linalg.norm(direction))
     if distance < 1e-9:
         raise ValueError("own_pos and target_pos coincide; no look-at direction")
-    return _shortest_arc_quat(np.asarray(forward_axis, dtype=float), direction / distance)
+    effective_axis = _effective_look_at_axis(
+        forward_axis, distance, camera_offset_body=camera_offset_body
+    )
+    return _shortest_arc_quat(effective_axis, direction / distance)
 
 
 def compute_camera_relative_quat(q_target, from_axis, to_axis):

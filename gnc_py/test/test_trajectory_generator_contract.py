@@ -5,15 +5,12 @@ BaseTrajectoryGenerator implementation must satisfy).
 import numpy as np
 import pytest
 
-from sobits_intball2_gnc.guidance.planners.toppra.hermite_spline_trajectory_generator import (
-    HermiteSplineTrajectoryGenerator,
-)
 from sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory_generator import (
     MinSnapTrajectoryGenerator,
 )
 from sobits_intball2_gnc.guidance.utils.polynomial import evaluate_vector
 
-GENERATOR_CLASSES = [HermiteSplineTrajectoryGenerator, MinSnapTrajectoryGenerator]
+GENERATOR_CLASSES = [MinSnapTrajectoryGenerator]
 
 WAYPOINTS = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.5, 0.0], [0.0, 1.5, 1.0]]
 SEGMENT_TIMES = [3.0, 2.0, 4.0]

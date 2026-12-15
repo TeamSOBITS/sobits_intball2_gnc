@@ -48,19 +48,14 @@ def test_planning_context_waypoints_and_defaults():
 
 def test_default_registry_matches_trajectory_tracking_modes():
     assert set(DEFAULT_TRACKER_BUILDERS.keys()) == {
-        "static_toppra",
         "static_minco",
         "static_min_snap",
         "replan_minco",
         "replan_rrt_star",
         "replan_gcopter",
         "replan_gusto",
-        "replan_ct_scvx",
-        "replan_corridor_qp",
-        "replan_astrobee_qp",
-        "replan_dynus",
+        "replan_scvx",
         "direct_dial_mpc",
-        "direct_mppi",
         "direct_ipc",
     }
     assert TRAJECTORY_TRACKING_MODES == frozenset(DEFAULT_TRACKER_BUILDERS.keys())
@@ -232,3 +227,200 @@ def test_direct_ipc_builder_rejects_via_waypoints():
     )
     with pytest.raises(TrajectoryBuildError, match="via_waypoints"):
         builder.build_from_context("direct_ipc", ctx, {"async_solve": False})
+
+
+def test_sfc_backend_defaults_match_between_guidance_params_and_yaml():
+    import os
+    import yaml
+    from sobits_intball2_gnc.guidance.guidance_params import (
+        GUIDANCE_PARAM_DEFAULTS,
+        SFC_BACKEND_PARAMS,
+        STATIC_PARAMS,
+    )
+
+    expected = {
+        "gcopter_sfc_backend": "box",
+        "ipc_mpc_sfc_backend": "firi",
+    }
+    yaml_path = os.path.join(
+        os.path.dirname(__file__), "..", "config", "gnc_params.yaml"
+    )
+    with open(yaml_path, "r", encoding="utf-8") as fh:
+        yaml_data = yaml.safe_load(fh)
+    guidance_cfg = yaml_data["/**"]["ros__parameters"]["guidance"]
+
+    for short_name, default_val in expected.items():
+        full_name = "guidance." + short_name
+        assert GUIDANCE_PARAM_DEFAULTS[full_name] == default_val
+        assert guidance_cfg[short_name] == default_val
+        assert full_name in SFC_BACKEND_PARAMS
+        assert full_name not in STATIC_PARAMS
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("box", "box"),
+        ("emvp", "emvp"),
+        ("firi", "firi"),
+        ("BOX", "box"),
+        (" Emvp ", "emvp"),
+        ("FIRI", "firi"),
+    ],
+)
+def test_validate_sfc_backend_accepts_valid_values(raw, expected):
+    from sobits_intball2_gnc.guidance.guidance_params import validate_sfc_backend
+
+    assert validate_sfc_backend("guidance.gcopter_sfc_backend", raw) == expected
+
+
+@pytest.mark.parametrize("invalid", ["", " ", "bogus", "poly", "iris", 123, None])
+def test_validate_sfc_backend_rejects_invalid_values(invalid):
+    from sobits_intball2_gnc.guidance.guidance_params import validate_sfc_backend
+
+    with pytest.raises(ValueError, match="guidance.gcopter_sfc_backend"):
+        validate_sfc_backend("guidance.gcopter_sfc_backend", invalid)
+
+
+def test_goal_sfc_backends_reads_and_validates_node_parameters():
+    from types import SimpleNamespace
+    from sobits_intball2_gnc.guidance.guidance_params import goal_sfc_backends
+
+    class _FakeNode:
+        def __init__(self, values):
+            self._values = values
+
+        def get_parameter(self, name):
+            return SimpleNamespace(value=self._values[name])
+
+    node = _FakeNode({
+        "guidance.gcopter_sfc_backend": "BOX",
+        "guidance.ipc_mpc_sfc_backend": "firi",
+    })
+    assert goal_sfc_backends(node) == {
+        "gcopter": "box",
+        "ipc_mpc": "firi",
+    }
+
+    bad_node = _FakeNode({
+        "guidance.gcopter_sfc_backend": "firi",
+        "guidance.ipc_mpc_sfc_backend": "invalid",
+    })
+    with pytest.raises(ValueError, match="guidance.ipc_mpc_sfc_backend"):
+        goal_sfc_backends(bad_node)
+
+
+def test_tracker_builder_set_sfc_backends_latches_and_forwards_to_builders():
+    builder = TrackerBuilder(
+        _DummyTf(), lambda _s: True, _DummyLogger(), 0.5, 0.05, 1.0, None, 3.2, None
+    )
+    captured = {}
+
+    for mode in ("replan_gcopter", "direct_ipc"):
+        def _make_spy(m):
+            def _spy(ctx, options):
+                captured[m] = dict(options)
+                return f"{m}_tracker", None
+            return _spy
+        builder.register(mode, _make_spy(mode))
+
+    ctx = builder.make_context([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
+
+    # Default latched values
+    builder.build_from_context("replan_gcopter", ctx)
+    builder.build_from_context("direct_ipc", ctx)
+    assert captured["replan_gcopter"]["sfc_backend"] == "box"
+    assert captured["direct_ipc"]["sfc_backend"] == "firi"
+
+    # Live update via set_sfc_backends
+    builder.set_sfc_backends(gcopter="firi", ipc_mpc="emvp")
+    builder.build_from_context("replan_gcopter", ctx)
+    builder.build_from_context("direct_ipc", ctx)
+    assert captured["replan_gcopter"]["sfc_backend"] == "firi"
+    assert captured["direct_ipc"]["sfc_backend"] == "emvp"
+
+    # Explicit option overrides latched default
+    builder.build_from_context("replan_gcopter", ctx, {"sfc_backend": "emvp"})
+    assert captured["replan_gcopter"]["sfc_backend"] == "emvp"
+
+    # Invalid backend rejected
+    with pytest.raises(ValueError, match="guidance.gcopter_sfc_backend"):
+        builder.set_sfc_backends(gcopter="invalid_backend")
+
+
+def test_tracker_builder_passes_sfc_backend_to_planner_configs(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import sobits_intball2_gnc.guidance.executor.tracker_builder as tb
+    import sobits_intball2_gnc.guidance.trajectory_tracking.replan_trajectory_tracker as rtt
+    import sobits_intball2_gnc.guidance.trajectory_tracking.direct_force_tracker as dft
+    import sobits_intball2_gnc.guidance.planners.ipc_mpc.ipc_mpc_local_planner as ipc_mod
+
+    if "sobits_intball2_gnc_cpp" not in sys.modules:
+        monkeypatch.setitem(
+            sys.modules,
+            "sobits_intball2_gnc_cpp",
+            SimpleNamespace(HAS_OSQP=True, HAS_IPC_MPC=True),
+        )
+
+    fake_obs = SimpleNamespace(
+        uses_depth=True,
+        grid=object(),
+        depth_bounds=(np.zeros(3), np.ones(3)),
+        inflation=0.2,
+    )
+    fake_env = (np.zeros((1, 6)), np.ones(1))
+    ctx = PlanningContext(
+        p0=[0.0, 0.0, 0.0],
+        q0=[0.0, 0.0, 0.0, 1.0],
+        p_target=[1.0, 0.0, 0.0],
+        attitude_mode="face_travel",
+        reference_route=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        obstacle_map=fake_obs,
+        wrench_envelope=fake_env,
+        mass=3.216,
+        inertia=0.0136,
+        pose_fn=lambda: (np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]), 1.0),
+        tf_fresh_fn=lambda _s: True,
+        logger=_DummyLogger(),
+    )
+
+    class _FakeTracker:
+        last_replan_solve_seconds = 0.01
+
+        def __init__(self, *args, **kwargs):
+            self.planner = kwargs.get("planner")
+
+    monkeypatch.setattr(rtt, "ReplanTrajectoryTracker", _FakeTracker)
+    monkeypatch.setattr(dft, "DirectForceTracker", _FakeTracker)
+
+    # 1. replan_gcopter -> GcopterConfig(sfc_backend="box")
+    gcopter_captured = {}
+
+    class _FakeGcopterPlanner:
+        def __init__(self, *args, **kwargs):
+            gcopter_captured["config"] = kwargs.get("config")
+
+    monkeypatch.setattr(tb, "_load_gcopter_planner", lambda: _FakeGcopterPlanner)
+    tb._build_replan_gcopter(ctx, {"sfc_backend": "box"})
+    assert gcopter_captured["config"] is not None
+    assert gcopter_captured["config"].sfc_backend == "box"
+
+    # 2. direct_ipc -> IpcMpcConfig(sfc_backend="box")
+    ipc_captured = {}
+
+    class _FakeIpcPlanner:
+        def __init__(self, *args, **kwargs):
+            ipc_captured["config"] = kwargs.get("config")
+
+    monkeypatch.setattr(ipc_mod, "has_ipc_mpc", lambda: True)
+    monkeypatch.setattr(ipc_mod, "IpcMpcLocalPlanner", _FakeIpcPlanner)
+    tb._build_direct_ipc(ctx, {"sfc_backend": "box"})
+    assert ipc_captured["config"] is not None
+    assert ipc_captured["config"].sfc_backend == "box"
+
+    # 3. Invalid sfc_backend raises TrajectoryBuildError in each builder
+    with pytest.raises(TrajectoryBuildError, match="guidance.gcopter_sfc_backend"):
+        tb._build_replan_gcopter(ctx, {"sfc_backend": "bogus"})
+    with pytest.raises(TrajectoryBuildError, match="guidance.ipc_mpc_sfc_backend"):
+        tb._build_direct_ipc(ctx, {"sfc_backend": "bogus"})

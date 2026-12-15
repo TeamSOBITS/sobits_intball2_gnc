@@ -4,13 +4,11 @@
 A trajectory generator turns a waypoint list + per-segment durations into
 polynomial coefficients (``docs/minimum_snap/min_snap_interface_contract.md`` 2 節's
 ``coeffs`` layout). Package-ized
-per ``docs/arch/architecture_guidelines.md`` 2 節: a min-snap solver (Mellinger &
-Kumar 2011,
+per ``docs/arch/architecture_guidelines.md`` 2 節: currently implemented by the
+min-snap solver (Mellinger & Kumar 2011,
 :mod:`sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory_generator`,
 used by ``static_min_snap`` through
-:mod:`sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory`) and a
-Hermite spline (the path shape ``ToppraTrajectory`` re-times) are the two
-implementations.
+:mod:`sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory`).
 
 Pure function-like (no shared internal state between calls), so this follows
 ``docs/arch/architecture_guidelines.md`` 4 節's guidance to prefer

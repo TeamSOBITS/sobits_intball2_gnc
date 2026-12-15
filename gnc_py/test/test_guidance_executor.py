@@ -20,7 +20,7 @@ from sobits_intball2_gnc.guidance.executor.guidance_executor import (
 )
 
 _ALLOC = ThrustAllocator()
-TOPPRA_KWARGS = {
+WRENCH_KWARGS = {
     "wrench_envelope": wrench_envelope_halfspaces(_ALLOC.A, _ALLOC.fj_max),
     "mass": 3.216,
     "inertia": 0.0136,
@@ -29,7 +29,7 @@ TOPPRA_KWARGS = {
 
 
 def _make_executor(*args, **kwargs):
-    for key, value in TOPPRA_KWARGS.items():
+    for key, value in WRENCH_KWARGS.items():
         kwargs.setdefault(key, value)
     return GuidanceExecutor(*args, **kwargs)
 
@@ -1055,6 +1055,7 @@ def test_execute_replan_minco_mode_passes_face_travel_speed_cap_and_async_to_the
     ]
 
 
+@pytest.mark.slow
 def test_execute_replan_minco_with_production_settings_faces_travel_under_speed_cap(
         monkeypatch):
     """config/gnc_params.yaml's replan_minco settings, through a corner longer
@@ -1181,7 +1182,7 @@ def test_execute_static_mode_publishes_speed_path_preview_only_once():
     assert len(speed_path_pub.calls) == 1
 
 
-def _execute_planning(executor, trajectory_tracking_mode="static_toppra"):
+def _execute_planning(executor, trajectory_tracking_mode="static_minco"):
     return executor.execute(
         [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
         feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
@@ -1192,8 +1193,8 @@ def _execute_planning(executor, trajectory_tracking_mode="static_toppra"):
 
 @pytest.mark.parametrize(
     "unknown_mode",
-    ["bogus", "static", "replanning", "replanning_minco", "replanning_minco_v2",
-     "replanning_minco_v3"])
+    ["bogus", "static", "static_toppra", "replanning", "replanning_minco",
+     "replanning_minco_v2", "replanning_minco_v3"])
 def test_execute_unknown_trajectory_tracking_mode_fails_planning(unknown_mode):
     setpoint_pub = FakeSetpointPublisher()
     logger = FakeLogger()
@@ -1204,37 +1205,6 @@ def test_execute_unknown_trajectory_tracking_mode_fails_planning(unknown_mode):
     assert _execute_planning(executor, unknown_mode) == STATUS_PLANNING_FAILED
     assert any("unknown trajectory_tracking_mode" in e for e in logger.errors)
     assert setpoint_pub.calls == []
-
-
-@pytest.mark.parametrize(
-    "missing", ["wrench_envelope", "mass", "inertia", "max_angular_rate"])
-def test_execute_static_mode_fails_planning_without_toppra_constraints(missing):
-    pytest.importorskip("toppra")
-    logger = FakeLogger()
-    executor = _make_executor(
-        FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
-        FakeCheckpointPublisher(), *_make_clock(), logger, target_speed=1.0,
-        **{missing: None},
-    )
-    assert _execute_planning(executor) == STATUS_PLANNING_FAILED
-    assert any(missing in e for e in logger.errors)
-
-
-def test_execute_static_mode_fails_planning_when_toppra_is_infeasible(monkeypatch):
-    pytest.importorskip("toppra")
-    from sobits_intball2_gnc.guidance.planners.toppra import toppra_trajectory
-
-    def infeasible(*_a, **_k):
-        raise toppra_trajectory.TrajectoryInfeasibleError("test")
-
-    monkeypatch.setattr(toppra_trajectory, "ToppraTrajectory", infeasible)
-    logger = FakeLogger()
-    executor = _make_executor(
-        FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
-        FakeCheckpointPublisher(), *_make_clock(), logger, target_speed=1.0,
-    )
-    assert _execute_planning(executor) == STATUS_PLANNING_FAILED
-    assert any("TOPP-RA" in e for e in logger.errors)
 
 
 def test_execute_static_minco_with_production_settings_pins_via_and_faces_travel():
@@ -1369,6 +1339,65 @@ def test_execute_static_min_snap_forwards_order_and_time_optimization(monkeypatc
     )
     assert seen == {"max_vel": 0.4, "max_accel": 0.02, "order": 3,
                     "optimize_segment_times": False}
+
+
+def test_execute_static_min_snap_applies_dynamic_target_speed_override(monkeypatch):
+    from types import SimpleNamespace
+    from sobits_intball2_gnc.guidance.guidance_params import (
+        GUIDANCE_PARAM_DEFAULTS,
+        goal_motion_profile,
+    )
+    from sobits_intball2_gnc.guidance.planners.min_snap import min_snap_trajectory
+
+    seen = {}
+
+    def fake(*_a, **kwargs):
+        seen.update(kwargs)
+        raise min_snap_trajectory.MinSnapInfeasibleError("stop here")
+
+    monkeypatch.setattr(min_snap_trajectory, "MinSnapTrajectory", fake)
+    executor = _make_executor(
+        FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]), FakeSetpointPublisher(),
+        FakeCheckpointPublisher(), *_make_clock(), FakeLogger(), target_speed=0.5,
+        max_accel=0.02,
+    )
+    executor.execute(
+        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
+        face_travel=False, align_at_arrival=False,
+        trajectory_tracking_mode="static_min_snap",
+        target_speed=0.15,
+    )
+    assert seen["max_vel"] == pytest.approx(0.15)
+
+    # goal_motion_profile latches guidance.target_speed into execute kwargs.
+    params = dict(GUIDANCE_PARAM_DEFAULTS)
+    params["guidance.motion_profile"] = "custom"
+    params["guidance.trajectory_tracking_mode"] = "static_min_snap"
+    params["guidance.target_speed"] = 0.22
+    fake_node = SimpleNamespace(
+        get_parameter=lambda name: SimpleNamespace(value=params[name])
+    )
+    _profile, _mode, kwargs = goal_motion_profile(fake_node)
+    assert kwargs["target_speed"] == pytest.approx(0.22)
+
+
+def test_on_set_parameters_rejects_non_positive_target_speed():
+    from types import SimpleNamespace
+    from sobits_intball2_gnc.guidance.guidance import GuidanceNode
+
+    node = SimpleNamespace(_motion_profile_overrides=frozenset())
+    for bad in (0.0, -0.1, float("nan"), float("inf")):
+        res = GuidanceNode._on_set_parameters(
+            node, [SimpleNamespace(name="guidance.target_speed", value=bad)]
+        )
+        assert res.successful is False
+        assert "guidance.target_speed" in res.reason
+
+    ok = GuidanceNode._on_set_parameters(
+        node, [SimpleNamespace(name="guidance.target_speed", value=0.15)]
+    )
+    assert ok.successful is True
 
 
 def test_execute_replan_minco_mode_without_max_accel_falls_back_to_static_minco():
@@ -1822,7 +1851,7 @@ def test_execute_look_at_pre_align_rotates_toward_target_before_departure():
     )
 
 
-@pytest.mark.parametrize("df_mode", ["direct_dial_mpc", "direct_mppi", "direct_ipc"])
+@pytest.mark.parametrize("df_mode", ["direct_dial_mpc", "direct_ipc"])
 def test_execute_rejects_look_at_for_direct_force_modes_before_pre_align(df_mode):
     sp = FakeSetpointPublisher()
     cp = FakeCheckpointPublisher()

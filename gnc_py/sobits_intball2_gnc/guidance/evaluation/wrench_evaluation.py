@@ -5,7 +5,7 @@ Provides a single reusable pipeline from sampled attitude sequences ``q(t)`` to
 body-frame angular rates ``(omega, omega_dot)``, 6-DoF body wrenches
 ``[F_body; tau_body]`` (``F_body = m R(q)^T a_world``,
 ``tau_body = I omega_dot + omega x (I omega)``), and 24-facet polytope usage
-``max_i (F_i . w) / g_i`` so ``MincoTrajectory``, ``ToppraTrajectory``,
+``max_i (F_i . w) / g_i`` so ``MincoTrajectory``, ``MinSnapTrajectory``,
 and future planners share identical feasibility checks.
 """
 import numpy as np
@@ -148,7 +148,7 @@ def evaluate_trajectory_6dof_wrench_usage(trajectory, F, g, mass, inertia,
     """Peak 6-DoF 24-facet wrench usage of ``trajectory`` on ``[start_s, duration]``.
 
     Uses ``trajectory.sample_body_angular(t)`` when available (e.g.
-    ``MincoTrajectory``, ``ToppraTrajectory``); otherwise differentiates
+    ``MincoTrajectory``); otherwise differentiates
     ``sample(t)``'s quaternion sequence via
     :func:`angular_rates_from_quaternions`.
     """

@@ -86,8 +86,8 @@ DEFAULT_CAMERA_FORWARD_AXIS = {
 
 
 
-DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S = 0.30
-DIRECT_FORCE_MODES = frozenset({"direct_dial_mpc", "direct_mppi", "direct_ipc"})
+DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S = 0.80
+DIRECT_FORCE_MODES = frozenset({"direct_dial_mpc", "direct_ipc"})
 _NS_PER_SEC = 1_000_000_000
 
 
@@ -255,14 +255,13 @@ class GuidanceExecutor:
         self._sfc_marker_pub = sfc_marker_publisher
         self._look_at_marker_pub = look_at_marker_publisher
         self._path_preview_points = int(path_preview_points)
-        # Real actuator-derived budget for the static/TOPP-RA path (docs/
+        # Real actuator-derived budget for wrench-constrained trajectories (docs/
         # 2026-08-28_constrained_trajectory_generation_research.md,
         # docs/archive/achieved/2026-08-28_toppra_static_path_attitude_overshoot_incident.md
-        # "追記（2026-08-28 その2）") -- None (any of the three, or
-        # max_angular_rate) makes static-mode goals abort.
+        # "追記（2026-08-28 その2）").
         # wrench_envelope is a static (F, g) half-space pair from
         # wrench_envelope.wrench_envelope_halfspaces -- passed straight
-        # through to ToppraTrajectory, not touched here.
+        # through to wrench-constrained planners, not touched here.
         self._wrench_envelope = wrench_envelope
         self._mass = None if mass is None else float(mass)
         self._inertia = None if inertia is None else float(inertia)
@@ -353,6 +352,7 @@ class GuidanceExecutor:
         return (t - self._tf_last_advance_t) <= self._tf_staleness_timeout
 
     def execute(self, p_target, q_target, feedback_cb, is_cancel_requested,
+                target_speed=None,
                 face_travel=True, attitude_mode=None, look_at_camera="main",
                 align_at_arrival=True, pre_align=True, look_at_target_frame="",
                 look_at_target_position=None, look_at_target_fn=None,
@@ -380,22 +380,12 @@ class GuidanceExecutor:
                 gcopter_goal_facing_hold_m=0.3, gcopter_path_facing_max_rate_deg=20.0,
                 gusto_local_max_vel=0.15, gusto_replan_period=1.0,
                 gusto_goal_facing_hold_m=0.3, gusto_path_facing_max_rate_deg=20.0,
-                ct_scvx_local_max_vel=0.15, ct_scvx_replan_period=1.0,
-                ct_scvx_goal_facing_hold_m=0.3, ct_scvx_path_facing_max_rate_deg=20.0,
-                corridor_qp_local_max_vel=0.15, corridor_qp_replan_period=1.0,
-                corridor_qp_goal_facing_hold_m=0.3, corridor_qp_path_facing_max_rate_deg=20.0,
-                astrobee_qp_local_max_vel=0.15, astrobee_qp_replan_period=1.0,
-                astrobee_qp_goal_facing_hold_m=0.3, astrobee_qp_path_facing_max_rate_deg=20.0,
-                dynus_local_max_vel=0.15, dynus_replan_period=1.0,
-                dynus_goal_facing_hold_m=0.3, dynus_path_facing_max_rate_deg=20.0,
+                scvx_local_max_vel=0.15, scvx_replan_period=1.0,
+                scvx_goal_facing_hold_m=0.3, scvx_path_facing_max_rate_deg=20.0,
                 dial_mpc_local_max_vel=0.15, dial_mpc_control_dt=0.10,
                 dial_mpc_horizon=25, dial_mpc_n_sample=256, dial_mpc_n_diffuse=3,
                 dial_mpc_goal_facing_hold_m=0.30, dial_mpc_path_facing_max_rate_deg=18.0,
                 dial_mpc_stale_timeout=DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S,
-                mppi_local_max_vel=0.15, mppi_control_dt=0.10,
-                mppi_horizon=25, mppi_n_sample=512,
-                mppi_goal_facing_hold_m=0.30, mppi_path_facing_max_rate_deg=18.0,
-                mppi_stale_timeout=DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S,
                 ipc_local_max_vel=0.15, ipc_control_dt=0.10,
                 ipc_horizon=20, ipc_mpc_dt=0.35,
                 ipc_goal_facing_hold_m=0.30, ipc_path_facing_max_rate_deg=18.0,
@@ -403,8 +393,8 @@ class GuidanceExecutor:
         """Run one move-to-target goal; returns a ``STATUS_*`` constant.
 
         ``rrt_star_*``: ``"replan_rrt_star"`` only (Nishishita et al., IAC 2022).
-        ``gcopter_*`` / ``gusto_*`` / ``ct_scvx_*``: ``"replan_gcopter"`` /
-        ``"replan_gusto"`` / ``"replan_ct_scvx"`` only.
+        ``gcopter_*`` / ``gusto_*`` / ``scvx_*``: ``"replan_gcopter"`` /
+        ``"replan_gusto"`` / ``"replan_scvx"`` only.
 
         ``via_waypoints``: an optional ordered list of interior relay points
         (already TF-resolved to ``[x, y, z]`` positions by the caller, e.g.
@@ -490,10 +480,6 @@ class GuidanceExecutor:
         open-loop MINCO trajectory generated at goal start (no TF-driven
         re-planning).
 
-        ``"static_toppra"`` is an optional single open-loop TOPP-RA trajectory
-        (requires optional ``toppra`` via ``install_scripts/toppra.sh`` and
-        ``wrench_envelope``/``mass``/``inertia``/``max_angular_rate``).
-
         ``"static_min_snap"`` is also a single open-loop trajectory, backed by
         ``MinSnapTrajectory`` (Mellinger & Kumar 2011): the position path
         minimizes the integral of the squared ``min_snap_order``-th derivative
@@ -577,18 +563,15 @@ class GuidanceExecutor:
 
         if effective_face_travel and pre_align:
             # Use the chord to the target, not a sampled trajectory
-            # velocity: v(0) == 0 by construction (see
-            # HermiteSplineTrajectoryGenerator), so an early-in-the-segment
+            # velocity: v(0) == 0 at rest-to-rest start, so an early-in-the-segment
             # velocity sample can land below attitude_speed_threshold and
             # get silently treated as "no direction change needed" by
             # compute_q_des's low-speed guard -- this previously made
             # pre_align skip entirely for a target straight behind the
             # vehicle (see
             # docs/archive/achieved/2026-08-21_pre_align_skipped_low_speed_bug.md).
-            # This is exactly the direction v_early would have pointed
-            # anyway (HermiteSplineTrajectoryGenerator interpolates a
-            # 2-waypoint, at-rest-at-both-ends trajectory as a straight
-            # line, so every non-zero v(t) already points p0 -> p_target).
+            # For a 2-waypoint, at-rest-at-both-ends straight trajectory,
+            # every non-zero v(t) already points p0 -> p_target.
             #
             # With via_waypoints, face the first leg's chord (p0 -> first via)
             # since that's the direction of imminent travel -- unlike the
@@ -640,6 +623,7 @@ class GuidanceExecutor:
             tracker, traj = self._tracker_builder.build(
                 p0, q0, p_target, via_waypoints, trajectory_tracking_mode,
                 resolved_forward_axis, effective_face_travel,
+                target_speed=target_speed,
                 minco_via_half_width=minco_via_half_width,
                 minco_attitude_resample_spacing_m=minco_attitude_resample_spacing_m,
                 minco_wrench_safety_margin=minco_wrench_safety_margin,
@@ -676,22 +660,10 @@ class GuidanceExecutor:
                     local_max_vel=gusto_local_max_vel, replan_period=gusto_replan_period,
                     goal_facing_hold_m=gusto_goal_facing_hold_m,
                     path_facing_max_rate_deg=gusto_path_facing_max_rate_deg),
-                ct_scvx_options=dict(
-                    local_max_vel=ct_scvx_local_max_vel, replan_period=ct_scvx_replan_period,
-                    goal_facing_hold_m=ct_scvx_goal_facing_hold_m,
-                    path_facing_max_rate_deg=ct_scvx_path_facing_max_rate_deg),
-                corridor_qp_options=dict(
-                    local_max_vel=corridor_qp_local_max_vel, replan_period=corridor_qp_replan_period,
-                    goal_facing_hold_m=corridor_qp_goal_facing_hold_m,
-                    path_facing_max_rate_deg=corridor_qp_path_facing_max_rate_deg),
-                astrobee_qp_options=dict(
-                    local_max_vel=astrobee_qp_local_max_vel, replan_period=astrobee_qp_replan_period,
-                    goal_facing_hold_m=astrobee_qp_goal_facing_hold_m,
-                    path_facing_max_rate_deg=astrobee_qp_path_facing_max_rate_deg),
-                dynus_options=dict(
-                    local_max_vel=dynus_local_max_vel, replan_period=dynus_replan_period,
-                    goal_facing_hold_m=dynus_goal_facing_hold_m,
-                    path_facing_max_rate_deg=dynus_path_facing_max_rate_deg),
+                scvx_options=dict(
+                    local_max_vel=scvx_local_max_vel, replan_period=scvx_replan_period,
+                    goal_facing_hold_m=scvx_goal_facing_hold_m,
+                    path_facing_max_rate_deg=scvx_path_facing_max_rate_deg),
                 dial_mpc_options=dict(
                     local_max_vel=dial_mpc_local_max_vel, control_dt=dial_mpc_control_dt,
                     horizon=int(dial_mpc_horizon), n_sample=int(dial_mpc_n_sample),
@@ -699,12 +671,6 @@ class GuidanceExecutor:
                     goal_facing_hold_m=dial_mpc_goal_facing_hold_m,
                     path_facing_max_rate_deg=dial_mpc_path_facing_max_rate_deg,
                     stale_timeout=dial_mpc_stale_timeout),
-                mppi_options=dict(
-                    local_max_vel=mppi_local_max_vel, control_dt=mppi_control_dt,
-                    horizon=int(mppi_horizon), n_sample=int(mppi_n_sample),
-                    goal_facing_hold_m=mppi_goal_facing_hold_m,
-                    path_facing_max_rate_deg=mppi_path_facing_max_rate_deg,
-                    stale_timeout=mppi_stale_timeout),
                 ipc_options=dict(
                     local_max_vel=ipc_local_max_vel, control_dt=ipc_control_dt,
                     horizon=int(ipc_horizon), mpc_dt=ipc_mpc_dt,
@@ -1022,7 +988,7 @@ class GuidanceExecutor:
         RViz-only visualization -- called once at goal start, and again on
         every re-plan (see ``_run_trajectory``).
 
-        ``ToppraTrajectory``/``MincoTrajectory.sample()`` is a pure lookup
+        ``MincoTrajectory.sample()``/``MinSnapTrajectory.sample()`` is a pure lookup
         (no per-call mutable state), so sampling ``traj`` out of order here
         is safe.
         """
@@ -1146,25 +1112,44 @@ class GuidanceExecutor:
                     )
             fallback_events = getattr(tracker, "fallback_events", None)
             if fallback_events is not None:
-                new_reasons = fallback_events[fallbacks_logged:]
-                fallbacks_logged = len(fallback_events)
+                total_events = getattr(tracker, "fallback_event_count", None)
+                if total_events is not None:
+                    delta = int(total_events) - fallbacks_logged
+                    new_reasons = fallback_events[-delta:] if delta > 0 else []
+                    fallbacks_logged = int(total_events)
+                else:
+                    new_reasons = fallback_events[fallbacks_logged:]
+                    fallbacks_logged = len(fallback_events)
             elif not fallback_logged and getattr(tracker, "last_fallback_reason", None) is not None:
                 fallback_logged = True
                 new_reasons = [tracker.last_fallback_reason]
             else:
                 new_reasons = []
-            for reason in new_reasons:
+            for event in new_reasons:
+                if isinstance(event, tuple) and len(event) == 2:
+                    reason, detail = event
+                elif hasattr(event, "reason") and hasattr(event, "detail"):
+                    reason, detail = event.reason, event.detail
+                else:
+                    reason, detail = event, ""
+                reason_str = str(reason)
+                detail_str = (
+                    str(detail).replace("\n", " ").replace("]", ")").strip()
+                    if detail
+                    else ""
+                )
+                detail_suffix = (" [%s]" % detail_str) if detail_str else ""
                 if getattr(tracker, "replanning_stopped", True):
                     self._log.info(
                         "[GuidanceExecutor] replanning: stopped re-planning for "
-                        "the rest of this goal (reason=%s) at t=%.2fs"
-                        % (reason, sample_t)
+                        "the rest of this goal (reason=%s)%s at t=%.2fs"
+                        % (reason_str, detail_suffix, sample_t)
                     )
                 else:
                     self._log.info(
-                        "[GuidanceExecutor] replanning: fallback (reason=%s) at "
+                        "[GuidanceExecutor] replanning: fallback (reason=%s)%s at "
                         "t=%.2fs, re-planning continues"
-                        % (reason, sample_t)
+                        % (reason_str, detail_suffix, sample_t)
                     )
 
             # replan_rrt_star: no timed trajectory; a failed plan ends the goal.

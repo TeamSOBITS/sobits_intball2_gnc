@@ -2,7 +2,7 @@
 """Pure-Python (rclpy-free) IPC-MPC local planner backed by C++17 OSQP bindings.
 
 Wraps ``sobits_intball2_gnc_cpp.solve_ipc_mpc`` and
-``sobits_intball2_gnc_cpp.build_corridor_planes`` for ``direct_ipc`` on top of
+``sobits_intball2_gnc_cpp.build_ipc_corridor_planes`` for ``direct_ipc`` on top of
 :class:`~sobits_intball2_gnc.guidance.trajectory_tracking.direct_force_tracker.DirectForceTracker`.
 """
 from dataclasses import dataclass
@@ -16,8 +16,12 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from sobits_intball2_gnc.guidance.trajectory_tracking.direct_force_tracker import (
+    DEFAULT_DIST_ENVELOPE_CAP,
     DirectForcePlan,
+    _body_angular_rate,
+    estimate_attitude_pd_torque,
 )
+from sobits_intball2_gnc.guidance.utils.attitude_reference import compute_q_des
 from sobits_intball2_gnc.guidance.planners.common.local_guide import (
     LocalGuide,
     LocalGuideConfig,
@@ -29,6 +33,7 @@ from sobits_intball2_gnc.guidance.planners.common.local_plan import (
 from sobits_intball2_gnc.guidance.search.path_shortcut import segment_is_free
 
 DEFAULT_F_MAX_AXIS_N = (0.181, 0.0996, 0.122)
+VALID_SFC_BACKENDS = ("box", "emvp", "firi")
 
 
 def has_ipc_mpc() -> bool:
@@ -50,6 +55,11 @@ class IpcMpcConfig:
     mpc_dt: float = 0.35
     envelope_safety: float = 0.58
     input_envelope_safety: float = 0.70
+    dist_envelope_cap: float = DEFAULT_DIST_ENVELOPE_CAP
+    # Cap coupled torque deduction and enforce a strictly positive force-envelope
+    # residual floor so attitude PD torque spikes never zero out translational force.
+    max_torque_deduction_ratio: float = 0.75
+    min_residual_ratio: float = 0.25
     j_max: float = 0.15
     w_p: float = 12.0
     w_v: float = 4.0
@@ -61,14 +71,19 @@ class IpcMpcConfig:
     w_aN: float = 5.0
     w_s1: float = 1e3
     w_s2: float = 5e3
+    # IP-01: Explicit SFC slack acceptance gate (m); reject heavily slacked QP solutions.
+    max_accept_sfc_slack_m: float = 0.02
     osqp_eps: float = 5e-4
     osqp_max_iter: int = 4000
-    osqp_time_limit_s: float = 0.06
+    osqp_time_limit_s: float = 0.10
     osqp_polish: bool = False
     horizon_guide_m: float = 3.5
+    # IP-00: Pluggable SFC backend ("firi" default, "box", or "emvp") + explicit voxel half-res.
+    sfc_backend: str = "firi"
+    sfc_voxel_half_res_m: float = 0.025
     sfc_expand_m: float = 0.35
     sfc_influence_m: float = 0.90
-    sfc_max_planes: int = 16
+    sfc_max_planes: int = 32
     sfc_plane_spacing_m: float = 0.15
     static_inflation_m: float = 0.15
     depth_inflation_m: float = 0.20
@@ -77,12 +92,16 @@ class IpcMpcConfig:
     sfc_boundary_min_move_m: float = 0.15
     sfc_guide_tail_trigger_m: float = 1.00
     a_ref_brake: float = 0.015
-    # Last-resort stop: the solved horizon must keep this far from the raw points.
-    min_depth_clearance_m: float = 0.12
+    # H-6: Last-resort continuous clearance floors with physical margin
+    # (0.100 m body radius + 0.025 m voxel half-res + >=0.055 m depth / >=0.035 m static margin).
+    min_depth_clearance_m: float = 0.18
     sfc_interference_min_period_s: float = 0.2
     sfc_depth_min_period_s: float = 0.4
     sfc_depth_min_change: int = 30
-    min_static_clearance_m: float = 0.05
+    min_static_clearance_m: float = 0.16
+    clearance_substep_m: float = 0.02
+    # H-7: Subdivide each mpc_dt step into sub-knots for OSQP corridor enforcement.
+    corridor_substeps: int = 2
 
 
 def _default_box_force_envelope(
@@ -193,6 +212,7 @@ class IpcMpcLocalPlanner:
         config: Optional[IpcMpcConfig] = None,
         grid=None,
         bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+        require_guide: bool = False,
     ) -> None:
         import sobits_intball2_gnc_cpp as _cpp
 
@@ -204,21 +224,65 @@ class IpcMpcLocalPlanner:
 
         self._cpp = _cpp
         self._cfg = config if config is not None else IpcMpcConfig()
+        if self._cfg.sfc_backend not in VALID_SFC_BACKENDS:
+            raise ValueError(
+                "sfc_backend must be one of %s, got %r"
+                % (VALID_SFC_BACKENDS, self._cfg.sfc_backend)
+            )
+        if (
+            not np.isfinite(self._cfg.sfc_voxel_half_res_m)
+            or self._cfg.sfc_voxel_half_res_m < 0.0
+        ):
+            raise ValueError("sfc_voxel_half_res_m must be finite and non-negative")
+        if (
+            not np.isfinite(self._cfg.max_accept_sfc_slack_m)
+            or self._cfg.max_accept_sfc_slack_m < 0.0
+        ):
+            raise ValueError("max_accept_sfc_slack_m must be finite and non-negative")
+        if (
+            not np.isfinite(self._cfg.min_depth_clearance_m)
+            or self._cfg.min_depth_clearance_m < 0.0
+            or not np.isfinite(self._cfg.min_static_clearance_m)
+            or self._cfg.min_static_clearance_m < 0.0
+        ):
+            raise ValueError(
+                "min_depth_clearance_m and min_static_clearance_m must be finite and non-negative"
+            )
+        if (
+            not np.isfinite(self._cfg.clearance_substep_m)
+            or self._cfg.clearance_substep_m <= 0.0
+        ):
+            raise ValueError("clearance_substep_m must be finite and positive")
         if self._cfg.v_max <= 0.0 or not np.isfinite(self._cfg.v_max):
             raise ValueError("v_max must be finite and positive")
         if self._cfg.horizon <= 0:
             raise ValueError("horizon must be positive")
         if self._cfg.mpc_dt <= 0.0 or not np.isfinite(self._cfg.mpc_dt):
             raise ValueError("mpc_dt must be finite and positive")
+        if int(self._cfg.corridor_substeps) < 1:
+            raise ValueError("corridor_substeps must be >= 1")
         if (
             self._cfg.envelope_safety <= 0.0
             or not np.isfinite(self._cfg.envelope_safety)
             or self._cfg.input_envelope_safety <= 0.0
             or not np.isfinite(self._cfg.input_envelope_safety)
+            or self._cfg.dist_envelope_cap <= 0.0
+            or not np.isfinite(self._cfg.dist_envelope_cap)
         ):
             raise ValueError(
-                "envelope_safety and input_envelope_safety must be finite and positive"
+                "envelope_safety, input_envelope_safety, and dist_envelope_cap must be finite and positive"
             )
+        if (
+            self._cfg.max_torque_deduction_ratio < 0.0
+            or not np.isfinite(self._cfg.max_torque_deduction_ratio)
+        ):
+            raise ValueError("max_torque_deduction_ratio must be finite and non-negative")
+        if (
+            self._cfg.min_residual_ratio < 0.0
+            or self._cfg.min_residual_ratio > 1.0
+            or not np.isfinite(self._cfg.min_residual_ratio)
+        ):
+            raise ValueError("min_residual_ratio must be in [0.0, 1.0]")
         if mass <= 0.0 or not np.isfinite(mass):
             raise ValueError("mass must be finite and positive")
 
@@ -241,6 +305,23 @@ class IpcMpcLocalPlanner:
 
         # Detour guide: without a grid the straight global route is used as-is,
         # which runs through an obstacle that appeared after the global plan.
+        # Fail fast on partial grid/bounds, and when require_guide=True require
+        # grid, bounds, and a >=2-point route so LocalGuide cannot stay None silently.
+        if (grid is None) != (bounds is None):
+            raise ValueError("grid and bounds must both be provided or both be None")
+        if require_guide:
+            missing = []
+            if grid is None:
+                missing.append("grid")
+            if bounds is None:
+                missing.append("bounds")
+            if self._route_pts is None:
+                missing.append("route_points (>= 2 points)")
+            if missing:
+                raise ValueError(
+                    "IpcMpcLocalPlanner(require_guide=True) requires %s"
+                    % ", ".join(missing)
+                )
         self._guide: Optional[LocalGuide] = None
         if grid is not None and bounds is not None and self._route_pts is not None:
             self._guide = LocalGuide(
@@ -257,17 +338,31 @@ class IpcMpcLocalPlanner:
         if wrench_envelope is not None:
             H_env, h_env = wrench_envelope
             H_arr = np.asarray(H_env, dtype=float)
-            safety_scale = float(self._cfg.envelope_safety) / float(
-                self._cfg.input_envelope_safety
-            )
+            h_true = np.asarray(h_env, dtype=float) / float(self._cfg.input_envelope_safety)
             self._H_body_force = np.ascontiguousarray(H_arr[:, :3], dtype=float)
+            self._H_body_torque = (
+                np.ascontiguousarray(H_arr[:, 3:6], dtype=float)
+                if H_arr.ndim == 2 and H_arr.shape[1] >= 6
+                else None
+            )
+            self._h_true = np.ascontiguousarray(h_true, dtype=float)
             self._h_body = np.ascontiguousarray(
-                np.asarray(h_env, dtype=float) * safety_scale
+                h_true * float(self._cfg.envelope_safety), dtype=float
+            )
+            self._h_cap = np.ascontiguousarray(
+                h_true * float(self._cfg.dist_envelope_cap), dtype=float
             )
         else:
             H_def, h_def = _default_box_force_envelope()
             self._H_body_force = H_def
-            self._h_body = h_def * float(self._cfg.envelope_safety)
+            self._H_body_torque = None
+            self._h_true = np.ascontiguousarray(h_def, dtype=float)
+            self._h_body = np.ascontiguousarray(
+                h_def * float(self._cfg.envelope_safety), dtype=float
+            )
+            self._h_cap = np.ascontiguousarray(
+                h_def * float(self._cfg.dist_envelope_cap), dtype=float
+            )
 
         # Thread-safe SFC cache
         self._sfc_lock = threading.Lock()
@@ -285,9 +380,12 @@ class IpcMpcLocalPlanner:
         self._last_point_set_inflations: List[float] = []
         self.n_sfc_builds: int = 0
 
-        # Warm-start state
+        # Warm-start & attitude-torque estimation state
         self._last_U: Optional[np.ndarray] = None
         self.max_slack_m: float = 0.0
+        self._last_quat: Optional[np.ndarray] = None
+        self._last_solve_t: Optional[float] = None
+        self._last_q_des: Optional[np.ndarray] = None
 
     def set_obstacle_grid(self, grid) -> None:
         """Swap the occupancy grid the detour guide reads."""
@@ -330,7 +428,12 @@ class IpcMpcLocalPlanner:
         n_depth = 0 if raw_depth is None else int(len(raw_depth))
         return (ver_key, stamp_key, n_depth)
 
-    def _envelope_world(self, quat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def _envelope_world(
+        self,
+        quat: np.ndarray,
+        *,
+        tau_est_body: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         q = np.asarray(quat, dtype=float).reshape(4)
         nq = float(np.linalg.norm(q))
         R = (
@@ -340,12 +443,67 @@ class IpcMpcLocalPlanner:
         )
         Hw = self._H_body_force @ R.T
         h = self._h_body.copy()
+        if tau_est_body is not None and self._H_body_torque is not None:
+            tau = np.asarray(tau_est_body, dtype=float).reshape(3)
+            if np.all(np.isfinite(tau)):
+                h_tau_raw = self._H_body_torque @ tau
+                h_tau = np.minimum(
+                    h_tau_raw,
+                    float(self._cfg.max_torque_deduction_ratio) * self._h_true,
+                )
+                h_res_cap = np.maximum(0.0, self._h_cap - h_tau)
+                h_floor = float(self._cfg.min_residual_ratio) * self._h_body
+                h = np.maximum(h_floor, np.minimum(self._h_body, h_res_cap))
         scale = np.max(np.abs(Hw), axis=1)
         scale = np.where(scale > 1e-12, scale, 1.0)
         return (
             np.ascontiguousarray(Hw / scale[:, None], dtype=float),
             np.ascontiguousarray(h / scale, dtype=float),
         )
+
+    def _estimate_tau_body(
+        self,
+        pos: np.ndarray,
+        vel: np.ndarray,
+        quat: np.ndarray,
+        v_ref_hint: np.ndarray,
+        t_now: float,
+        initial: bool,
+    ) -> Optional[np.ndarray]:
+        if self._H_body_torque is None:
+            return None
+        q_norm = float(np.linalg.norm(quat))
+        if not np.isfinite(q_norm) or q_norm < 1e-12:
+            return None
+        q = quat / q_norm
+        dt_q = 0.0
+        if not initial and self._last_quat is not None and self._last_solve_t is not None:
+            dt_q = max(0.0, float(t_now) - self._last_solve_t)
+        omega_est = (
+            _body_angular_rate(self._last_quat, q, dt_q, max_rate=2.0)
+            if (dt_q > 1e-6 and self._last_quat is not None)
+            else np.zeros(3, dtype=float)
+        )
+        if initial or self._last_q_des is None:
+            q_des = q.copy()
+        else:
+            if float(np.linalg.norm(v_ref_hint)) >= 0.02 and dt_q > 1e-6:
+                q_des = np.asarray(
+                    compute_q_des(
+                        v_ref_hint,
+                        self._last_q_des,
+                        0.02,
+                        dt=dt_q,
+                        max_angular_rate=math.radians(90.0),
+                    ),
+                    dtype=float,
+                )
+            else:
+                q_des = self._last_q_des.copy()
+        self._last_q_des = q_des.copy()
+        self._last_quat = q.copy()
+        self._last_solve_t = float(t_now)
+        return estimate_attitude_pd_torque(q, omega_est, q_des)
 
     def _closest_arclength_on_guide(
         self, p0: np.ndarray, wps: np.ndarray, cum: np.ndarray
@@ -382,6 +540,30 @@ class IpcMpcLocalPlanner:
         pos = wps[idx] + frac * (wps[idx + 1] - wps[idx])
         tang = (wps[idx + 1] - wps[idx]) / seg_len
         return pos, tang, idx
+
+    @staticmethod
+    def _select_best_corridor_for_point(corridors: List[Any], p0: np.ndarray) -> List[Any]:
+        """Select the single corridor segment with largest signed margin around ``p0``."""
+        if len(corridors) <= 1:
+            return list(corridors)
+        best_idx = len(corridors) - 1
+        best_margin = -float("inf")
+        for idx, (lo, hi, planes) in enumerate(corridors):
+            lo_arr = np.asarray(lo, dtype=float)
+            hi_arr = np.asarray(hi, dtype=float)
+            margin = float(min(np.min(p0 - lo_arr), np.min(hi_arr - p0)))
+            for pt, normal in planes:
+                n = np.asarray(normal, dtype=float)
+                n_norm = float(np.linalg.norm(n))
+                if n_norm < 1e-9:
+                    continue
+                sd = float(np.dot(n / n_norm, p0 - np.asarray(pt, dtype=float)))
+                if sd < margin:
+                    margin = sd
+            if margin >= best_margin - 1e-9:
+                best_margin = margin
+                best_idx = idx
+        return [corridors[best_idx]]
 
     def _near_corridor_boundary_locked(self, p0: np.ndarray) -> bool:
         if not self._corridors or self._guide_wps is None or self._guide_cumlen is None:
@@ -484,28 +666,156 @@ class IpcMpcLocalPlanner:
         cut_len = float(np.sum(np.linalg.norm(np.diff(cut, axis=0), axis=1)))
         return cut, bool(goal_is_final and cut_len >= full_len - 1e-4)
 
-    def _check_horizon_clearance(self, P: np.ndarray, obs_snapshot: Any) -> None:
-        """Stop when the solved horizon is closer to raw points than the minimum."""
+    def _densify_horizon_probes(
+        self,
+        P: np.ndarray,
+        *,
+        V: Optional[np.ndarray] = None,
+        A: Optional[np.ndarray] = None,
+        U: Optional[np.ndarray] = None,
+        dt_step: Optional[float] = None,
+    ) -> np.ndarray:
+        """Sub-sample inter-step segments to prevent discrete-knot pass-through (IP-M4)."""
+        P_arr = np.asarray(P, dtype=float).reshape(-1, 3)
+        if len(P_arr) < 2:
+            return P_arr
+        substep_m = float(self._cfg.clearance_substep_m)
+        dt = float(self._cfg.mpc_dt if dt_step is None else dt_step)
+        use_cubic = (
+            V is not None
+            and A is not None
+            and U is not None
+            and len(V) == len(P_arr)
+            and len(A) == len(P_arr)
+            and len(U) == len(P_arr) - 1
+        )
+        probes: List[np.ndarray] = [P_arr]
+        for k in range(len(P_arr) - 1):
+            a_pt = P_arr[k]
+            b_pt = P_arr[k + 1]
+            seg_len = float(np.linalg.norm(b_pt - a_pt))
+            n_sub = max(4, int(math.ceil(seg_len / substep_m)))
+            fracs = np.arange(1, n_sub, dtype=float) / float(n_sub)
+            if use_cubic:
+                tau = (dt * fracs)[:, None]
+                pts_k = (
+                    a_pt[None, :]
+                    + tau * V[k][None, :]
+                    + 0.5 * (tau ** 2) * A[k][None, :]
+                    + (1.0 / 6.0) * (tau ** 3) * U[k][None, :]
+                )
+            else:
+                pts_k = a_pt[None, :] + fracs[:, None] * (b_pt - a_pt)[None, :]
+            probes.append(pts_k)
+        return np.vstack(probes)
+
+    def _check_horizon_clearance(
+        self,
+        P: np.ndarray,
+        obs_snapshot: Any,
+        *,
+        V: Optional[np.ndarray] = None,
+        A: Optional[np.ndarray] = None,
+        U: Optional[np.ndarray] = None,
+        dt_step: Optional[float] = None,
+    ) -> bool:
+        """Stop when the continuous solved horizon is closer to raw points than the minimum.
+
+        Returns True if the nominal corridor margin was violated (even if above hard floor).
+        """
         if obs_snapshot is None:
-            return
-        for name, floor in (
-            ("depth_points", float(self._cfg.min_depth_clearance_m)),
-            ("static_points", float(self._cfg.min_static_clearance_m)),
+            return False
+        probes = self._densify_horizon_probes(P, V=V, A=A, U=U, dt_step=dt_step)
+        p_min = probes.min(axis=0)
+        p_max = probes.max(axis=0)
+        half_res = float(self._cfg.sfc_voxel_half_res_m)
+        nominal_violated = False
+        for name, floor, nom in (
+            ("depth_points", float(self._cfg.min_depth_clearance_m), float(self._cfg.depth_inflation_m) + half_res),
+            ("static_points", float(self._cfg.min_static_clearance_m), float(self._cfg.static_inflation_m) + half_res),
         ):
             raw = getattr(obs_snapshot, name, None)
             if raw is None or len(raw) == 0:
                 continue
             pts = np.asarray(raw, dtype=float).reshape(-1, 3)
-            lo = P.min(axis=0) - floor
-            hi = P.max(axis=0) + floor
+            query_pad = max(floor, nom)
+            lo = p_min - query_pad
+            hi = p_max + query_pad
             near = pts[np.all((pts >= lo) & (pts <= hi), axis=1)]
             if len(near) == 0:
                 continue
-            d, _ = cKDTree(near).query(P)
-            if float(np.min(d)) < floor:
+            d, _ = cKDTree(near).query(probes)
+            min_d = float(np.min(d))
+            if min_d < floor:
                 raise LocalPlanError(
-                    "%s clearance %.3f m below %.3f m" % (name, float(np.min(d)), floor)
+                    "%s clearance %.3f m below %.3f m" % (name, min_d, floor)
                 )
+            if min_d < nom:
+                nominal_violated = True
+        return nominal_violated
+
+    def _crop_obstacle_point_sets(
+        self, wps: np.ndarray, obs_snapshot: Any
+    ) -> Tuple[List[Tuple[np.ndarray, float]], int, int, List[float]]:
+        """Crop depth and static clouds around ``wps`` with EMVP-safe pad >= 1.125 m (IP-00)."""
+        max_infl = max(
+            float(self._cfg.depth_inflation_m),
+            float(self._cfg.static_inflation_m),
+        )
+        pad = max(
+            float(self._cfg.sfc_influence_m)
+            + max_infl
+            + float(self._cfg.sfc_voxel_half_res_m),
+            1.125,
+        )
+        bb_lo = wps.min(axis=0) - pad
+        bb_hi = wps.max(axis=0) + pad
+        point_sets: List[Tuple[np.ndarray, float]] = []
+        n_depth_used = 0
+        n_static_used = 0
+        used_inflations: List[float] = []
+
+        raw_depth = getattr(obs_snapshot, "depth_points", None)
+        if raw_depth is not None and len(raw_depth) > 0:
+            pts_d = np.asarray(raw_depth, dtype=float).reshape(-1, 3)
+            mask_d = np.all((pts_d >= bb_lo) & (pts_d <= bb_hi), axis=1)
+            if np.any(mask_d):
+                sel_d = np.ascontiguousarray(pts_d[mask_d], dtype=float)
+                point_sets.append((sel_d, float(self._cfg.depth_inflation_m)))
+                n_depth_used = int(len(sel_d))
+                used_inflations.append(float(self._cfg.depth_inflation_m))
+
+        raw_static = getattr(obs_snapshot, "static_points", None)
+        if raw_static is not None and len(raw_static) > 0:
+            pts_s = np.asarray(raw_static, dtype=float).reshape(-1, 3)
+            mask_s = np.all((pts_s >= bb_lo) & (pts_s <= bb_hi), axis=1)
+            if np.any(mask_s):
+                sel_s = np.ascontiguousarray(pts_s[mask_s], dtype=float)
+                point_sets.append((sel_s, float(self._cfg.static_inflation_m)))
+                n_static_used = int(len(sel_s))
+                used_inflations.append(float(self._cfg.static_inflation_m))
+
+        return point_sets, n_depth_used, n_static_used, used_inflations
+
+    def _build_corridor_via_cpp(
+        self, wps: np.ndarray, point_sets: List[Tuple[np.ndarray, float]]
+    ) -> List[Any]:
+        ok, _err, segs, _n_pl, _n_rel = self._cpp.build_ipc_corridor_planes(
+            wps,
+            point_sets,
+            corridor_expand_m=float(self._cfg.sfc_expand_m),
+            influence_m=float(self._cfg.sfc_influence_m),
+            max_planes=int(self._cfg.sfc_max_planes),
+            plane_spacing_m=float(self._cfg.sfc_plane_spacing_m),
+            inside_policy="relax_skip",
+            sfc_backend=str(self._cfg.sfc_backend),
+            voxel_half_res_m=float(self._cfg.sfc_voxel_half_res_m),
+            min_safe_clearance_m=float(self._cfg.min_static_clearance_m),
+        )
+        if not ok or len(segs) != len(wps) - 1:
+            # Solving without corridors would ignore every obstacle.
+            raise LocalPlanError("corridor build failed: %s" % (_err,))
+        return list(segs)
 
     def _rebuild_sfc_locked(
         self, t_now: float, p0: np.ndarray, obs_snapshot: Any
@@ -538,46 +848,46 @@ class IpcMpcLocalPlanner:
         used_inflations: List[float] = []
         has_valid_seg = float(np.linalg.norm(wps[-1] - wps[0])) > 1e-4
 
-        if obs_snapshot is not None and has_valid_seg:
-            pad = float(self._cfg.sfc_influence_m) + 0.05
-            bb_lo = wps.min(axis=0) - pad
-            bb_hi = wps.max(axis=0) + pad
-            point_sets = []
-
-            raw_depth = getattr(obs_snapshot, "depth_points", None)
-            if raw_depth is not None and len(raw_depth) > 0:
-                pts_d = np.asarray(raw_depth, dtype=float).reshape(-1, 3)
-                mask_d = np.all((pts_d >= bb_lo) & (pts_d <= bb_hi), axis=1)
-                if np.any(mask_d):
-                    sel_d = np.ascontiguousarray(pts_d[mask_d], dtype=float)
-                    point_sets.append((sel_d, float(self._cfg.depth_inflation_m)))
-                    n_depth_used = int(len(sel_d))
-                    used_inflations.append(float(self._cfg.depth_inflation_m))
-
-            raw_static = getattr(obs_snapshot, "static_points", None)
-            if raw_static is not None and len(raw_static) > 0:
-                pts_s = np.asarray(raw_static, dtype=float).reshape(-1, 3)
-                mask_s = np.all((pts_s >= bb_lo) & (pts_s <= bb_hi), axis=1)
-                if np.any(mask_s):
-                    sel_s = np.ascontiguousarray(pts_s[mask_s], dtype=float)
-                    point_sets.append((sel_s, float(self._cfg.static_inflation_m)))
-                    n_static_used = int(len(sel_s))
-                    used_inflations.append(float(self._cfg.static_inflation_m))
-
-            if point_sets:
-                ok, _err, segs, _n_pl, _n_rel = self._cpp.build_corridor_planes(
-                    wps,
-                    point_sets,
-                    corridor_expand_m=float(self._cfg.sfc_expand_m),
-                    influence_m=float(self._cfg.sfc_influence_m),
-                    max_planes=int(self._cfg.sfc_max_planes),
-                    plane_spacing_m=float(self._cfg.sfc_plane_spacing_m),
-                    inside_policy="relax_skip",
+        if obs_snapshot is not None:
+            if has_valid_seg:
+                point_sets, n_depth_used, n_static_used, used_inflations = (
+                    self._crop_obstacle_point_sets(wps, obs_snapshot)
                 )
-                if not ok or len(segs) != len(wps) - 1:
-                    # Solving without corridors would ignore every obstacle.
-                    raise LocalPlanError("corridor build failed: %s" % (_err,))
-                corridors = list(segs)
+                # Always build fresh corridors along the current waypoints (including
+                # point_sets == [] in open space, which creates finite AABB bounds
+                # around wps instead of staying pinned to a stale cached corridor).
+                corridors = self._build_corridor_via_cpp(wps, point_sets)
+                if not corridors and self._corridors:
+                    # IP-M2: Preserve best cached corridor only on degenerate empty return.
+                    corridors = self._select_best_corridor_for_point(self._corridors, p0)
+                    n_static_used = self._last_sfc_static_count
+                    n_depth_used = self._last_sfc_depth_count
+                    used_inflations = list(self._last_point_set_inflations)
+            else:
+                # IP-M2: Near goal (degenerate segment <= 1e-4 m), preserve the last valid
+                # corridor containing p0 or build a local hold corridor around p0 instead of
+                # caching corridors=[] and wiping all SFC constraints.
+                if self._corridors:
+                    corridors = self._select_best_corridor_for_point(self._corridors, p0)
+                    n_static_used = self._last_sfc_static_count
+                    n_depth_used = self._last_sfc_depth_count
+                    used_inflations = list(self._last_point_set_inflations)
+                else:
+                    hold_wps = np.vstack(
+                        [
+                            p0 - np.array([1e-3, 0.0, 0.0], dtype=float),
+                            p0 + np.array([1e-3, 0.0, 0.0], dtype=float),
+                        ]
+                    )
+                    point_sets, n_depth_used, n_static_used, used_inflations = (
+                        self._crop_obstacle_point_sets(hold_wps, obs_snapshot)
+                    )
+                    corridors = self._build_corridor_via_cpp(hold_wps, point_sets)
+        elif not has_valid_seg and self._corridors:
+            corridors = self._select_best_corridor_for_point(self._corridors, p0)
+            n_static_used = self._last_sfc_static_count
+            n_depth_used = self._last_sfc_depth_count
+            used_inflations = list(self._last_point_set_inflations)
 
         diffs = np.diff(wps, axis=0)
         seg_lens = np.linalg.norm(diffs, axis=1)
@@ -610,9 +920,11 @@ class IpcMpcLocalPlanner:
         cumlen: np.ndarray,
         guide_is_final: bool,
         n_corridors: int,
+        horizon_steps: Optional[int] = None,
+        step_dt: Optional[float] = None,
     ) -> Tuple[np.ndarray, np.ndarray, List[int]]:
-        N = int(self._cfg.horizon)
-        dt = float(self._cfg.mpc_dt)
+        N = int(self._cfg.horizon if horizon_steps is None else horizon_steps)
+        dt = float(self._cfg.mpc_dt if step_dt is None else step_dt)
         total_len = float(cumlen[-1])
         s_curr = self._closest_arclength_on_guide(p0, wps, cumlen)
         rem_global = self._remaining_global_distance(p0)
@@ -663,6 +975,7 @@ class IpcMpcLocalPlanner:
         shift_s: float = 0.10,
         t_now: float = 0.0,
         initial: bool = False,
+        tau_est_body: Optional[np.ndarray] = None,
     ) -> DirectForcePlan:
         """Solve one IPC-MPC step and return a :class:`DirectForcePlan`."""
         del shift_s
@@ -683,23 +996,39 @@ class IpcMpcLocalPlanner:
             n_static_pts = int(self._last_sfc_static_count)
             n_depth_pts = int(self._last_sfc_depth_count)
 
-        H_world, h_env = self._envelope_world(quat_arr)
+        sub_steps = int(self._cfg.corridor_substeps)
+        if sub_steps < 1:
+            raise LocalPlanError(f"corridor_substeps must be >= 1, got {sub_steps}")
+        N_out = int(self._cfg.horizon)
+        N_sub = N_out * sub_steps
+        dt_sub = float(self._cfg.mpc_dt) / float(sub_steps)
+        w_stage_scale = 1.0 / float(sub_steps)
+
+        p_ref, v_ref, seg_indices = self._build_reference(
+            pos_arr,
+            vel_arr,
+            wps,
+            cumlen,
+            guide_is_final,
+            len(corridors),
+            horizon_steps=N_sub,
+            step_dt=dt_sub,
+        )
+        # Keep the multi-second OSQP horizon on the un-subtracted inner envelope
+        # (matching bench); apply instantaneous 6-DoF torque coupling + residual floor to a_seq[0].
+        H_world, h_env = self._envelope_world(quat_arr, tau_est_body=None)
         a0 = _project_accel_to_envelope(a_prev_arr, H_world, h_env, self._mass)
 
         if (
             not initial
             and self._last_U is not None
-            and len(self._last_U) == int(self._cfg.horizon)
+            and len(self._last_U) == N_sub
         ):
             warm_u: Optional[np.ndarray] = np.vstack(
-                [self._last_U[1:], np.zeros((1, 3), dtype=float)]
+                [self._last_U[sub_steps:], np.zeros((sub_steps, 3), dtype=float)]
             )
         else:
             warm_u = None
-
-        p_ref, v_ref, seg_indices = self._build_reference(
-            pos_arr, vel_arr, wps, cumlen, guide_is_final, len(corridors)
-        )
 
         t0 = time.perf_counter()
         res = self._cpp.solve_ipc_mpc(
@@ -712,25 +1041,26 @@ class IpcMpcLocalPlanner:
             seg_indices=seg_indices if corridors else [],
             wrench_H_world=H_world,
             wrench_h=h_env,
-            dt=float(self._cfg.mpc_dt),
+            dt=dt_sub,
             mass=self._mass,
             v_cap=float(self._cfg.v_max),
             j_max=float(self._cfg.j_max),
-            w_p=float(self._cfg.w_p),
-            w_v=float(self._cfg.w_v),
-            w_a=float(self._cfg.w_a),
-            w_u=float(self._cfg.w_u),
+            w_p=float(self._cfg.w_p) * w_stage_scale,
+            w_v=float(self._cfg.w_v) * w_stage_scale,
+            w_a=float(self._cfg.w_a) * w_stage_scale,
+            w_u=float(self._cfg.w_u) * w_stage_scale,
             w_du=float(self._cfg.w_du),
             w_pN=float(self._cfg.w_pN),
             w_vN=float(self._cfg.w_vN),
             w_aN=float(self._cfg.w_aN),
-            w_s1=float(self._cfg.w_s1),
-            w_s2=float(self._cfg.w_s2),
+            w_s1=float(self._cfg.w_s1) * w_stage_scale,
+            w_s2=float(self._cfg.w_s2) * w_stage_scale,
             eps=float(self._cfg.osqp_eps),
             max_iter=int(self._cfg.osqp_max_iter),
             time_limit_s=float(self._cfg.osqp_time_limit_s),
             polish=bool(self._cfg.osqp_polish),
             warm_start_u=warm_u,
+            max_accept_sfc_slack_m=float(self._cfg.max_accept_sfc_slack_m),
         )
         solve_s = time.perf_counter() - t0
 
@@ -738,6 +1068,17 @@ class IpcMpcLocalPlanner:
             self._last_U = None
             raise LocalPlanError(
                 "solve_ipc_mpc failed (status=%s)" % res.get("status", "unknown")
+            )
+
+        max_sfc_slack = float(res.get("max_sfc_slack", res.get("max_slack", 0.0)))
+        if (
+            not math.isfinite(max_sfc_slack)
+            or max_sfc_slack > float(self._cfg.max_accept_sfc_slack_m)
+        ):
+            self._last_U = None
+            raise LocalPlanError(
+                "SFC slack %.4f m exceeds max_accept_sfc_slack_m %.4f m"
+                % (max_sfc_slack, float(self._cfg.max_accept_sfc_slack_m))
             )
 
         P = np.asarray(res["P"], dtype=float)
@@ -753,24 +1094,59 @@ class IpcMpcLocalPlanner:
             self._last_U = None
             raise LocalPlanError("solve_ipc_mpc returned non-finite trajectory")
 
+        if (
+            len(P) != N_sub + 1
+            or len(V) != N_sub + 1
+            or len(A) != N_sub + 1
+            or len(U) != N_sub
+        ):
+            self._last_U = None
+            raise LocalPlanError(
+                "solve_ipc_mpc returned unexpected trajectory shape "
+                "(expected N_sub=%d, got len(P)=%d, len(V)=%d, len(A)=%d, len(U)=%d)"
+                % (N_sub, len(P), len(V), len(A), len(U))
+            )
         try:
-            self._check_horizon_clearance(P, obs_snapshot)
+            nominal_violated = self._check_horizon_clearance(
+                P, obs_snapshot, V=V, A=A, U=U, dt_step=dt_sub
+            )
         except LocalPlanError:
             self._last_U = None
             raise
 
         # Step-average acceleration matches (V[k+1] - V[k]) / dt identically and
         # remains inside the convex thrust envelope at every step.
-        a_seq = 0.5 * (A[:-1] + A[1:])
+        a_sub = 0.5 * (A[:-1] + A[1:])
+        if sub_steps > 1:
+            P_out = P[::sub_steps]
+            V_out = V[::sub_steps]
+            a_seq = a_sub.reshape(N_out, sub_steps, 3).mean(axis=1)
+        else:
+            P_out = P
+            V_out = V
+            a_seq = a_sub
+
+        if len(a_seq) > 0:
+            v_des_hint = V_out[min(1, len(V_out) - 1)] if len(V_out) > 0 else vel_arr
+            tau_body = (
+                tau_est_body
+                if tau_est_body is not None
+                else self._estimate_tau_body(
+                    pos_arr, vel_arr, quat_arr, v_des_hint, t_now, initial
+                )
+            )
+            if tau_body is not None:
+                H_c, h_c = self._envelope_world(quat_arr, tau_est_body=tau_body)
+                a_seq[0] = _project_accel_to_envelope(a_seq[0], H_c, h_c, self._mass)
 
         self._last_U = U.copy()
-        self._last_p_seq = P.copy()
-        max_slack = float(res.get("max_slack", 0.0))
-        self.max_slack_m = max(self.max_slack_m, max_slack)
+        self._last_p_seq = P_out.copy()
+        max_slack = float(res.get("max_slack", max_sfc_slack))
+        self.max_slack_m = max(self.max_slack_m, max_sfc_slack)
 
         return DirectForcePlan(
-            p_seq=P,
-            v_seq=V,
+            p_seq=P_out,
+            v_seq=V_out,
             a_seq=a_seq,
             dt=float(self._cfg.mpc_dt),
             t_solve=float(t_now),
@@ -779,10 +1155,14 @@ class IpcMpcLocalPlanner:
             sfc_version=n_sfc_builds,
             info={
                 "mode": self._cfg.mode_name,
+                "sfc_backend": self._cfg.sfc_backend,
                 "solve_s": solve_s,
                 "solve_time_ms": float(res.get("solve_time_ms", solve_s * 1e3)),
                 "status": str(res.get("status", "")),
                 "max_slack": max_slack,
+                "max_sfc_slack": max_sfc_slack,
+                "nominal_margin_violated": bool(nominal_violated),
+                "corridor_substeps": sub_steps,
                 "n_corridors": int(len(corridors)),
                 "n_sfc_builds": n_sfc_builds,
                 "n_static_points": n_static_pts,

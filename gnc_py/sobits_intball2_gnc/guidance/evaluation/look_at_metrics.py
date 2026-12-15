@@ -153,6 +153,53 @@ def compute_pointing_error_deg(
     return err_deg
 
 
+def compute_camera_pos_from_body(
+    body_pos: Union[Sequence[float], np.ndarray],
+    body_quat: Union[Sequence[float], np.ndarray],
+    camera_offset_body: Sequence[float] = (0.0, 0.0, 0.0),
+) -> np.ndarray:
+    """Transform a rigid body-frame camera offset ``t_bc`` into world camera positions.
+
+    Supports both single sample ``(3,)`` / ``(4,)`` and batch ``(N, 3)`` / ``(N, 4)``.
+    """
+    bp = np.asarray(body_pos, dtype=np.float64)
+    bq = np.asarray(body_quat, dtype=np.float64)
+    t_bc = np.asarray(camera_offset_body, dtype=np.float64).reshape(-1)
+    if t_bc.size != 3 or not np.all(np.isfinite(t_bc)):
+        raise ValueError("camera_offset_body must be a finite 3-vector")
+    is_single = bp.ndim == 1 and bq.ndim == 1
+    if is_single:
+        bp_2d = bp.reshape(1, 3)
+        bq_2d = bq.reshape(1, 4)
+    else:
+        bp_2d = np.atleast_2d(bp)
+        bq_2d = np.atleast_2d(bq)
+        if bp_2d.shape[0] == 0:
+            return np.empty((0, 3), dtype=np.float64)
+    t_norm = float(np.linalg.norm(t_bc))
+    if t_norm <= _NORM_EPS:
+        out = bp_2d.copy()
+    else:
+        rot_dir = _rotate_axis_by_quats(bq_2d, t_bc / t_norm)
+        out = bp_2d + t_norm * rot_dir
+    return out[0] if is_single else out
+
+
+def _summarize_theta_stats(
+    theta_err: np.ndarray,
+    mask: np.ndarray,
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    if not np.any(mask):
+        return None, None, None, None
+    vals = theta_err[mask]
+    return (
+        float(np.mean(vals)),
+        float(np.median(vals)),
+        float(np.percentile(vals, 95)),
+        float(np.max(vals)),
+    )
+
+
 def evaluate_look_at(
     t: Union[Sequence[float], np.ndarray],
     cam_pos: Union[Sequence[Sequence[float]], np.ndarray],
@@ -164,6 +211,9 @@ def evaluate_look_at(
     target_frame: str = "",
     camera_forward_axis: Sequence[float] = CAMERA_LINK_FORWARD_AXIS,
     half_fov_deg: float = DEFAULT_HALF_FOV_DEG,
+    body_pos: Optional[Union[Sequence[Sequence[float]], np.ndarray]] = None,
+    body_quat: Optional[Union[Sequence[Sequence[float]], np.ndarray]] = None,
+    body_forward_axis: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Evaluate look-at pointing accuracy and FOV retention over a time series.
 
@@ -194,12 +244,25 @@ def evaluate_look_at(
             "fov_ratio": None,
             "fov_drop_count": 0,
         }
-        return {
+        result: Dict[str, Any] = {
             "summary": summary,
             "theta_err_deg": np.empty(0, dtype=np.float64),
             "in_fov": np.empty(0, dtype=np.int8),
             "target_valid": np.empty(0, dtype=np.int8),
         }
+        if body_pos is not None and body_quat is not None:
+            summary.update({
+                "camera_theta_err_mean_deg": None,
+                "camera_theta_err_median_deg": None,
+                "camera_theta_err_p95_deg": None,
+                "camera_theta_err_max_deg": None,
+                "body_theta_err_mean_deg": None,
+                "body_theta_err_median_deg": None,
+                "body_theta_err_p95_deg": None,
+                "body_theta_err_max_deg": None,
+            })
+            result["body_theta_err_deg"] = np.empty(0, dtype=np.float64)
+        return result
 
     cam_p_arr = np.asarray(cam_pos, dtype=np.float64).reshape(n, 3)
     cam_q_arr = np.asarray(cam_quat, dtype=np.float64).reshape(n, 4)
@@ -268,12 +331,85 @@ def evaluate_look_at(
         "fov_ratio": fov_ratio,
         "fov_drop_count": fov_drop_count,
     }
-    return {
+    result: Dict[str, Any] = {
         "summary": summary,
         "theta_err_deg": theta_err_clean,
         "in_fov": in_fov,
         "target_valid": target_valid_out,
     }
+    if body_pos is not None and body_quat is not None:
+        body_p_arr = np.asarray(body_pos, dtype=np.float64).reshape(n, 3)
+        body_q_arr = np.asarray(body_quat, dtype=np.float64).reshape(n, 4)
+        b_axis = camera_forward_axis if body_forward_axis is None else body_forward_axis
+        body_theta_err = np.asarray(
+            compute_pointing_error_deg(
+                body_p_arr,
+                body_q_arr,
+                tgt_p_arr,
+                camera_forward_axis=b_axis,
+            ),
+            dtype=np.float64,
+        ).reshape(n)
+        body_valid_mask = valid_mask & np.isfinite(body_theta_err)
+        body_theta_clean = np.where(body_valid_mask, body_theta_err, np.nan)
+        b_mean, b_med, b_p95, b_max = _summarize_theta_stats(body_theta_clean, body_valid_mask)
+        summary.update({
+            "camera_theta_err_mean_deg": theta_mean,
+            "camera_theta_err_median_deg": theta_median,
+            "camera_theta_err_p95_deg": theta_p95,
+            "camera_theta_err_max_deg": theta_max,
+            "body_theta_err_mean_deg": b_mean,
+            "body_theta_err_median_deg": b_med,
+            "body_theta_err_p95_deg": b_p95,
+            "body_theta_err_max_deg": b_max,
+        })
+        result["body_theta_err_deg"] = body_theta_clean
+    return result
+
+
+def evaluate_look_at_dual(
+    t: Union[Sequence[float], np.ndarray],
+    body_pos: Union[Sequence[Sequence[float]], np.ndarray],
+    body_quat: Union[Sequence[Sequence[float]], np.ndarray],
+    target_pos: Union[Sequence[float], Sequence[Sequence[float]], np.ndarray],
+    *,
+    camera_offset_body: Sequence[float] = (0.0, 0.0, 0.0),
+    target_valid: Optional[Union[Sequence[Any], np.ndarray]] = None,
+    camera: str = "main",
+    target_frame: str = "",
+    camera_forward_axis: Sequence[float] = CAMERA_LINK_FORWARD_AXIS,
+    body_forward_axis: Optional[Sequence[float]] = None,
+    half_fov_deg: float = DEFAULT_HALF_FOV_DEG,
+) -> Dict[str, Any]:
+    """Evaluate both camera-frame LOS error and body-center pointing error from body pose."""
+    t_bc = np.asarray(camera_offset_body, dtype=np.float64).reshape(-1)
+    if t_bc.size != 3 or not np.all(np.isfinite(t_bc)):
+        raise ValueError("camera_offset_body must be a finite 3-vector")
+    t_arr = np.asarray(t, dtype=np.float64).reshape(-1)
+    if t_arr.size == 0:
+        cam_p = np.empty((0, 3), dtype=np.float64)
+        cam_q = np.empty((0, 4), dtype=np.float64)
+        bp = np.empty((0, 3), dtype=np.float64)
+        bq = np.empty((0, 4), dtype=np.float64)
+    else:
+        bp = np.asarray(body_pos, dtype=np.float64).reshape(t_arr.size, 3)
+        bq = np.asarray(body_quat, dtype=np.float64).reshape(t_arr.size, 4)
+        cam_p = compute_camera_pos_from_body(bp, bq, camera_offset_body=camera_offset_body)
+        cam_q = bq
+    return evaluate_look_at(
+        t_arr,
+        cam_p,
+        cam_q,
+        target_pos,
+        target_valid=target_valid,
+        camera=camera,
+        target_frame=target_frame,
+        camera_forward_axis=camera_forward_axis,
+        half_fov_deg=half_fov_deg,
+        body_pos=bp,
+        body_quat=bq,
+        body_forward_axis=body_forward_axis,
+    )
 
 
 class SnapshotTrigger:

@@ -43,8 +43,10 @@ def test_protected_pids_are_skipped():
 
 
 def test_protected_includes_self_and_parent():
-    assert os.getpid() in stop_nodes.protected_pids()
-    assert os.getppid() in stop_nodes.protected_pids()
+    protected = stop_nodes.protected_pids()
+    assert os.getpid() in protected
+    if os.getppid() > 1:
+        assert os.getppid() in protected
 
 
 def test_invalid_node_name_is_rejected():

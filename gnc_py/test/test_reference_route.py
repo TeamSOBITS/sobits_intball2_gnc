@@ -56,6 +56,7 @@ def test_a_route_planned_before_the_box_appeared_is_reported_blocked():
     assert not route_is_free(route, _grid(_box([1.5, 0.0, 0.0], [0.3, 0.3, 0.3])), BOUNDS)
 
 
+@pytest.mark.slow
 def test_a_wall_across_the_search_box_leaves_no_path():
     wall = _box([1.5, 0.0, 0.0], [0.1, 7.0, 7.0], step=RESOLUTION / 2.0)
     with pytest.raises(AStarPlanningError):

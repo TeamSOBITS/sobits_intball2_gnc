@@ -143,7 +143,7 @@ def test_mode_priority_hierarchy():
 
 
 def test_stamp_50ms_boundary_49ms_ok_50ms_ok_51ms_ng():
-    mgr = ControlModeManager(stamp_tolerance=0.05)
+    mgr = ControlModeManager(stamp_tolerance=0.05, direct_force_reentry_dwell_s=0.0)
 
     # 49 ms diff -> DIRECT_FORCE allowed.
     d49 = mgr.evaluate(
@@ -182,7 +182,7 @@ def test_stamp_50ms_boundary_49ms_ok_50ms_ok_51ms_ng():
 
 
 def test_stamp_negative_delta_and_exact_50ms_nanosecond_boundary():
-    mgr = ControlModeManager(stamp_tolerance=0.05)
+    mgr = ControlModeManager(stamp_tolerance=0.05, direct_force_reentry_dwell_s=0.0)
 
     # Negative delta (df_stamp < traj_stamp) within 50 ms (-49 ms and exact -50.000 ms).
     d_neg49 = mgr.evaluate(
@@ -629,3 +629,50 @@ def test_trajectory_and_hold_behavior_unchanged_without_direct_force():
     f_traj, _ = ctrl.step(1.02, ([0.0, 0.0, 0.0], Q0, 1.02), G0, sp, 1.02)
     assert ctrl.mode == ControlMode.TRAJECTORY
     assert ctrl.trajectory_active and f_traj[1] > 0.0
+
+
+def test_trajectory_to_direct_force_hysteresis_prevents_thrashing():
+    mgr = ControlModeManager(
+        direct_force_timeout=0.15,
+        stamp_tolerance=0.05,
+        direct_force_reentry_dwell_s=0.08,
+        direct_force_reentry_timeout=0.10,
+    )
+    # Initial entry from HOLD -> DIRECT_FORCE is immediate.
+    d0 = mgr.evaluate(
+        1.00,
+        traj_live=True,
+        traj_stamp=1.00,
+        direct_force=[0.05, 0.0, 0.0],
+        direct_force_t=1.00,
+        direct_force_stamp=1.00,
+    )
+    assert d0.mode == ControlMode.DIRECT_FORCE
+
+    # Timeout at t=1.16 -> TRAJECTORY.
+    d1 = mgr.evaluate(1.16, traj_live=True, traj_stamp=1.16)
+    assert d1.mode == ControlMode.TRAJECTORY
+
+    # Brief valid sample at t=1.18..1.24 stays in TRAJECTORY during 0.08 s dwell.
+    for t_step in (1.18, 1.20, 1.22, 1.24):
+        d_wait = mgr.evaluate(
+            t_step,
+            traj_live=True,
+            traj_stamp=t_step,
+            direct_force=[0.05, 0.0, 0.0],
+            direct_force_t=t_step,
+            direct_force_stamp=t_step,
+        )
+        assert d_wait.mode == ControlMode.TRAJECTORY
+        assert d_wait.reason == "direct_force_reentry_dwell"
+
+    # After 0.08 s continuous valid dwell (t=1.26), re-enters DIRECT_FORCE.
+    d_ok = mgr.evaluate(
+        1.26,
+        traj_live=True,
+        traj_stamp=1.26,
+        direct_force=[0.05, 0.0, 0.0],
+        direct_force_t=1.26,
+        direct_force_stamp=1.26,
+    )
+    assert d_ok.mode == ControlMode.DIRECT_FORCE

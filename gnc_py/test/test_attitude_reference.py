@@ -239,3 +239,86 @@ def test_compute_attitude_q_des_dispatches_all_modes():
     assert resolve_attitude_mode(None, face_travel=False) == "fixed"
     with pytest.raises(ValueError, match="attitude_mode"):
         resolve_attitude_mode("invalid")
+
+
+def test_compute_look_at_camera_offset_body_exact_los_and_near_field_guard():
+    own_pos = np.array([1.0, -2.0, 0.5])
+    target_pos = np.array([2.5, -1.2, 0.9])
+    t_bc_zero = (0.0, 0.0, 0.0)
+    t_bc_stereo = np.array([0.14, 0.05, 0.0])
+
+    # Default (0,0,0) matches body-center aiming identically
+    q_default = compute_look_at_q_des(own_pos, target_pos, None, forward_axis=FORWARD)
+    q_zero = compute_look_at_q_des(
+        own_pos, target_pos, None, forward_axis=FORWARD, camera_offset_body=t_bc_zero
+    )
+    assert np.allclose(q_default, q_zero, atol=1e-12)
+
+    # Lateral stereo offset achieves exact 0 deg camera-frame LOS error (both without and with roll preservation)
+    for prev in (None, np.array([0.1, -0.2, 0.3, np.sqrt(1.0 - 0.14)])):
+        q_off = compute_look_at_q_des(
+            own_pos, target_pos, prev, forward_axis=FORWARD, camera_offset_body=t_bc_stereo
+        )
+        cam_pos = own_pos + quat_rotate(q_off, t_bc_stereo)
+        cam_fwd = quat_rotate(q_off, np.array(FORWARD))
+        los = target_pos - cam_pos
+        los_unit = los / np.linalg.norm(los)
+        err_deg = np.degrees(np.arccos(np.clip(np.dot(cam_fwd, los_unit), -1.0, 1.0)))
+        assert err_deg < 1e-6
+
+    # One-shot compute_look_at_quat and dispatcher compute_attitude_q_des also support camera_offset_body
+    q_oneshot = compute_look_at_quat(
+        own_pos, target_pos, forward_axis=FORWARD, camera_offset_body=t_bc_stereo
+    )
+    cam_pos = own_pos + quat_rotate(q_oneshot, t_bc_stereo)
+    los = target_pos - cam_pos
+    assert np.allclose(
+        quat_rotate(q_oneshot, np.array(FORWARD)), los / np.linalg.norm(los), atol=1e-9
+    )
+
+    q_disp = compute_attitude_q_des(
+        "look_at", prev_q_des=None, own_pos=own_pos, target_pos=target_pos,
+        forward_axis=FORWARD, camera_offset_body=t_bc_stereo,
+    )
+    assert np.allclose(q_disp, q_oneshot, atol=1e-12)
+
+    # Near-field singularity guard: dist <= ||t_bc|| + margin falls back cleanly to body-center aiming
+    near_target = own_pos + np.array([0.10, 0.05, 0.0])  # dist ~0.112 <= ||t_bc|| (~0.149) + 0.05
+    q_near = compute_look_at_q_des(
+        own_pos, near_target, None, forward_axis=FORWARD, camera_offset_body=t_bc_stereo
+    )
+    q_body = compute_look_at_q_des(own_pos, near_target, None, forward_axis=FORWARD)
+    assert np.all(np.isfinite(q_near))
+    assert np.allclose(q_near, q_body, atol=1e-12)
+
+
+def test_camera_offset_body_normalization_and_validation_consistency():
+    from sobits_intball2_gnc.guidance.evaluation.look_at_metrics import (
+        compute_camera_pos_from_body,
+        evaluate_look_at_dual,
+    )
+
+    own_pos = np.array([10.9, -5.0, 5.0])
+    target_pos = np.array([10.9, -7.0, 5.0])
+    t_bc_1d = np.array([0.145, 0.036, 0.0])
+    t_bc_row = t_bc_1d.reshape(1, 3)
+    t_bc_col = t_bc_1d.reshape(3, 1)
+
+    q_1d = compute_look_at_q_des(own_pos, target_pos, None, forward_axis=FORWARD, camera_offset_body=t_bc_1d)
+    q_row = compute_look_at_q_des(own_pos, target_pos, None, forward_axis=FORWARD, camera_offset_body=t_bc_row)
+    q_col = compute_look_at_q_des(own_pos, target_pos, None, forward_axis=FORWARD, camera_offset_body=t_bc_col)
+    np.testing.assert_allclose(q_row, q_1d, atol=1e-12)
+    np.testing.assert_allclose(q_col, q_1d, atol=1e-12)
+
+    q_id = np.array([0.0, 0.0, 0.0, 1.0])
+    p_1d = compute_camera_pos_from_body(own_pos, q_id, camera_offset_body=t_bc_1d)
+    p_row = compute_camera_pos_from_body(own_pos, q_id, camera_offset_body=t_bc_row)
+    np.testing.assert_allclose(p_row, p_1d, atol=1e-12)
+
+    for bad_offset in ([0.1, 0.2], [0.1, 0.2, 0.3, 0.4], [float("nan"), 0.0, 0.0], [0.0, float("inf"), 0.0]):
+        with pytest.raises(ValueError, match="camera_offset_body"):
+            compute_look_at_q_des(own_pos, target_pos, None, forward_axis=FORWARD, camera_offset_body=bad_offset)
+        with pytest.raises(ValueError, match="camera_offset_body"):
+            compute_camera_pos_from_body(own_pos, q_id, camera_offset_body=bad_offset)
+        with pytest.raises(ValueError, match="camera_offset_body"):
+            evaluate_look_at_dual([], np.empty((0, 3)), np.empty((0, 4)), target_pos, camera_offset_body=bad_offset)

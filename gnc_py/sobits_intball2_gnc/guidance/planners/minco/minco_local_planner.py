@@ -205,14 +205,16 @@ class MincoLocalPlanner:
         return True
 
     def build_local(self, p0, v0, a0, rv0, rv_rate0, rv_accel0, prev_local, prev_elapsed,
-                    rest_failures=0):
+                    rest_failures=0, reject_fn=None):
         """:meth:`_build_local_seeded` with EGO-Planner v2 ``planFromLocalTraj``'s fallback:
         with obstacles, a failed warm-started solve is retried from a straight seed, then from
         a random one widening with consecutive failures, so a local minimum is not retried with
         the same seed forever. Before the random seed an A* seed is tried (ours, not in EGO v2):
         EGO's random midpoint scales with the chord, so it cannot reach a goal right behind an
-        obstacle (docs/jaxa_baseline_ompl_reproduction.md 9.3). Raises
-        :class:`MincoInfeasibleError` when every tier fails."""
+        obstacle (docs/jaxa_baseline_ompl_reproduction.md 9.3). If ``reject_fn`` is given and
+        returns True for a tier's ``(local, touch_goal)`` (e.g., dense collision check during
+        emergency-stop recovery), that tier is rejected so later tiers such as ``"astar"`` are
+        still tried. Raises :class:`MincoInfeasibleError` when every tier fails."""
         tiers = ("warm",)
         if (self.obstacle_grid is not None and self._face_travel
                 and self._local_piece_length_m is not None and self._corridor_planes is None):
@@ -227,8 +229,15 @@ class MincoLocalPlanner:
                     else rest_failures, seed_mode)
             except MincoInfeasibleError:
                 if k == len(tiers) - 1:
+                    self._global_search_t = cursor
                     self._replan_failures += 1
                     raise
+                continue
+            if reject_fn is not None and reject_fn(*result):
+                if k == len(tiers) - 1:
+                    self._global_search_t = cursor
+                    self._replan_failures += 1
+                    raise MincoInfeasibleError("all local replan tiers rejected")
                 continue
             self._replan_failures = 0
             return result

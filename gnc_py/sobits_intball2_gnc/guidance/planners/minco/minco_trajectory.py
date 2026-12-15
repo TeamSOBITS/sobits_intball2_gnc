@@ -7,16 +7,13 @@ Phase 1（``docs/archive/achieved/2026-08-30_minco_attitude_torque_status_and_ne
 叩く（Phase 2でIPC呼び出しに差し替える際、この呼び出し部分だけを局所変更
 すれば済むようにするための設計、同docの「開発の2段階」節参照）。
 
-:class:`~sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory.
-ToppraTrajectory` と同じ ``sample(t) -> (p, v, a, q)`` 契約で返す
+共通の ``sample(t) -> (p, v, a, q)`` 契約で返す
 （同docの「MINCOも同じ型を踏襲する」節）。位置だけでなく姿勢もMINCOの
 最適化対象に含める6-DOF軌道であり、``replan_minco`` のglobal/local両方で使う。
 
 姿勢waypoint（``plan_minco``に渡す各waypointの回転ベクトル）は、呼び出し側が
-位置waypointを渡すため、
-:class:`ToppraTrajectory` の ``_dense_travel_rotvecs`` と同じ face-travel
-ヒューリスティック（waypoint間の位置差分方向を向く）で、この中で自前に
-導出する。
+位置waypointを渡すため、face-travel ヒューリスティック（waypoint間の位置差分方向を向く）で、
+この中で自前に導出する。
 
 ``face_travel=True``の場合、MINCOを2回solveする（``docs/
 2026-09-20_minco_face_travel_corner_divergence_root_cause_and_fix.md``）:
@@ -25,8 +22,7 @@ solveし、2回目はその1回目の解けた位置経路の実接線（``sampl
 姿勢waypointを再導出してsolveし直す。1回目だけだと、直線ベースで決め打ちした
 姿勢目標と、実際にMINCOが解く（コーナーを滑らかに丸めた）位置経路の接線が
 コーナー付近で一致せず、setpoint自身の姿勢がsetpoint自身の速度方向を
-最大60度近く向かない、という不具合になる（``static_toppra``側で過去に一度
-見つかって直したのと同じ設計上のアンチパターンの再発、``docs/archive/achieved/
+最大60度近く向かない、という不具合になる（過去のアーカイブ調査参照、``docs/archive/achieved/
 2026-08-28_attitude_waypoint_premature_rotation_root_cause.md``）。2回目の
 solveで実測上は不動点に収束し、所要時間への影響は1%未満（オフライン検証は
 上記md参照）。
@@ -68,8 +64,8 @@ class MincoTrajectory:
 
     Args:
         position_waypoints: 位置waypoint列、shape ``(N, 3)``、``N>=2``。
-        q0: 姿勢の基準クォータニオン ``[x,y,z,w]``（``ToppraTrajectory``と
-            同じ規約、姿勢は``q0``相対の回転ベクトルとしてMINCOに渡す）。
+        q0: 姿勢の基準クォータニオン ``[x,y,z,w]``（姿勢は``q0``相対の
+            回転ベクトルとしてMINCOに渡す）。
         v0: head（waypoints[0]）の初速度、shape ``(3,)``。``None``は零。
         w0: head の初角速度、shape ``(3,)``。``None``は零。
         forward_axis: face-travel姿勢waypoint導出で機首を向ける機体軸。
@@ -96,9 +92,8 @@ class MincoTrajectory:
             時間は増える。
         wrench_safety_margin: ロード済みのwrench envelopeをこの係数
             （``(0, 1]``）で縮小してから制約評価する。``1.0``（既定）は
-            無効化（従来の挙動と同一）。``static_toppra``パスの
-            ``guidance.wrench_envelope_safety_margin``と同じ、フィードバック
-            余力確保のためのマージンをMINCO側にも適用できるようにしたもの
+            無効化（従来の挙動と同一）。``guidance.wrench_envelope_safety_margin``
+            によるフィードバック余力確保のためのマージンをMINCO側にも適用できるようにしたもの
             （``docs/archive/2026-08-30_static_minco_face_travel_gap.md`` 追記2）。
         target_speed, max_accel: 両方とも``None``でない場合、``plan_minco``
             （セグメント時間も自由変数、``INITIAL_SEGMENT_TIME``一律スタート）
@@ -356,14 +351,12 @@ class MincoTrajectory:
     def _rotvecs_from_directions(directions, q0, forward_axis, rv_head=None):
         """``_waypoint_rotvecs``（pass 1、直線方向）と``__init__``のpass 2
         （実際に解けた位置経路の接線、``sample()``の``v``）が共有する
-        face-travelの中核ロジック（``ToppraTrajectory._dense_travel_rotvecs``
-        と同じ考え方、waypointごとに1回だけ計算する版）。``directions[0]``は
-        使わない（サンプル0は``rv_head``、省略時は``q0``・rotvec 0のまま、
-        ``ToppraTrajectory``の``initial_q_des``規約と同じ）。
+        face-travelの中核ロジック（waypointごとに1回だけ計算する版）。
+        ``directions[0]``は使わない（サンプル0は``rv_head``、省略時は``q0``・rotvec 0のまま）。
 
         ``compute_q_des``自体は絶対姿勢（reference frame）を返すため、
         ``sample()``が期待する``q0``相対のrotvecにするには``quat_conj(q0)``を
-        掛けてから``quat_log``する必要がある（``_dense_travel_rotvecs``と同じ）。
+        掛けてから``quat_log``する必要がある。
         これを忘れると``q0``が単位姿勢から離れているほど姿勢が大きく破綻する
         （``docs/archive/2026-08-30_static_minco_face_travel_gap.md``参照）。
 
@@ -373,8 +366,7 @@ class MincoTrajectory:
         からの累積回転が180度を超えるルート（鋭角ターンが複数連続するなど）
         では、その境界をまたぐ1サンプルだけ回転軸が反転し、後段のスプライン
         フィットが破綻する
-        （``docs/archive/achieved/2026-08-31_multi_via_waypoints_static_test_near_dock_anomaly.md``、
-        ``ToppraTrajectory._dense_travel_rotvecs``と同じ不具合）。
+        （``docs/archive/achieved/2026-08-31_multi_via_waypoints_static_test_near_dock_anomaly.md``参照）。
         """
         n = len(directions)
         rotvecs = np.zeros((n, 3))
@@ -404,7 +396,7 @@ class MincoTrajectory:
 
     def sample(self, t):
         """Return ``(p, v, a, q)`` at time ``t``（``duration``でクランプし、
-        以降は終端状態を保持）。``ToppraTrajectory.sample()``と同じ契約。"""
+        以降は終端状態を保持）。"""
         t = min(max(float(t), 0.0), self._duration)
         seg_idx = self._segment_index(t)
         tau = t - self._cum_times[seg_idx]

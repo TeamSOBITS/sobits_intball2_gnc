@@ -41,6 +41,10 @@ struct IpcMpcConfig
   double w_s1 = 1e3;
   double w_s2 = 5e3;
 
+  // IP-01: Explicit SFC slack acceptance gate (m). Negative disables rejection in raw solver;
+  // values >= 0 reject solved trajectories whose max_sfc_slack exceeds this threshold.
+  double max_accept_sfc_slack_m = -1.0;
+
   // OSQP solver options
   double eps = 1e-4;
   int max_iter = 4000;
@@ -57,11 +61,12 @@ struct IpcMpcResult
   Eigen::MatrixXd V;  // (N+1, 3) predicted velocity
   Eigen::MatrixXd A;  // (N+1, 3) predicted acceleration
   double max_slack = 0.0;
+  double max_sfc_slack = 0.0;
   double solve_time_ms = 0.0;
 };
 
 // Solve sparse multiple-shooting linear triple-integrator MPC with multi-polytope SFC,
-// per-step non-negative slack, and 6-DoF thrust envelope constraints:
+// per-step non-negative slack, inscribed 26-hedron velocity limits, and 6-DoF thrust envelope:
 //   wrench_H_world * (mass * a_k) <= wrench_h
 // warm_start_u: optional (N, 3) initial jerk sequence (nullptr if unused).
 IpcMpcResult solveIpcMpc(

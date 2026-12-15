@@ -301,6 +301,7 @@ def _angle_deg(a, b):
     return np.degrees(np.arccos(np.clip(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)), -1.0, 1.0)))
 
 
+@pytest.mark.slow
 def test_face_travel_faces_own_velocity_through_turn(face_travel_run):
     errors = [_angle_deg(quat_rotate(q, np.array([1.0, 0.0, 0.0])), v)
               for _t, _p, v, _a, q, _r in face_travel_run if np.linalg.norm(v) > 0.05]
@@ -310,6 +311,7 @@ def test_face_travel_faces_own_velocity_through_turn(face_travel_run):
     assert np.allclose(face_travel_run[-1][1], FACE_TRAVEL_TARGET, atol=1e-2)
 
 
+@pytest.mark.slow
 def test_face_travel_attitude_continuous_across_replans(face_travel_run):
     assert any(r[5] for r in face_travel_run)
     steps = [_angle_deg(quat_rotate(prev[4], np.array([1.0, 0.0, 0.0])),
@@ -318,6 +320,7 @@ def test_face_travel_attitude_continuous_across_replans(face_travel_run):
     assert max(steps) < 2.0
 
 
+@pytest.mark.slow
 def test_face_travel_respects_local_speed_cap(face_travel_run):
     assert max(np.linalg.norm(r[2]) for r in face_travel_run) < FACE_TRAVEL_MAX_VEL * 1.03
 
@@ -411,6 +414,7 @@ def test_scalar_limits_replace_the_wrench_envelope_in_the_local_solve():
     assert ang_accel <= limit_ang * 1.05
 
 
+@pytest.mark.slow
 def test_async_replan_face_travel_reaches_target():
     tf = _IdealTrackingTf()
     tracker = _make_tracker(
@@ -942,3 +946,181 @@ def test_the_wrench_use_report_can_be_switched_off(monkeypatch):
     tracker._solve_local_in_background(tracker._reference_start_state())
     tracker._adopt_local(tracker._pending_result, 0.0, "async")
     assert tracker.last_replan_occurred and tracker.last_replan_wrench_use is None
+def test_rest_replan_escalates_past_colliding_warm_tier_to_astar_and_resumes(monkeypatch):
+    """M-02 regression: a colliding warm/straight tier must escalate to astar instead of looping forever."""
+    tf = _IdealTrackingTf()
+    tracker = _make_tracker(
+        tf,
+        local_replan_period=0.5,
+        face_travel=True,
+        local_piece_length_m=1.0,
+        stop_profile_fn=lambda p, v, q, omega: _HoldStop(p),
+    )
+    tracker._planner.obstacle_grid = _FreeGrid()
+    tracker._start_emergency_stop(_HoldStop(tf.pos))
+
+    class _TaggedLocal:
+        def __init__(self, tag, p_start):
+            self.tag = tag
+            self.global_total_duration = 4.0
+            self.solve_wall_seconds = 0.05
+            self._p_start = np.asarray(p_start, dtype=float)
+
+        def sample(self, t):
+            p = self._p_start + np.array([0.1 * t, 0.0, 0.0])
+            return p, np.array([0.1, 0.0, 0.0]), np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0])
+
+        def sample_body_angular(self, t):
+            return np.zeros(3), np.zeros(3)
+
+        def sample_rotvec_derivatives(self, t):
+            return np.zeros(3), np.zeros(3), np.zeros(3)
+
+    tried_tiers = []
+
+    def scripted_seeded(p0, v0, a0, rv0, rv_rate0, rv_accel0, prev_local, prev_elapsed,
+                        rest_failures, seed_mode):
+        tried_tiers.append(seed_mode)
+        return _TaggedLocal(seed_mode, p0), False
+
+    monkeypatch.setattr(tracker._planner, "_build_local_seeded", scripted_seeded)
+    # Warm and straight tiers return numerically feasible but colliding trajectories; astar is clear.
+    tracker._local_collides = lambda local, touches_goal: getattr(local, "tag", "") != "astar"
+
+    t = 0.0
+    resumed = False
+    for _ in range(int((_HoldStop.duration + 1.5) / DT)):
+        t = _tick(tracker, tf, t)
+        if tracker._stop_profile is None:
+            resumed = True
+            break
+
+    assert resumed, "tracker remained stuck in emergency_stop instead of escalating to astar"
+    assert tried_tiers == ["warm", "straight", "astar"]
+    assert tracker.last_replan_occurred
+    assert tracker.last_replan_source == "rest"
+    assert tracker._rest_replan_failures == 0
+def test_rest_replan_escapes_when_stopped_inside_inflated_grid():
+    """High 2 regression: escape permits short inflated-shell exit but rejects real obstacles & deep intrusion."""
+    class _ShellAndCoreGrid:
+        resolution = 0.05
+
+        def __init__(self, inflated_x_max, core_x_max):
+            self.inflated_x_max = inflated_x_max
+            self.core_x_max = core_x_max
+
+        def inflated_occupied(self, p):
+            return p[0] <= self.inflated_x_max
+
+        def occupied(self, p):
+            return p[0] <= self.core_x_max
+
+    class _LinearLocal:
+        def __init__(self, p0, vx, duration=4.0):
+            self.p0 = np.asarray(p0, dtype=float)
+            self.vx = float(vx)
+            self.global_total_duration = float(duration)
+
+        def sample(self, t):
+            return (
+                self.p0 + np.array([self.vx * t, 0.0, 0.0]),
+                np.array([self.vx, 0.0, 0.0]),
+                np.zeros(3),
+                np.array([0.0, 0.0, 0.0, 1.0]),
+            )
+
+    tf = _IdealTrackingTf()
+    tracker = _make_tracker(tf, local_replan_period=0.5)
+
+    # Vehicle at x=0.0, inflated shell ends at x=0.10 (<= 0.18m), real core at x<=-0.05
+    tracker._planner.obstacle_grid = _ShellAndCoreGrid(inflated_x_max=0.10, core_x_max=-0.05)
+
+    # Short clean escape (+x, 0.10m <= 0.18m) -> allowed
+    escaping = _LinearLocal([0.0, 0.0, 0.0], vx=0.2, duration=4.0)
+    assert tracker._rest_replan_collides(escaping, False) is False
+
+    # Trajectory moving -x into real uninflated obstacle core -> REJECTED
+    into_core = _LinearLocal([0.0, 0.0, 0.0], vx=-0.2, duration=4.0)
+    assert tracker._rest_replan_collides(into_core, False) is True
+
+    # Trajectory starting inside real uninflated core -> REJECTED
+    tracker._planner.obstacle_grid = _ShellAndCoreGrid(inflated_x_max=0.10, core_x_max=0.02)
+    assert tracker._rest_replan_collides(escaping, False) is True
+
+    # Deep inflated intrusion (0.35m > INITIAL_ESCAPE_MAX_DIST_M=0.18m) -> REJECTED
+    tracker._planner.obstacle_grid = _ShellAndCoreGrid(inflated_x_max=0.35, core_x_max=-0.50)
+    assert tracker._rest_replan_collides(escaping, False) is True
+
+
+def test_escape_trajectory_completes_through_sample_loop_without_immediate_re_stop(monkeypatch):
+    """High 1 regression: after adopting an escape trajectory, _check_collision() must not re-stop at 0.05s."""
+    class _ShellGrid:
+        resolution = 0.05
+
+        def __init__(self, inflated_x_max, core_x_min=None):
+            self.inflated_x_max = inflated_x_max
+            self.core_x_min = core_x_min
+
+        def inflated_occupied(self, p):
+            return p[0] <= self.inflated_x_max
+
+        def depth_occupied(self, p):
+            return self.core_x_min is not None and p[0] >= self.core_x_min
+
+    class _EscapeLocal:
+        def __init__(self, p0, vx=0.2, duration=4.0):
+            self.p0 = np.asarray(p0, dtype=float)
+            self.vx = float(vx)
+            self.global_total_duration = float(duration)
+            self.solve_wall_seconds = 0.05
+
+        def sample(self, t):
+            p = self.p0 + np.array([self.vx * t, 0.0, 0.0])
+            return p, np.array([self.vx, 0.0, 0.0]), np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0])
+
+        def sample_body_angular(self, t):
+            return np.zeros(3), np.zeros(3)
+
+        def sample_rotvec_derivatives(self, t):
+            return np.zeros(3), np.zeros(3), np.zeros(3)
+
+    tf = _IdealTrackingTf()
+    tracker = _make_tracker(
+        tf,
+        local_replan_period=0.5,
+        stop_profile_fn=lambda p, v, q, omega: _HoldStop(p),
+    )
+    grid = _ShellGrid(inflated_x_max=0.10)
+    tracker._planner.obstacle_grid = grid
+    tracker._start_emergency_stop(_HoldStop(tf.pos))
+    assert tracker.emergency_stops == 1
+
+    monkeypatch.setattr(
+        tracker,
+        "_build_local",
+        lambda p0, *rest: (_EscapeLocal(p0, vx=0.2, duration=4.0), False),
+    )
+
+    t = 0.0
+    # Advance until rest replan adopts escape trajectory
+    for _ in range(int((_HoldStop.duration + 1.0) / DT)):
+        t = _tick(tracker, tf, t)
+        if tracker._stop_profile is None:
+            break
+    assert tracker._stop_profile is None
+    assert tracker.last_replan_source == "rest"
+    assert tracker._escape_until_local_t is not None and tracker._escape_until_local_t > 0.0
+
+    # Continue ticking through 0.05s collision checks until fully exited into free space (x > 0.10 at ~0.55s)
+    for _ in range(int(1.0 / DT)):
+        t = _tick(tracker, tf, t)
+    assert tracker.emergency_stops == 1, "should not re-enter emergency_stop during validated escape"
+    assert tracker._stop_profile is None
+    assert tracker._escape_until_local_t is None
+
+    # Verify that a newly appearing real (uninflated) obstacle DURING escape IS caught immediately
+    tracker._local_trajectory = _EscapeLocal([0.0, 0.0, 0.0], vx=0.2, duration=4.0)
+    tracker._local_elapsed = 0.05
+    tracker._escape_until_local_t = 0.60
+    grid.core_x_min = 0.04  # real obstacle right inside the escape segment
+    assert tracker._collision_ahead_s() is not None

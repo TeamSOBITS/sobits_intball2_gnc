@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Achievable 6-DoF wrench envelope for a fixed multi-fan actuator (ROS-agnostic).
 
-Shared between guidance (e.g. ``ToppraTrajectory``) and control (6-DoF radial
+Shared between guidance (e.g. ``MincoTrajectory``) and control (6-DoF radial
 projection of direct-force commands under real-time attitude torque demand).
 
 The true achievable set of body-frame wrenches ``w = [Fx, Fy, Fz, Tx, Ty, Tz]``

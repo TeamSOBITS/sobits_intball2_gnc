@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "sobits_intball2_gnc_cpp/guidance/common/corridor_builder.hpp"
+
 namespace sobits_intball2_gnc::guidance::gcopter_minco
 {
 
@@ -29,6 +31,8 @@ struct GcopterMincoConfig
 
   bool unify_body_envelope = true;
   bool use_6dof_wrench = false;
+  bool use_barycentric = true;
+  common::SfcBackend sfc_backend = common::SfcBackend::kBox;
   double mass = 3.216;
   double inertia = 0.0136;
   double v_eps = 0.05;
@@ -48,7 +52,7 @@ struct GcopterMincoResult
   Eigen::Matrix3Xd opt_inner_pts;  // 3 x (N - 1)
   Eigen::VectorXd opt_seg_times;   // N
   Eigen::MatrixX3d coeffs;         // (6 * N) x 3, ascending local-time powers
-  Eigen::VectorXd opt_x;           // [vec(P), tau]
+  Eigen::VectorXd opt_x;           // [xi (barycentric or 3D fallback per inner waypoint), tau]
 };
 
 // Optimize one weight_scale stage of GCOPTER-style MINCO_S3NU via L-BFGS.

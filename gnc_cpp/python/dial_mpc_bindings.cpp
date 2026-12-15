@@ -297,6 +297,6 @@ void registerDialMpc(py::module_& m)
       py::arg("w_obs_hard") = 5000.0,
       py::arg("seed") = 42u,
       py::arg("solve_idx") = 0u,
-      "Solve one DIAL-MPC diffusion-annealing MPPI step with wrench envelope radial "
+      "Solve one DIAL-MPC diffusion-annealing sampling MPC step with wrench envelope radial "
       "projection and hybrid ESDF + point-cloud obstacle evaluation.");
 }

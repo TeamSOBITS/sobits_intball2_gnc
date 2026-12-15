@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static (open-loop) trajectory tracker (ROS-agnostic, pure).
 
-Thin wrapper around an already-built ``ToppraTrajectory`` or ``MincoTrajectory``.
+Thin wrapper around an already-built ``MincoTrajectory`` or ``MinSnapTrajectory``.
 ``sample()`` and ``total_duration`` delegate straight through -- never reads
 TF, never re-plans (``docs/archive/achieved/2026-08-25_guidance_realtime_replanning_design.md`` 4 節).
 """

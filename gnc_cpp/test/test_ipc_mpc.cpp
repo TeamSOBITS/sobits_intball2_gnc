@@ -112,12 +112,16 @@ TEST(IpcMpcSolver, BasicGoalReachingAndDynamicsConsistency)
   EXPECT_TRUE(res.A.allFinite());
   EXPECT_GE(res.solve_time_ms, 0.0);
   EXPECT_NEAR(res.max_slack, 0.0, 1e-5);
+  EXPECT_NEAR(res.max_sfc_slack, 0.0, 1e-5);
 
   const double dist_start = (goal - p0).norm();
   const double dist_end = (goal - res.P.row(N).transpose()).norm();
   EXPECT_LT(dist_end, 0.15 * dist_start);
   EXPECT_LE(res.U.cwiseAbs().maxCoeff(), cfg.j_max + 1e-4);
-  EXPECT_LE(res.V.cwiseAbs().maxCoeff(), cfg.v_cap + 1e-3);
+  for (int k = 1; k <= N; ++k)
+  {
+    EXPECT_LE(res.V.row(k).norm(), cfg.v_cap + 1e-3);
+  }
 
   // Verify exact ZOH triple-integrator dynamics rollout.
   const double dt = cfg.dt;
@@ -140,6 +144,7 @@ TEST(IpcMpcSolver, CorridorHalfSpaceAndAabbSatisfaction)
   const int N = 20;
   IpcMpcConfig cfg;
   cfg.dt = 0.35;
+  cfg.max_accept_sfc_slack_m = 0.02;
 
   const Eigen::Vector3d p0 = Eigen::Vector3d::Zero();
   const Eigen::Vector3d v0 = Eigen::Vector3d::Zero();
@@ -173,6 +178,92 @@ TEST(IpcMpcSolver, CorridorHalfSpaceAndAabbSatisfaction)
   EXPECT_LE(res.P.block(1, 0, N, 1).maxCoeff(), 0.80 + 2e-3);
   EXPECT_GE(res.P.block(1, 2, N, 1).minCoeff(), -0.20 - 2e-3);
   EXPECT_LT(res.max_slack, 2e-3);
+  EXPECT_LT(res.max_sfc_slack, 2e-3);
+}
+
+TEST(IpcMpcSolver, InscribedVelocityPolyhedronEnforcesEuclideanNormCap)
+{
+  // IP-M1: Pulling hard along the 3D body diagonal (1, 1, 1) and edge diagonal (1, 1, 0)
+  // must keep Euclidean speed ||v_k||_2 <= v_cap (eliminating the L_inf sqrt(3)*v_cap overshoot).
+  const int N = 20;
+  IpcMpcConfig cfg;
+  cfg.dt = 0.35;
+  cfg.mass = 3.216;
+  cfg.v_cap = 0.15;
+  cfg.j_max = 0.25;
+
+  Eigen::MatrixXd H;
+  Eigen::VectorXd h;
+  makeBoxEnvelope(Eigen::Vector3d(0.30, 0.30, 0.30), H, h);
+
+  for (const Eigen::Vector3d& dir : {Eigen::Vector3d(1.0, 1.0, 1.0),
+                                     Eigen::Vector3d(1.0, 1.0, 0.0),
+                                     Eigen::Vector3d(1.0, 0.0, 0.0)})
+  {
+    const Eigen::Vector3d unit = dir.normalized();
+    Eigen::MatrixXd p_ref(N, 3);
+    Eigen::MatrixXd v_ref(N, 3);
+    for (int k = 0; k < N; ++k)
+    {
+      p_ref.row(k) = (5.0 * unit).transpose();
+      v_ref.row(k) = (0.40 * unit).transpose();
+    }
+
+    const IpcMpcResult res = solveIpcMpc(
+        Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(),
+        p_ref, v_ref, {}, {}, H, h, cfg);
+    ASSERT_TRUE(res.success) << "OSQP status: " << res.status;
+
+    double max_speed = 0.0;
+    for (int k = 1; k <= N; ++k)
+    {
+      const double spd = res.V.row(k).norm();
+      max_speed = std::max(max_speed, spd);
+      EXPECT_LE(spd, cfg.v_cap + 1e-3) << "Euclidean speed exceeded v_cap at step " << k;
+    }
+    EXPECT_GT(max_speed, 0.80 * cfg.v_cap);
+  }
+}
+
+TEST(IpcMpcSolver, SfcSlackGateRejectsExcessiveViolation)
+{
+  // IP-01: Start 0.25 m outside the half-space y <= 0.0 so the QP requires large slack.
+  const int N = 15;
+  const Eigen::Vector3d p0(0.0, 0.25, 0.0);
+  const Eigen::Vector3d v0(0.0, 0.02, 0.0);
+  const Eigen::Vector3d a0 = Eigen::Vector3d::Zero();
+  Eigen::MatrixXd p_ref(N, 3);
+  p_ref.rowwise() = Eigen::RowVector3d(0.5, 0.2, 0.0);
+  Eigen::MatrixXd v_ref = Eigen::MatrixXd::Zero(N, 3);
+
+  SegmentCorridor cor;
+  cor.lo = Eigen::Vector3d(-0.5, -0.5, -0.5);
+  cor.hi = Eigen::Vector3d(1.0, 0.0, 0.5);
+  cor.planes.push_back(HalfSpace{Eigen::Vector3d(0.0, 0.0, 0.0), Eigen::Vector3d(0.0, -1.0, 0.0)});
+  std::vector<SegmentCorridor> corridors{cor};
+  std::vector<int> seg_indices(static_cast<std::size_t>(N), 0);
+
+  Eigen::MatrixXd H;
+  Eigen::VectorXd h;
+  makeBoxEnvelope(Eigen::Vector3d(0.18, 0.10, 0.12), H, h);
+
+  // Disabled gate (-1.0) reports large max_sfc_slack without failing raw QP solve.
+  IpcMpcConfig cfg_open;
+  cfg_open.max_accept_sfc_slack_m = -1.0;
+  const IpcMpcResult res_open =
+      solveIpcMpc(p0, v0, a0, p_ref, v_ref, corridors, seg_indices, H, h, cfg_open);
+  ASSERT_TRUE(res_open.success);
+  EXPECT_GE(res_open.max_sfc_slack, res_open.max_slack);
+  EXPECT_GT(res_open.max_sfc_slack, 0.15);
+
+  // Enabled gate (0.02 m) must reject the heavily slacked solution.
+  IpcMpcConfig cfg_gated;
+  cfg_gated.max_accept_sfc_slack_m = 0.02;
+  const IpcMpcResult res_gated =
+      solveIpcMpc(p0, v0, a0, p_ref, v_ref, corridors, seg_indices, H, h, cfg_gated);
+  EXPECT_FALSE(res_gated.success);
+  EXPECT_EQ(res_gated.status, "sfc_slack_exceeded");
+  EXPECT_GT(res_gated.max_sfc_slack, 0.02);
 }
 
 TEST(IpcMpcSolver, ThrustEnvelopeBoundSatisfactionAndA0Projection)
@@ -278,7 +369,7 @@ TEST(IpcMpcSolver, InvalidConfigsNanAndDegenerateCorridorsThrow)
                  std::invalid_argument);
   }
 
-  // Negative weight / invalid max_iter / invalid eps / negative time_limit_s.
+  // Negative weight / invalid max_iter / invalid eps / negative time_limit_s / NaN slack gate.
   {
     IpcMpcConfig bad = cfg;
     bad.w_p = -1.0;
@@ -288,6 +379,12 @@ TEST(IpcMpcSolver, InvalidConfigsNanAndDegenerateCorridorsThrow)
   {
     IpcMpcConfig bad = cfg;
     bad.w_s1 = nan;
+    EXPECT_THROW(solveIpcMpc(zero, zero, zero, p_ref, v_ref, {}, {}, empty_H, empty_h, bad),
+                 std::invalid_argument);
+  }
+  {
+    IpcMpcConfig bad = cfg;
+    bad.max_accept_sfc_slack_m = nan;
     EXPECT_THROW(solveIpcMpc(zero, zero, zero, p_ref, v_ref, {}, {}, empty_H, empty_h, bad),
                  std::invalid_argument);
   }

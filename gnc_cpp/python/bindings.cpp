@@ -31,11 +31,8 @@ void registerRrtStarPlanner(py::module_ &m);
 
 #ifdef GNC_HAS_OSQP
 void registerScpGusto(py::module_ &m);
-void registerCtScvx(py::module_ &m);
+void registerScvx(py::module_ &m);
 void registerIpcMpc(py::module_ &m);
-void registerCorridorQp(py::module_ &m);
-void registerAstrobeeQp(py::module_ &m);
-void registerDynus(py::module_ &m);
 #endif
 
 namespace
@@ -452,21 +449,12 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
 #ifdef GNC_HAS_OSQP
   m.attr("HAS_OSQP") = true;
   m.attr("HAS_IPC_MPC") = true;
-  m.attr("HAS_CORRIDOR_QP") = true;
-  m.attr("HAS_ASTROBEE_QP") = true;
-  m.attr("HAS_DYNUS") = true;
   registerScpGusto(m);
-  registerCtScvx(m);
+  registerScvx(m);
   registerIpcMpc(m);
-  registerCorridorQp(m);
-  registerAstrobeeQp(m);
-  registerDynus(m);
 #else
   m.attr("HAS_OSQP") = false;
   m.attr("HAS_IPC_MPC") = false;
-  m.attr("HAS_CORRIDOR_QP") = false;
-  m.attr("HAS_ASTROBEE_QP") = false;
-  m.attr("HAS_DYNUS") = false;
 #endif
 
   namespace control = sobits_intball2_gnc::control;

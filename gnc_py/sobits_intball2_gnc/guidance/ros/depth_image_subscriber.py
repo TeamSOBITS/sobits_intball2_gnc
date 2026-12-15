@@ -67,6 +67,8 @@ class DepthImageSubscriber:
         self._pending = None
         self._integrated = 0
         self._dropped = 0
+        self._drop_reasons: dict[str, int] = {}
+        self._total_drop_reasons: dict[str, int] = {}
         self._static_buffer = tf2_ros.Buffer()
         self._static_sub = node.create_subscription(
             TFMessage, "/tf_static", self._on_tf_static, TF_STATIC_QOS, callback_group=callback_group)
@@ -102,18 +104,18 @@ class DepthImageSubscriber:
 
     def _on_depth(self, msg: Image) -> None:
         if msg.encoding != "32FC1":
-            self._node.get_logger().warn(
-                "[DepthImageSubscriber] ignoring encoding '%s' (expected 32FC1)" % msg.encoding,
-                throttle_duration_sec=5.0)
+            self._record_drop("bad_encoding", "ignoring encoding '%s' (expected 32FC1)" % msg.encoding)
             return
         info = self._info
         if info is None:
+            self._record_drop("no_camera_info", "no camera_info received yet")
             return
         mount = self._camera_mount(msg.header.frame_id)
         if mount is None:
+            self._record_drop("no_static_mount", "no static camera mount transform yet")
             return
         if self._pending is not None:
-            self._drop("superseded by a newer frame")
+            self._drop("superseded by a newer frame", key="superseded")
         self._pending = (msg, info, mount)
         self._retry_pending()
 
@@ -126,7 +128,7 @@ class DepthImageSubscriber:
             latest = self._tf.get_transform()
             stamp = _seconds(msg.header.stamp)
             if latest is not None and _seconds(latest.header.stamp) - stamp > POSE_WAIT_S:
-                self._drop("no vehicle pose at the image stamp")
+                self._drop("no vehicle pose at the image stamp", key="no_vehicle_pose")
             return
         self._pending = None
         r_body, p_body = _transform_to_rt(body)
@@ -137,14 +139,34 @@ class DepthImageSubscriber:
                        r_body @ r_mount, p_body + r_body @ p_mount, _seconds(msg.header.stamp))
         self._integrated += 1
 
-    def _drop(self, reason) -> None:
-        self._pending = None
+    def _record_drop(self, key: str, reason: str) -> None:
         self._dropped += 1
-        self._node.get_logger().warn("[DepthImageSubscriber] frame dropped: %s" % reason,
-                                     throttle_duration_sec=5.0)
+        self._drop_reasons[key] = self._drop_reasons.get(key, 0) + 1
+        self._total_drop_reasons[key] = self._total_drop_reasons.get(key, 0) + 1
+        self._node.get_logger().warn(
+            "[DepthImageSubscriber] frame dropped (%s): %s" % (key, reason),
+            throttle_duration_sec=5.0,
+        )
+
+    def _drop(self, reason: str, key: str | None = None) -> None:
+        self._pending = None
+        self._record_drop(key or reason, reason)
+
+    def drop_summary(self) -> str:
+        if not self._total_drop_reasons:
+            return ""
+        return "drops: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(self._total_drop_reasons.items())
+        )
 
     def _log_stats(self) -> None:
+        detail = ""
+        if self._drop_reasons:
+            detail = " (" + ", ".join(
+                f"{k}={v}" for k, v in sorted(self._drop_reasons.items())
+            ) + ")"
         self._node.get_logger().info(
-            "[DepthImageSubscriber] last %.0fs: %d frames integrated, %d dropped"
-            % (STATS_PERIOD_S, self._integrated, self._dropped))
+            "[DepthImageSubscriber] last %.0fs: %d frames integrated, %d dropped%s"
+            % (STATS_PERIOD_S, self._integrated, self._dropped, detail))
         self._integrated = self._dropped = 0
+        self._drop_reasons.clear()

@@ -92,6 +92,21 @@ WRENCH_USE_STEP_S = 0.1
 REPLAN_WAIT_FALLBACK_S = 1.0
 REPLAN_WAIT_MARGIN = 1.2
 REPLAN_WAIT_WINDOW = 10
+# Maximum physical displacement [m] and time [s] allowed to exit the inflated shell when
+# recovering from an emergency stop that ended marginally inside inflated_occupied.
+INITIAL_ESCAPE_MAX_DIST_M = 0.18
+INITIAL_ESCAPE_MAX_TIME_S = 2.0
+
+
+def _uninflated_occupied(grid, pt):
+    """Return True if ``pt`` lies in a raw (uninflated) obstacle/wall cell, when supported."""
+    fn = getattr(grid, "occupied", None)
+    if callable(fn):
+        return bool(fn(pt))
+    depth_fn = getattr(grid, "depth_occupied", None)
+    if callable(depth_fn):
+        return bool(depth_fn(pt))
+    return False
 
 
 class ReplanMincoTracker:
@@ -216,6 +231,7 @@ class ReplanMincoTracker:
         self._pending_is_brake_replan = False
         self._brake_replan_t = 0.0
         self._brake_switch = None
+        self._escape_until_local_t = None
         self._recent_replan_waits = collections.deque(maxlen=REPLAN_WAIT_WINDOW)
 
         v0 = np.zeros(3) if initial_v0 is None else np.asarray(initial_v0, dtype=float)
@@ -344,24 +360,96 @@ class ReplanMincoTracker:
 
     def _collision_ahead_s(self):
         """Time until the current local first enters the inflated grid, checked from now
-        over its first 3/4 (all of it when it touches the goal), or ``None``."""
+        over its first 3/4 (all of it when it touches the goal), or ``None``.
+
+        While executing the short validated escape prefix of a rest-recovery trajectory
+        (``_escape_until_local_t``), uninflated obstacles/walls are still checked immediately
+        and the post-escape remainder is checked strictly against ``inflated_occupied``.
+        Once the vehicle exits into free space, normal monitoring resumes immediately."""
+        if self._escape_until_local_t is not None:
+            grid = self._planner.obstacle_grid
+            cur_pt = list(self._local_trajectory.sample(self._local_elapsed)[0])
+            if self._local_elapsed >= self._escape_until_local_t or not grid.inflated_occupied(cur_pt):
+                self._escape_until_local_t = None
+            else:
+                end = self._local_trajectory.global_total_duration * (
+                    1.0 if self._local_touches_goal else 0.75
+                )
+                speed = self._planner.local_max_vel or self._planner.global_avg_speed
+                t_step = grid.resolution / 2.0 / max(speed, 1e-6)
+                t = self._local_elapsed
+                grace_end = min(self._escape_until_local_t, end)
+                while t < grace_end:
+                    if _uninflated_occupied(grid, list(self._local_trajectory.sample(t)[0])):
+                        return t - self._local_elapsed
+                    t += t_step
+                post = self._first_collision_s(
+                    self._local_trajectory, self._local_touches_goal, grace_end
+                )
+                if post is not None:
+                    return (grace_end - self._local_elapsed) + post
+                return None
         return self._first_collision_s(self._local_trajectory, self._local_touches_goal,
                                        self._local_elapsed)
 
-    def _first_collision_s(self, local, touches_goal, t_from):
+    def _scan_collision(self, local, touches_goal, t_from, allow_initial_escape=False):
+        """Return ``(collision_ahead_s, escape_until_t)`` for ``local`` starting at ``t_from``.
+
+        When ``allow_initial_escape=True`` and ``t_from`` starts inside ``inflated_occupied``,
+        permits exiting the inflated shell ONLY if:
+        - no sample hits an uninflated (real) obstacle/wall cell,
+        - cumulative escape path length stays within ``INITIAL_ESCAPE_MAX_DIST_M``,
+        - escape completes within ``INITIAL_ESCAPE_MAX_TIME_S`` (and before ``end``), and
+        - the entire post-escape remainder ``[escape_until_t, end]`` is strictly free.
+        """
         end = local.global_total_duration * (1.0 if touches_goal else 0.75)
         grid = self._planner.obstacle_grid
         speed = self._planner.local_max_vel or self._planner.global_avg_speed
         t_step = grid.resolution / 2.0 / max(speed, 1e-6)
         t = t_from
+        escape_until_t = None
+        if allow_initial_escape and t <= end and grid.inflated_occupied(list(local.sample(t)[0])):
+            p_prev = np.asarray(local.sample(t)[0], dtype=float)
+            arc_dist = 0.0
+            while t <= end:
+                p_cur = np.asarray(local.sample(t)[0], dtype=float)
+                pt = list(p_cur)
+                if _uninflated_occupied(grid, pt):
+                    return t - t_from, None
+                if not grid.inflated_occupied(pt):
+                    escape_until_t = t
+                    break
+                arc_dist += float(np.linalg.norm(p_cur - p_prev))
+                p_prev = p_cur
+                if arc_dist > INITIAL_ESCAPE_MAX_DIST_M or (t - t_from) > INITIAL_ESCAPE_MAX_TIME_S:
+                    return 0.0, None
+                t += t_step
+            if escape_until_t is None:
+                return 0.0, None
         while t <= end:
-            if grid.inflated_occupied(list(local.sample(t)[0])):
-                return t - t_from
+            pt = list(local.sample(t)[0])
+            if _uninflated_occupied(grid, pt) or grid.inflated_occupied(pt):
+                return t - t_from, None
             t += t_step
-        return None
+        return None, escape_until_t
+
+    def _first_collision_s(self, local, touches_goal, t_from, allow_initial_escape=False):
+        col_s, _escape_t = self._scan_collision(
+            local, touches_goal, t_from, allow_initial_escape=allow_initial_escape
+        )
+        return col_s
 
     def _local_collides(self, local, touches_goal):
         return self._first_collision_s(local, touches_goal, 0.0) is not None
+
+    def _rest_replan_collides(self, local, touches_goal):
+        grid = self._planner.obstacle_grid
+        if grid is not None and grid.inflated_occupied(list(local.sample(0.0)[0])):
+            col_s, _escape_t = self._scan_collision(
+                local, touches_goal, 0.0, allow_initial_escape=True
+            )
+            return col_s is not None
+        return self._local_collides(local, touches_goal)
 
     def set_obstacle_grid(self, grid):
         """Swap in a rebuilt grid (obstacles changed); the next collision check uses it."""
@@ -412,13 +500,13 @@ class ReplanMincoTracker:
     def _start_background_replan(self):
         self._start_background_solve(self._reference_start_state())
 
-    def _start_background_solve(self, start_state, brake_replan_t=None):
+    def _start_background_solve(self, start_state, brake_replan_t=None, reject_fn=None):
         self._since_replan_attempt = 0.0
         self._pending_lag = 0.0
         self._pending_is_brake_replan = brake_replan_t is not None
         self._brake_replan_t = brake_replan_t
         self._pending_thread = threading.Thread(
-            target=self._solve_local_in_background, args=(start_state,), daemon=True)
+            target=self._solve_local_in_background, args=(start_state, reject_fn), daemon=True)
         self._pending_thread.start()
 
     def _resolve_collision_replan(self):
@@ -446,6 +534,7 @@ class ReplanMincoTracker:
         self._stop_profile = profile
         self._stop_elapsed = 0.0
         self._brake_switch = None
+        self._escape_until_local_t = None
         self.emergency_stops += 1
         self._note_fallback(reason)
 
@@ -486,14 +575,27 @@ class ReplanMincoTracker:
             if self._since_replan_attempt >= self._local_replan_period:
                 self._since_replan_attempt = 0.0
                 rv = quat_log(quat_mul(quat_conj(self._q0), np.asarray(q, dtype=float)))
+                reject_fn = (
+                    self._rest_replan_collides
+                    if self._planner.obstacle_grid is not None
+                    else None
+                )
                 result = self._try_build_local(
-                    (np.asarray(p), np.zeros(3), np.zeros(3), rv, np.zeros(3), np.zeros(3), None, 0.0))
+                    (np.asarray(p), np.zeros(3), np.zeros(3), rv, np.zeros(3), np.zeros(3), None, 0.0),
+                    reject_fn=reject_fn,
+                )
                 # Like a brake replan, a rest replan must not resume into an obstacle.
-                if result is not None and not (self._planner.obstacle_grid is not None
-                                               and self._local_collides(*result)):
+                if result is not None and not (reject_fn is not None and reject_fn(*result)):
+                    escape_until_t = None
+                    grid = self._planner.obstacle_grid
+                    if grid is not None and grid.inflated_occupied(list(result[0].sample(0.0)[0])):
+                        _col_s, escape_until_t = self._scan_collision(
+                            *result, 0.0, allow_initial_escape=True
+                        )
                     self._stop_profile = None
                     self._rest_replan_failures = 0
                     self._adopt_local(result, 0.0, "rest")
+                    self._escape_until_local_t = escape_until_t
                 else:
                     self._rest_replan_failures += 1
         return self._last_output
@@ -505,9 +607,11 @@ class ReplanMincoTracker:
         t_switch = min(t_now + self._expected_replan_wait_s(), profile.duration)
         p, v, a, q, _omega, _alpha = profile.sample(t_switch)
         rv = quat_log(quat_mul(quat_conj(self._q0), np.asarray(q, dtype=float)))
+        reject_fn = self._local_collides if self._planner.obstacle_grid is not None else None
         self._start_background_solve(
             (np.asarray(p), np.asarray(v), np.asarray(a), rv, np.zeros(3), np.zeros(3), None, 0.0),
-            brake_replan_t=t_switch)
+            brake_replan_t=t_switch,
+            reject_fn=reject_fn)
 
     def _take_brake_replan_result(self, t_now):
         result, was_brake_replan = self._pending_result, self._pending_is_brake_replan
@@ -537,15 +641,17 @@ class ReplanMincoTracker:
         return (self._local_touches_goal
                 and self._local_elapsed >= self._local_trajectory.global_total_duration)
 
-    def _try_build_local(self, start_state):
+    def _try_build_local(self, start_state, reject_fn=None):
         try:
-            return self._build_local(*start_state)
+            if reject_fn is None:
+                return self._build_local(*start_state)
+            return self._build_local(*start_state, reject_fn)
         except MincoInfeasibleError:
             return None
 
-    def _solve_local_in_background(self, start_state):
+    def _solve_local_in_background(self, start_state, reject_fn=None):
         try:
-            result = self._try_build_local(start_state)
+            result = self._try_build_local(start_state, reject_fn=reject_fn)
             if result is not None and self._report_wrench_use:
                 # Here, not in _adopt_local: computed in the setpoint loop it held the setpoints for
                 # ~0.05-0.1 s per adoption, and the vehicle fell behind and saturated the fans.
@@ -568,6 +674,7 @@ class ReplanMincoTracker:
         p_before = np.asarray(self._local_trajectory.sample(self._local_elapsed)[0], dtype=float)
         self._local_trajectory, self._local_touches_goal = result
         self._local_elapsed = lag
+        self._escape_until_local_t = None
         self.last_replan_jump_m = float(np.linalg.norm(
             np.asarray(self._local_trajectory.sample(lag)[0], dtype=float) - p_before))
         self.last_replan_occurred = True
@@ -617,6 +724,8 @@ class ReplanMincoTracker:
         moved back to when an obstacle covers it."""
         return self._planner.p_target.copy()
 
-    def _build_local(self, p0, v0, a0, rv0, rv_rate0, rv_accel0, prev_local, prev_elapsed):
+    def _build_local(self, p0, v0, a0, rv0, rv_rate0, rv_accel0, prev_local, prev_elapsed,
+                     reject_fn=None):
         return self._planner.build_local(p0, v0, a0, rv0, rv_rate0, rv_accel0, prev_local,
-                                         prev_elapsed, rest_failures=self._rest_replan_failures)
+                                         prev_elapsed, rest_failures=self._rest_replan_failures,
+                                         reject_fn=reject_fn)

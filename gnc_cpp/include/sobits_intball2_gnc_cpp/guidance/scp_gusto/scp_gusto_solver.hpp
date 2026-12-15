@@ -49,6 +49,11 @@ struct ScpOuterLoopConfig
   double viol_tol = 1e-9;
   double merit_eps = 1e-12;
   int max_iter = 15;
+  // GuSTO (Bonalli et al., 2019) relative approximation error thresholds & omega escalation
+  double gusto_rho_good = 0.1;
+  double gusto_rho_accept = 0.9;
+  double omega_grow = 2.0;
+  double omega_max = 1e5;
 };
 
 struct ScpSubproblemResult
@@ -88,7 +93,8 @@ public:
   ScpSubproblemResult solve(const Eigen::MatrixXd& ref,
                             double rho,
                             const Eigen::MatrixXd& G_all,
-                            const Eigen::VectorXd& H_all);
+                            const Eigen::VectorXd& H_all,
+                            double penalty_weight = -1.0);
 
   // Full GuSTO SCP outer loop (nearest-point linearization + trust-region merit loop) in C++.
   ScpTrajectoryResult solveTrajectory(
@@ -106,6 +112,7 @@ private:
   int row_obs_start_ = 0;
 
   std::vector<c_int> obs_ax_indices_;
+  std::vector<c_int> obs_s_indices_;
   common::OsqpWorkspace workspace_;
 };
 

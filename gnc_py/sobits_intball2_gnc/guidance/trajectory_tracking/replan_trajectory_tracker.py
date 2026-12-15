@@ -28,6 +28,7 @@ import time
 import numpy as np
 
 from sobits_intball2_gnc.guidance.planners.common.local_plan import LocalPlanError
+from sobits_intball2_gnc.control.utils.quat_math import quat_conj, quat_log, quat_mul
 from sobits_intball2_gnc.guidance.utils.attitude_reference import compute_q_des
 
 _ZERO3 = np.zeros(3)
@@ -35,6 +36,41 @@ _ZERO3 = np.zeros(3)
 _FACING_MIN_SPEED = 0.01
 # Spacing of the RViz preview path sampled from the active trajectory.
 _PATH_PREVIEW_DT = 0.2
+# Upper bound on retained fallback_events entries to prevent unbounded growth.
+_MAX_FALLBACK_EVENTS = 1000
+_DT_EPS = 1e-6
+
+
+def _body_angular_rate(q_prev, q_curr, dt, max_rate, eps=_DT_EPS):
+    """Compute body-frame angular velocity from ``q_prev -> q_curr`` over ``dt``.
+
+    Boundary guards:
+    - ``dt <= eps`` (or non-finite): returns zero vector.
+    - Shortest-arc double-cover check: flips ``q_curr`` if ``dot(q_prev, q_curr) < 0``.
+    - Plan-switch spike clamp: caps ``||omega||`` to ``max_rate`` when positive.
+    """
+    if not np.isfinite(dt) or dt <= eps:
+        return _ZERO3.copy()
+    q0 = np.asarray(q_prev, dtype=float).reshape(-1)
+    q1 = np.asarray(q_curr, dtype=float).reshape(-1)
+    if q0.size != 4 or q1.size != 4 or not (np.all(np.isfinite(q0)) and np.all(np.isfinite(q1))):
+        return _ZERO3.copy()
+    n0 = float(np.linalg.norm(q0))
+    n1 = float(np.linalg.norm(q1))
+    if n0 <= 1e-12 or n1 <= 1e-12:
+        return _ZERO3.copy()
+    q0 = q0 / n0
+    q1 = q1 / n1
+    if float(np.dot(q0, q1)) < 0.0:
+        q1 = -q1
+    dq = quat_mul(quat_conj(q0), q1)
+    omega = quat_log(dq) / float(dt)
+    nrm = float(np.linalg.norm(omega))
+    if not np.isfinite(nrm):
+        return _ZERO3.copy()
+    if max_rate is not None and np.isfinite(max_rate) and max_rate > 0.0 and nrm > max_rate:
+        omega = omega * (float(max_rate) / nrm)
+    return omega
 
 
 class ReplanTrajectoryTracker:
@@ -56,7 +92,9 @@ class ReplanTrajectoryTracker:
 
     def __init__(self, p0, p_target, pose_fn, tf_fresh_fn, q0, planner,
                  obstacle_map, forward_axis=(1.0, 0.0, 0.0), replan_period=1.0,
-                 goal_facing_hold_m=0.3, path_facing_max_rate_deg=20.0, async_replan=True):
+                 goal_facing_hold_m=0.3, path_facing_max_rate_deg=20.0, async_replan=True,
+                 max_fallback_events=_MAX_FALLBACK_EVENTS,
+                 max_consecutive_failures=None, replan_failure_timeout_s=None):
         if replan_period <= 0.0 or path_facing_max_rate_deg <= 0.0:
             raise ValueError("replan_period and path_facing_max_rate_deg must be positive")
         self._goal = np.asarray(p_target, dtype=float)
@@ -80,8 +118,24 @@ class ReplanTrajectoryTracker:
         self._pending_result = None
         self._pending_start_t = None
         self._pending_lag = 0.0
+        if max_fallback_events is not None and int(max_fallback_events) <= 0:
+            raise ValueError("max_fallback_events must be positive or None")
+        if max_consecutive_failures is not None and int(max_consecutive_failures) <= 0:
+            raise ValueError("max_consecutive_failures must be positive or None")
+        if replan_failure_timeout_s is not None and float(replan_failure_timeout_s) <= 0.0:
+            raise ValueError("replan_failure_timeout_s must be positive or None")
+        self._max_fallback_events = None if max_fallback_events is None else int(max_fallback_events)
+        self._max_consecutive_failures = (
+            None if max_consecutive_failures is None else int(max_consecutive_failures)
+        )
+        self._replan_failure_timeout_s = (
+            None if replan_failure_timeout_s is None else float(replan_failure_timeout_s)
+        )
+        self._consecutive_replan_failures = 0
+        self._first_replan_failure_t = None
         self.failed = None
         self.fallback_events = []
+        self.fallback_event_count = 0
         self.last_body_angular = (_ZERO3.copy(), _ZERO3.copy())
         self.last_replan_occurred = False
         self.last_replan_solve_seconds = None
@@ -175,10 +229,21 @@ class ReplanTrajectoryTracker:
             )
         return self._planner.plan(p, v, static, depth, active=active, t_active=t_active)
 
+    def _record_fallback(self, reason: str, detail: str = "") -> None:
+        self.fallback_event_count += 1
+        detail_clean = str(detail).strip() if detail else ""
+        entry = (str(reason), detail_clean) if detail_clean else str(reason)
+        self.fallback_events.append(entry)
+        if (
+            self._max_fallback_events is not None
+            and len(self.fallback_events) > self._max_fallback_events
+        ):
+            del self.fallback_events[:-self._max_fallback_events]
+
     def _solve_in_background(self, p, v, active, t_active, t_now):
         try:
             self._pending_result = self._solve(p, v, active, t_active, t_now=t_now)
-        except LocalPlanError as error:
+        except Exception as error:  # noqa: BLE001 - never leave _pending_result=None
             self._pending_result = error
 
     def _start_replan(self, t, p, v_ref):
@@ -188,7 +253,7 @@ class ReplanTrajectoryTracker:
             t0 = time.perf_counter()
             try:
                 result = self._solve(p, v, self._active, t_active, t_now=t)
-            except LocalPlanError as error:
+            except Exception as error:  # noqa: BLE001 - convert to structured failure
                 result = error
             self._adopt(result, t, 0.0, "sync", time.perf_counter() - t0)
             return
@@ -201,14 +266,52 @@ class ReplanTrajectoryTracker:
         self._pending_thread.start()
 
     def _adopt(self, result, start_t, lag, source, wall_s=None):
+        if result is None:
+            detail = "background replan exited without a result"
+            self.failed = detail
+            self._record_fallback("plan_error", detail)
+            return
         if isinstance(result, LocalPlanError):
             # The planner already falls back to the active tail when it has one,
             # so an error here means there is nothing safe left to follow.
-            self.failed = str(result)
-            self.fallback_events.append("plan_error")
+            detail = str(result).strip()
+            self.failed = detail or type(result).__name__
+            self._record_fallback("plan_error", detail)
+            return
+        if isinstance(result, Exception):
+            detail = "%s: %s" % (type(result).__name__, result)
+            self.failed = detail
+            self._record_fallback("plan_error", detail)
             return
         if result.replan_failure:
-            self.fallback_events.append("replan_failure")
+            info = getattr(result, "info", None) or {}
+            detail = str(info.get("primary_failure", "") or info.get("error", "") or "").strip()
+            self._record_fallback("replan_failure", detail)
+            if info.get("has_valid_tail") is True:
+                self._consecutive_replan_failures = 0
+                self._first_replan_failure_t = None
+            else:
+                self._consecutive_replan_failures += 1
+                if self._first_replan_failure_t is None:
+                    self._first_replan_failure_t = float(start_t)
+                elapsed_fail = float(start_t) - self._first_replan_failure_t
+                too_many = (
+                    self._max_consecutive_failures is not None
+                    and self._consecutive_replan_failures >= self._max_consecutive_failures
+                )
+                timed_out = (
+                    self._replan_failure_timeout_s is not None
+                    and elapsed_fail >= self._replan_failure_timeout_s
+                )
+                if too_many or timed_out:
+                    self.failed = detail or (
+                        f"replan_failure limit reached "
+                        f"(count={self._consecutive_replan_failures}, elapsed={elapsed_fail:.2f}s)"
+                    )
+                    return
+        else:
+            self._consecutive_replan_failures = 0
+            self._first_replan_failure_t = None
         self.plans.append(result.info)
         if result.reused or result is self._active:
             return
@@ -252,6 +355,7 @@ class ReplanTrajectoryTracker:
         if sensor_fn is not None and not sensor_fn():
             fresh = False
         if self.failed is not None or not fresh:
+            self.last_body_angular = (_ZERO3.copy(), _ZERO3.copy())
             return self._p_hold.copy(), _ZERO3.copy(), _ZERO3.copy(), self._q.copy()
 
         traj = self._active.trajectory
@@ -264,6 +368,7 @@ class ReplanTrajectoryTracker:
             self._start_replan(t, np.asarray(pose[0], dtype=float), v_ref)
             if self.failed is not None:
                 self._p_hold = np.asarray(pose[0], dtype=float)
+                self.last_body_angular = (_ZERO3.copy(), _ZERO3.copy())
                 return self._p_hold.copy(), _ZERO3.copy(), _ZERO3.copy(), self._q.copy()
             if self.last_replan_occurred:
                 traj = self._active.trajectory
@@ -274,10 +379,26 @@ class ReplanTrajectoryTracker:
             v_ref, a_ref = _ZERO3.copy(), _ZERO3.copy()
             if self._active.reaches_goal and self._goal_reached_t is None:
                 self._goal_reached_t = t
+        q_prev = self._q.copy()
         q_plan = self._sample_active_quat(tau)
         if q_plan is not None:
             self._q = q_plan
+            if played_out:
+                self.last_body_angular = (_ZERO3.copy(), _ZERO3.copy())
+            else:
+                omega_des = _body_angular_rate(q_prev, self._q, dt, self._max_rate)
+                self.last_body_angular = (omega_des, _ZERO3.copy())
         else:
-            self._q = self._facing(v_ref, p_ref, rate_limited=True, dt=dt)
+            hold_facing = (
+                played_out
+                or np.linalg.norm(v_ref) < _FACING_MIN_SPEED
+                or np.linalg.norm(self._goal - p_ref) <= self._hold_m
+            )
+            if hold_facing:
+                self.last_body_angular = (_ZERO3.copy(), _ZERO3.copy())
+            else:
+                self._q = self._facing(v_ref, p_ref, rate_limited=True, dt=dt)
+                omega_des = _body_angular_rate(q_prev, self._q, dt, self._max_rate)
+                self.last_body_angular = (omega_des, _ZERO3.copy())
         self._p_hold = np.asarray(p_ref, dtype=float)
         return self._p_hold.copy(), np.asarray(v_ref, dtype=float), np.asarray(a_ref, dtype=float), self._q.copy()

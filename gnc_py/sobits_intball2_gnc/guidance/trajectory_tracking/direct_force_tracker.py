@@ -16,6 +16,7 @@ Wraps a local direct-force planner (such as :class:`DialMpcLocalPlanner`) with:
 """
 from collections import deque
 from dataclasses import dataclass, field
+import inspect
 import math
 import threading
 import time
@@ -32,7 +33,7 @@ from sobits_intball2_gnc.guidance.utils.attitude_reference import (
 
 _ZERO3 = np.zeros(3, dtype=float)
 DEFAULT_SOLVE_PERIOD_S = 0.10
-DEFAULT_STALE_TIMEOUT_S = 0.30
+DEFAULT_STALE_TIMEOUT_S = 0.80
 DEFAULT_DIST_OBS_GAIN = 0.5
 DEFAULT_DIST_EST_MAX_N = 0.015
 DEFAULT_BRAKE_FALLBACK_GAIN = 1.0
@@ -44,6 +45,12 @@ DEFAULT_ATT_RATE_MIN_SCALE = 0.35
 DEFAULT_ATT_SPEED_THRESHOLD = 0.02
 DEFAULT_GOAL_TOLERANCE_M = 0.08
 DEFAULT_GOAL_SPEED_TOLERANCE_MPS = 0.02
+DEFAULT_INPUT_ENVELOPE_SAFETY = 0.70
+DEFAULT_DIST_ENVELOPE_CAP = 0.90
+# JAXA attitude PD gains (gnc_py/config/jaxa_control.yaml) for 6-DoF coupled torque estimation
+_JAXA_INERTIA_DIAG = 0.0136
+_JAXA_ATT_KP = 2.6181
+_JAXA_ATT_KD = 3.2361
 
 
 @dataclass(frozen=True)
@@ -132,6 +139,50 @@ def _body_angular_rate(q_prev: np.ndarray, q_curr: np.ndarray, dt: float, max_ra
     return omega
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def estimate_attitude_pd_torque(
+    quat: np.ndarray,
+    omega_body: np.ndarray,
+    q_des: np.ndarray,
+    omega_des_body: Optional[np.ndarray] = None,
+    *,
+    inertia_diag: float = _JAXA_INERTIA_DIAG,
+    kp: float = _JAXA_ATT_KP,
+    kd: float = _JAXA_ATT_KD,
+) -> np.ndarray:
+    """Estimate body-frame attitude PD torque matching ``JaxaAttitudeController``."""
+    q = np.asarray(quat, dtype=float).reshape(4)
+    qd = np.asarray(q_des, dtype=float).reshape(4)
+    w = np.asarray(omega_body, dtype=float).reshape(3)
+    wd = _ZERO3 if omega_des_body is None else np.asarray(omega_des_body, dtype=float).reshape(3)
+    nq = float(np.linalg.norm(q))
+    nqd = float(np.linalg.norm(qd))
+    if not (
+        np.all(np.isfinite(q))
+        and np.all(np.isfinite(qd))
+        and np.all(np.isfinite(w))
+        and np.all(np.isfinite(wd))
+        and nq > 1e-12
+        and nqd > 1e-12
+    ):
+        return _ZERO3.copy()
+    q_err = (Rotation.from_quat(q / nq).inv() * Rotation.from_quat(qd / nqd)).as_quat()
+    if q_err[3] < 0.0:
+        q_err = -q_err
+    return float(inertia_diag) * (2.0 * float(kp) * q_err[:3] + float(kd) * (wd - w))
+
+
 class DirectForceTracker:
     """10 Hz async/sync direct-force planner wrapper with 50 Hz ZOH output.
 
@@ -172,6 +223,10 @@ class DirectForceTracker:
         dist_est_max_n: float = DEFAULT_DIST_EST_MAX_N,
         brake_fallback_gain: float = DEFAULT_BRAKE_FALLBACK_GAIN,
         outer_envelope_scale: float = 1.0,
+        input_envelope_safety: float = DEFAULT_INPUT_ENVELOPE_SAFETY,
+        dist_envelope_cap: float = DEFAULT_DIST_ENVELOPE_CAP,
+        max_torque_deduction_ratio: Optional[float] = None,
+        min_residual_ratio: float = 0.0,
         max_force_norm_n: float = DEFAULT_MAX_FORCE_NORM_N,
         goal_tolerance_m: float = DEFAULT_GOAL_TOLERANCE_M,
         goal_speed_tolerance_mps: float = DEFAULT_GOAL_SPEED_TOLERANCE_MPS,
@@ -216,7 +271,24 @@ class DirectForceTracker:
         self._dist_obs_gain = float(dist_obs_gain)
         self._dist_est_max_n = float(dist_est_max_n)
         self._brake_gain = float(brake_fallback_gain)
+        if input_envelope_safety <= 0.0 or not np.isfinite(input_envelope_safety):
+            raise ValueError("input_envelope_safety must be finite and positive")
+        if dist_envelope_cap <= 0.0 or not np.isfinite(dist_envelope_cap):
+            raise ValueError("dist_envelope_cap must be finite and positive")
+        if max_torque_deduction_ratio is not None and (
+            max_torque_deduction_ratio < 0.0 or not np.isfinite(max_torque_deduction_ratio)
+        ):
+            raise ValueError("max_torque_deduction_ratio must be finite and non-negative")
+        if min_residual_ratio < 0.0 or min_residual_ratio > 1.0 or not np.isfinite(min_residual_ratio):
+            raise ValueError("min_residual_ratio must be in [0.0, 1.0]")
+
         self._outer_envelope_scale = float(outer_envelope_scale)
+        self._input_envelope_safety = float(input_envelope_safety)
+        self._dist_envelope_cap = float(dist_envelope_cap)
+        self._max_torque_deduction_ratio = (
+            None if max_torque_deduction_ratio is None else float(max_torque_deduction_ratio)
+        )
+        self._min_residual_ratio = float(min_residual_ratio)
         self._max_force_norm_n = float(max_force_norm_n)
         self._goal_tol_m = float(goal_tolerance_m)
         self._goal_speed_tol_mps = float(goal_speed_tolerance_mps)
@@ -225,10 +297,24 @@ class DirectForceTracker:
             H_env, h_env = wrench_envelope
             H_arr = np.asarray(H_env, dtype=float)
             self._H_body_force = np.ascontiguousarray(H_arr[:, :3], dtype=float)
+            self._H_body_torque = (
+                np.ascontiguousarray(H_arr[:, 3:6], dtype=float)
+                if H_arr.ndim == 2 and H_arr.shape[1] >= 6
+                else None
+            )
             self._h_body = np.ascontiguousarray(np.asarray(h_env, dtype=float))
+            self._h_true = np.ascontiguousarray(
+                self._h_body / self._input_envelope_safety, dtype=float
+            )
+            self._h_cap = np.ascontiguousarray(
+                self._h_true * self._dist_envelope_cap, dtype=float
+            )
         else:
             self._H_body_force = None
+            self._H_body_torque = None
             self._h_body = None
+            self._h_true = None
+            self._h_cap = None
 
         q0_arr = np.asarray(q0, dtype=float).reshape(4)
         q0_nrm = float(np.linalg.norm(q0_arr))
@@ -244,15 +330,23 @@ class DirectForceTracker:
         self._last_a_des_cmd = _ZERO3.copy()
         self._f_dist_est = _ZERO3.copy()
         self._last_pos_for_fd: Optional[np.ndarray] = None
+        self._last_quat: Optional[np.ndarray] = None
         self._prev_direct_force_active: bool = False
 
-        # Async worker state
+        # Async worker state (single worker with 1-slot latest-wins overwrite queue)
         self._stopped = threading.Event()
+        self._max_in_flight: int = 1
+        self._planner_solve_lock = threading.Lock()
         self._pending_lock = threading.Lock()
+        self._worker_active: bool = False
+        self._queued_request: Optional[Tuple[Any, ...]] = None
+        self._pending_threads: List[threading.Thread] = []
         self._pending_thread: Optional[threading.Thread] = None
-        self._pending_result: Any = None
-        self._pending_solve_t: float = 0.0
-        self._pending_wall_s: float = 0.0
+        self._pending_results: List[Tuple[Any, float, float, Any]] = []
+        self._last_solver_t_solve: float = 0.0
+        self._continuing_failed_plan: bool = False
+        self._stale_recheck_period_s: float = 0.20
+        self._last_stale_recheck_t: float = -float("inf")
 
         # Public tracker contract attributes
         self.failed: Optional[str] = None
@@ -273,7 +367,7 @@ class DirectForceTracker:
         # Initial synchronous solve at t=0
         t0 = time.perf_counter()
         snapshot = self._take_snapshot()
-        initial_plan = self._planner.solve(
+        initial_plan = self._call_planner_solve(
             self._p0,
             _ZERO3.copy(),
             self._q,
@@ -282,6 +376,7 @@ class DirectForceTracker:
             shift_s=0.0,
             t_now=0.0,
             initial=True,
+            tau_est_body=_ZERO3.copy(),
         )
         solve_s = time.perf_counter() - t0
         if not self._is_valid_plan(initial_plan):
@@ -370,15 +465,22 @@ class DirectForceTracker:
             hook(grid)
 
     def close(self, timeout: float = 0.5) -> None:
-        """Stop dispatching/adopting solves and join any in-flight worker thread."""
+        """Stop dispatching/adopting solves and join any in-flight worker threads."""
         self._stopped.set()
-        thread = self._pending_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=max(0.0, float(timeout)))
-        if thread is not None and not thread.is_alive():
-            self._pending_thread = None
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        threads = list(self._pending_threads)
+        if self._pending_thread is not None and self._pending_thread not in threads:
+            threads.append(self._pending_thread)
+        for thread in threads:
+            if thread.is_alive():
+                rem = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=rem)
+        self._pending_threads = [t for t in threads if t.is_alive()]
+        self._pending_thread = self._pending_threads[-1] if self._pending_threads else None
         with self._pending_lock:
-            self._pending_result = None
+            self._queued_request = None
+            self._worker_active = False
+            self._pending_results.clear()
 
     def _take_snapshot(self):
         if self._map is None:
@@ -419,35 +521,188 @@ class DirectForceTracker:
         p_des = plan.p_seq[idx] + plan.v_seq[idx] * tau + 0.5 * a_des * (tau * tau)
         return p_des, v_des, a_des
 
-    def _solve_worker(self, pos, vel, quat, a_prev, snapshot, shift_s, t_solve) -> None:
-        if self._stopped.is_set():
-            return
-        t0 = time.perf_counter()
-        try:
-            res = self._planner.solve(
-                pos, vel, quat, a_prev, snapshot, shift_s=shift_s, t_now=t_solve, initial=False
-            )
-        except Exception as exc:  # noqa: BLE001
-            res = exc
-        wall_s = time.perf_counter() - t0
-        with self._pending_lock:
-            if self._stopped.is_set():
-                return
-            self._pending_result = res
-            self._pending_wall_s = wall_s
+    def _call_planner_solve(
+        self,
+        pos: np.ndarray,
+        vel: np.ndarray,
+        quat: np.ndarray,
+        a_prev: np.ndarray,
+        snapshot: Any,
+        *,
+        shift_s: float,
+        t_now: float,
+        initial: bool,
+        tau_est_body: Optional[np.ndarray] = None,
+    ) -> Any:
+        kwargs: Dict[str, Any] = {
+            "shift_s": shift_s,
+            "t_now": t_now,
+            "initial": initial,
+        }
+        pass_tau = tau_est_body is not None and _callable_accepts_kwarg(
+            self._planner.solve, "tau_est_body"
+        )
+        if pass_tau:
+            try:
+                return self._planner.solve(
+                    pos, vel, quat, a_prev, snapshot, tau_est_body=tau_est_body, **kwargs
+                )
+            except TypeError as exc:
+                if "tau_est_body" not in str(exc):
+                    raise
+        return self._planner.solve(pos, vel, quat, a_prev, snapshot, **kwargs)
 
-    def _dispatch_solve(self, t_now: float, pos: np.ndarray, vel: np.ndarray, quat: np.ndarray) -> None:
+    def _remaining_horizon_points(self, plan: DirectForcePlan, t_check: float) -> np.ndarray:
+        p_now, _, _ = self._eval_zoh(plan, t_check)
+        dt_s = float(plan.dt)
+        age = max(0.0, float(t_check - plan.t_solve))
+        k_next = int(age / dt_s) + 1
+        if k_next < len(plan.p_seq):
+            return np.vstack([p_now[None, :], plan.p_seq[k_next:]])
+        return p_now[None, :]
+
+    def _check_points_clearance_against_snapshot(
+        self, p_rem: np.ndarray, snapshot: Any
+    ) -> bool:
+        if len(p_rem) == 0:
+            return True
+        if len(p_rem) > 1:
+            probes = [p_rem]
+            for k in range(len(p_rem) - 1):
+                a_pt = p_rem[k]
+                b_pt = p_rem[k + 1]
+                seg_len = float(np.linalg.norm(b_pt - a_pt))
+                if seg_len > 0.05:
+                    n_sub = max(2, int(math.ceil(seg_len / 0.05)))
+                    fracs = np.arange(1, n_sub, dtype=float) / float(n_sub)
+                    probes.append(a_pt[None, :] + fracs[:, None] * (b_pt - a_pt)[None, :])
+            check_pts = np.vstack(probes)
+        else:
+            check_pts = p_rem
+
+        cfg = getattr(self._planner, "config", None)
+        obs_clear = getattr(cfg, "obs_hard_dist", None)
+        if obs_clear is None:
+            obs_clear = getattr(cfg, "min_depth_clearance_m", None)
+        if obs_clear is None:
+            snap_infl = getattr(snapshot, "inflation", None)
+            obs_clear = float(snap_infl) if (snap_infl is not None and float(snap_infl) > 0.0) else 0.18
+        obs_clear = float(obs_clear)
+
+        for attr in ("depth_points", "static_points"):
+            raw = getattr(snapshot, attr, None)
+            if raw is None and attr == "depth_points" and hasattr(snapshot, "depth_occupied_cells"):
+                raw = snapshot.depth_occupied_cells()
+            if raw is None or len(raw) == 0:
+                continue
+            pts = np.asarray(raw, dtype=float).reshape(-1, 3)
+            lo = np.min(check_pts, axis=0) - (obs_clear + 1e-6)
+            hi = np.max(check_pts, axis=0) + (obs_clear + 1e-6)
+            mask = (
+                (pts[:, 0] >= lo[0]) & (pts[:, 0] <= hi[0])
+                & (pts[:, 1] >= lo[1]) & (pts[:, 1] <= hi[1])
+                & (pts[:, 2] >= lo[2]) & (pts[:, 2] <= hi[2])
+            )
+            near = pts[mask]
+            if len(near) == 0:
+                continue
+            diff = check_pts[:, None, :] - near[None, :, :]
+            d2 = np.einsum("ijk,ijk->ij", diff, diff)
+            if float(np.min(d2)) < obs_clear * obs_clear:
+                return False
+        return True
+
+    def _recheck_plan_clearance(
+        self, plan: DirectForcePlan, t_check: float, snapshot: Any
+    ) -> bool:
+        if snapshot is None:
+            try:
+                snapshot = self._take_snapshot()
+            except Exception:  # noqa: BLE001
+                return False
+        if snapshot is None:
+            return True
+        p_rem = self._remaining_horizon_points(plan, t_check)
+        hook = getattr(self._planner, "_check_horizon_clearance", None)
+        if callable(hook):
+            try:
+                hook(p_rem, snapshot)
+                return True
+            except LocalPlanError:
+                return False
+            except Exception:  # noqa: BLE001
+                return False
+        try:
+            return self._check_points_clearance_against_snapshot(p_rem, snapshot)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _solve_worker(self, initial_req: Tuple[Any, ...]) -> None:
+        req: Optional[Tuple[Any, ...]] = initial_req
+        while req is not None and not self._stopped.is_set():
+            pos, vel, quat, a_prev, t_solve, tau_est_body, dispatch_wall_t = req
+            snapshot = None
+            try:
+                # Take grid snapshot on the worker thread so the 50 Hz control loop
+                # never blocks on the occupancy grid read lock (H-1).
+                snapshot = self._take_snapshot()
+                with self._planner_solve_lock:
+                    if self._stopped.is_set():
+                        break
+                    shift_s = max(
+                        self._solve_period,
+                        float(t_solve - self._last_solver_t_solve),
+                    )
+                    res = self._call_planner_solve(
+                        pos,
+                        vel,
+                        quat,
+                        a_prev,
+                        snapshot,
+                        shift_s=shift_s,
+                        t_now=t_solve,
+                        initial=False,
+                        tau_est_body=tau_est_body,
+                    )
+                    if not isinstance(res, Exception) and self._is_valid_plan(res):
+                        self._last_solver_t_solve = float(t_solve)
+            except Exception as exc:  # noqa: BLE001
+                res = exc
+            wall_s = time.perf_counter() - dispatch_wall_t
+            with self._pending_lock:
+                if not self._stopped.is_set():
+                    self._pending_results.append((res, float(t_solve), wall_s, snapshot))
+                if self._stopped.is_set() or self._queued_request is None:
+                    self._worker_active = False
+                    req = None
+                else:
+                    req = self._queued_request
+                    self._queued_request = None
+        if self._stopped.is_set():
+            with self._pending_lock:
+                self._worker_active = False
+                self._queued_request = None
+
+    def _dispatch_solve(
+        self,
+        t_now: float,
+        pos: np.ndarray,
+        vel: np.ndarray,
+        quat: np.ndarray,
+        tau_est_body: Optional[np.ndarray] = None,
+    ) -> None:
         if self._stopped.is_set():
             return
-        last_t_solve = self._active.t_solve if self._active is not None else self._last_dispatch_t
-        shift_s = max(self._solve_period, float(t_now - last_t_solve))
-        snapshot = self._take_snapshot()
         self._last_dispatch_t = float(t_now)
+        tau_copy = None if tau_est_body is None else np.asarray(tau_est_body, dtype=float).copy()
 
         if not self._async:
             t0 = time.perf_counter()
+            snapshot = None
             try:
-                res = self._planner.solve(
+                snapshot = self._take_snapshot()
+                shift_s = max(self._solve_period, float(t_now - self._last_solver_t_solve))
+                res = self._call_planner_solve(
                     pos.copy(),
                     vel.copy(),
                     quat.copy(),
@@ -456,30 +711,43 @@ class DirectForceTracker:
                     shift_s=shift_s,
                     t_now=float(t_now),
                     initial=False,
+                    tau_est_body=tau_copy,
                 )
+                if not isinstance(res, Exception) and self._is_valid_plan(res):
+                    self._last_solver_t_solve = float(t_now)
             except Exception as exc:  # noqa: BLE001
                 res = exc
-            self._adopt_solve_result(res, float(t_now), 0.0, "sync", time.perf_counter() - t0)
+            self._adopt_solve_result(
+                res,
+                float(t_now),
+                0.0,
+                "sync",
+                time.perf_counter() - t0,
+                eval_t=float(t_now),
+                snapshot=snapshot,
+            )
             return
 
-        with self._pending_lock:
-            self._pending_result = None
-            self._pending_solve_t = float(t_now)
-            self._pending_wall_s = 0.0
-        thread = threading.Thread(
-            target=self._solve_worker,
-            args=(
-                pos.copy(),
-                vel.copy(),
-                quat.copy(),
-                self._last_a_des_cmd.copy(),
-                snapshot,
-                shift_s,
-                float(t_now),
-            ),
-            daemon=True,
+        req = (
+            pos.copy(),
+            vel.copy(),
+            quat.copy(),
+            self._last_a_des_cmd.copy(),
+            float(t_now),
+            tau_copy,
+            time.perf_counter(),
         )
-        self._pending_thread = thread
+        with self._pending_lock:
+            if self._stopped.is_set():
+                return
+            if self._worker_active:
+                self._queued_request = req
+                return
+            self._worker_active = True
+            thread = threading.Thread(target=self._solve_worker, args=(req,), daemon=True)
+            self._pending_threads = [t for t in self._pending_threads if t.is_alive()]
+            self._pending_threads.append(thread)
+            self._pending_thread = thread
         thread.start()
 
     def _adopt_solve_result(
@@ -489,19 +757,41 @@ class DirectForceTracker:
         lag_s: float,
         source: str,
         wall_s: float,
+        *,
+        eval_t: Optional[float] = None,
+        snapshot: Any = None,
     ) -> None:
         if self._stopped.is_set():
             return
         self.n_solves += 1
+        t_check = float(t_solve if eval_t is None else eval_t)
         if isinstance(res, Exception) or not self._is_valid_plan(res):
             self.n_replan_failures += 1
+            # H-7 / High-2: keep following the previous valid, non-collided plan only while
+            # within remaining horizon and stale_timeout_s, and only if remaining p_seq
+            # still clears the latest obstacle snapshot.
+            if self._active is not None and not self._active.collided:
+                age = float(t_check - float(self._active.t_solve))
+                horizon_t = len(self._active.a_seq) * float(self._active.dt)
+                if (
+                    age < horizon_t
+                    and age <= self._stale_timeout_s
+                    and self._recheck_plan_clearance(self._active, t_check, snapshot)
+                ):
+                    self._continuing_failed_plan = True
+                    return
+            self._continuing_failed_plan = False
             self.n_emergency_stops += 1
             self._active = None
             self.fallback_events.append("emergency_brake")
             return
+        if self._active is not None and float(res.t_solve) < float(self._active.t_solve) - 1e-12:
+            return
         self._active = res
+        self._continuing_failed_plan = False
+        self._last_stale_recheck_t = -float("inf")
         self.last_replan_occurred = True
-        self.last_replan_solve_seconds = float(res.info.get("solve_s", wall_s))
+        self.last_replan_solve_seconds = max(float(wall_s), float(res.info.get("solve_s", 0.0)))
         self.last_replan_lag_seconds = float(lag_s)
         self.last_replan_source = source
         self.plans.append(dict(res.info))
@@ -570,6 +860,31 @@ class DirectForceTracker:
         self._q = q_des.copy()
         return q_des, omega_des
 
+    def _coupled_envelope_rhs(
+        self, tau_est_body: Optional[np.ndarray], *, outer: bool = False
+    ) -> Optional[np.ndarray]:
+        """Compute 6-DoF torque-subtracted force envelope RHS ``h``."""
+        if self._h_body is None:
+            return None
+        if self._H_body_torque is None or tau_est_body is None:
+            return self._h_body.copy()
+        tau = np.asarray(tau_est_body, dtype=float).reshape(3)
+        if not np.all(np.isfinite(tau)):
+            return self._h_cap.copy() if outer else self._h_body.copy()
+        h_tau = self._H_body_torque @ tau
+        if self._max_torque_deduction_ratio is not None and self._h_true is not None:
+            h_tau = np.minimum(h_tau, self._max_torque_deduction_ratio * self._h_true)
+        h_res_cap = np.maximum(0.0, self._h_cap - h_tau)
+        if outer:
+            h_eff = h_res_cap
+            if self._min_residual_ratio > 0.0:
+                h_eff = np.maximum(self._min_residual_ratio * self._h_cap, h_eff)
+            return h_eff
+        h_eff = np.minimum(np.maximum(0.0, self._h_body - 0.5 * h_tau), h_res_cap)
+        if self._min_residual_ratio > 0.0:
+            h_eff = np.maximum(self._min_residual_ratio * self._h_body, h_eff)
+        return h_eff
+
     def _update_disturbance_observer(self, v_now: np.ndarray, dt: float) -> None:
         if not np.isfinite(self._dist_est_max_n) or self._dist_est_max_n <= 0.0:
             self._f_dist_est = _ZERO3.copy()
@@ -597,25 +912,33 @@ class DirectForceTracker:
         sensor_fresh: bool = True,
     ) -> DirectForceCommand:
         """Execute one 50 Hz tracker tick given explicit vehicle state."""
-        del omega  # Reserved for future coupled torque prediction / look_at extension.
         t_now = float(t)
         dt = 0.02 if self._last_t is None else max(0.0, t_now - self._last_t)
         self.last_replan_occurred = False
 
-        # Poll completed background solve before evaluating ZOH.
-        if self._pending_thread is not None and not self._pending_thread.is_alive():
-            self._pending_thread = None
-            with self._pending_lock:
-                res = self._pending_result
-                solve_t = self._pending_solve_t
-                wall_s = self._pending_wall_s
-                self._pending_result = None
-            if not self._stopped.is_set() and res is not None:
-                self._adopt_solve_result(res, solve_t, max(0.0, t_now - solve_t), "async", wall_s)
+        # Poll completed background solves before evaluating ZOH.
+        self._pending_threads = [th for th in self._pending_threads if th.is_alive()]
+        self._pending_thread = self._pending_threads[-1] if self._pending_threads else None
+        with self._pending_lock:
+            ready = list(self._pending_results)
+            self._pending_results.clear()
+        if not self._stopped.is_set() and ready:
+            ready.sort(key=lambda item: item[1])
+            for res, solve_t, wall_s, snap in ready:
+                self._adopt_solve_result(
+                    res,
+                    solve_t,
+                    max(0.0, t_now - solve_t),
+                    "async",
+                    wall_s,
+                    eval_t=t_now,
+                    snapshot=snap,
+                )
 
         if not tf_fresh or pos is None or quat is None:
             self._f_dist_est = _ZERO3.copy()
             self._last_pos_for_fd = None
+            self._last_quat = None
             self._last_v_obs = _ZERO3.copy()
             self._last_a_des_cmd = _ZERO3.copy()
             self._last_t = None
@@ -665,15 +988,28 @@ class DirectForceTracker:
         ):
             self._goal_reached_t = t_now
 
-        # 3. 10 Hz solve dispatch
+        if omega is not None:
+            omega_est = np.asarray(omega, dtype=float).reshape(3)
+            if not np.all(np.isfinite(omega_est)):
+                omega_est = _ZERO3.copy()
+        elif self._last_quat is not None and dt > 1e-6:
+            omega_est = _body_angular_rate(self._last_quat, quat_arr, dt, max_rate=2.0)
+        else:
+            omega_est = _ZERO3.copy()
+
+        # 3. 10 Hz solve dispatch (single worker; overwrites 1-slot queue while busy)
         if (
             not self._stopped.is_set()
             and sensor_fresh
-            and self._pending_thread is None
             and self._goal_reached_t is None
             and (t_now - self._last_dispatch_t) >= self._solve_period - 1e-9
         ):
-            self._dispatch_solve(t_now, pos_arr, v_now, quat_arr)
+            tau_for_solve = estimate_attitude_pd_torque(
+                quat_arr, omega_est, self._q, self.last_body_angular[0]
+            )
+            self._dispatch_solve(
+                t_now, pos_arr, v_now, quat_arr, tau_est_body=tau_for_solve
+            )
 
         # 4. Staleness & emergency brake evaluation (with post-arrival settling handoff)
         solve_age = (
@@ -695,11 +1031,41 @@ class DirectForceTracker:
             f_req_world: Optional[np.ndarray] = None
         else:
             stale = solve_age > self._stale_timeout_s
+            stale_hard_expired = solve_age > 2.0 * self._stale_timeout_s
+            plan_within_horizon = (
+                self._active is not None
+                and solve_age < len(self._active.a_seq) * float(self._active.dt)
+            )
+            failed_plan_expired = self._continuing_failed_plan and stale
+            stale_clearance_violated = False
+            if (
+                stale
+                and not stale_hard_expired
+                and not failed_plan_expired
+                and self._active is not None
+                and not self._active.collided
+                and sensor_fresh
+                and plan_within_horizon
+                and (t_now - self._last_stale_recheck_t) >= self._stale_recheck_period_s - 1e-9
+            ):
+                self._last_stale_recheck_t = t_now
+                if not self._recheck_plan_clearance(self._active, t_now, None):
+                    stale_clearance_violated = True
+
+            if self._active is not None and (stale_hard_expired or stale_clearance_violated):
+                self._continuing_failed_plan = False
+                self.n_emergency_stops += 1
+                self._active = None
+                self.fallback_events.append("emergency_brake")
+
             hazard = (
                 self._active is None
                 or self._active.collided
                 or not sensor_fresh
-                or stale
+                or not plan_within_horizon
+                or failed_plan_expired
+                or stale_hard_expired
+                or stale_clearance_violated
             )
 
             if not hazard and self._active is not None:
@@ -714,9 +1080,13 @@ class DirectForceTracker:
             # 5. Attitude reference
             q_des, omega_des = self._compute_attitude_reference(pos_arr, v_des, dt)
 
-            # 6. Wrench envelope projection + disturbance compensation
+            # 6. 6-DoF coupled wrench envelope projection + disturbance compensation
+            tau_est_body = estimate_attitude_pd_torque(quat_arr, omega_est, q_des, omega_des)
+            h_inner = self._coupled_envelope_rhs(tau_est_body, outer=False)
+            h_outer = self._coupled_envelope_rhs(tau_est_body, outer=True)
+
             f_des = _project_world_force(
-                self._mass * a_des_raw, quat_arr, self._H_body_force, self._h_body, scale=1.0
+                self._mass * a_des_raw, quat_arr, self._H_body_force, h_inner, scale=1.0
             )
             a_des = f_des / self._mass
 
@@ -729,17 +1099,26 @@ class DirectForceTracker:
                 f_req_world = None
             else:
                 f_raw = f_des if emergency_braking else (f_des + self._f_dist_est)
+                if h_outer is not None and self._h_true is not None:
+                    h_outer_proj = np.minimum(
+                        h_outer * self._outer_envelope_scale, self._h_true
+                    )
+                    outer_scale = 1.0
+                else:
+                    h_outer_proj = h_outer
+                    outer_scale = self._outer_envelope_scale
                 f_proj = _project_world_force(
                     f_raw,
                     quat_arr,
                     self._H_body_force,
-                    self._h_body,
-                    scale=self._outer_envelope_scale,
+                    h_outer_proj,
+                    scale=outer_scale,
                 )
                 f_req_world = _clamp_force_norm(f_proj, self._max_force_norm_n)
 
         # Save state for next tick
         self._last_t = t_now
+        self._last_quat = quat_arr.copy()
         self._last_v_obs = v_now.copy()
         self._last_a_des_cmd = a_des.copy()
         self._p_hold = p_des.copy()

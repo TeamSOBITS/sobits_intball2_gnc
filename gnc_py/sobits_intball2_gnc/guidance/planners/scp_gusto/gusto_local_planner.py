@@ -48,9 +48,10 @@ class GustoConfig:
     k_static: int = 2
     point_spacing_m: float = 0.15
 
-    # Time allocation and retries (adopted overrides: alpha=0.45, retry_time_scale=1.3)
-    alpha: float = 0.45
+    # Time allocation and retries (adopted overrides: alpha=0.75, retry_time_scale=1.3)
+    alpha: float = 0.75
     retry_time_scale: float = 1.3
+    retry_knot_scale: float = 1.5
     max_time_retries: int = 2
     t_min_s: float = 6.0
     t_max_s: float = 140.0
@@ -62,13 +63,24 @@ class GustoConfig:
     step_tol: float = 0.015
     max_iter: int = 15
     plan_dt: float = 0.05
+    # Wrench envelope: GuidanceNode builds wrench_envelope with
+    # guidance.wrench_envelope_safety_margin (default 0.7). Keep
+    # input_envelope_safety equal to that pre-scaling factor (both in (0, 1])
+    # so _safety_scale = envelope_safety / input_envelope_safety avoids mismatch.
     envelope_safety: float = 0.7
+    input_envelope_safety: float = 0.7
     rate_w: float = 5.0
     penalty_w: float = 1000.0
     rho0: float = 0.25
     rho_min: float = 0.008
     rho_max: float = 0.6
-    viol_tol: float = 1e-9
+    viol_tol: float = 1e-3
+    post_viol_tol: float = 1e-3
+    # GuSTO trust-region acceptance thresholds and omega penalty escalation (C++ defaults)
+    gusto_rho_good: float = 0.1
+    gusto_rho_accept: float = 0.9
+    omega_grow: float = 2.0
+    omega_max: float = 1e5
 
     # C++ OSQP solver settings
     osqp_eps: float = 1e-6
@@ -86,13 +98,11 @@ class GustoConfig:
     regen_remaining_s: float = 8.0
     goal_hold_tol_m: float = 0.05
 
-    # Attitude reference threshold and per-axis acceleration limits
+    # Attitude reference threshold and per-axis body force limits [N]
+    # (a_max_axis is derived as f_max_axis / mass unless explicitly overridden)
     attitude_speed_threshold: float = 0.02
-    a_max_axis: tuple[float, float, float] = (
-        0.181 / 3.216,
-        0.0996 / 3.216,
-        0.122 / 3.216,
-    )
+    f_max_axis: tuple[float, float, float] = (0.181, 0.0996, 0.122)
+    a_max_axis: Optional[tuple[float, float, float]] = None
 
 
 GustoPlan = LocalPlan
@@ -200,17 +210,19 @@ def _true_point_violation(
     depth_inflation: float,
     wall_inflation: float,
 ) -> float:
+    if len(positions) == 0:
+        return 0.0
     half_res = 0.5 * float(resolution)
-    total = 0.0
+    max_viol = 0.0
     if depth_tree is not None:
         d, _ = depth_tree.query(positions)
         surf = d - half_res
-        total += float(np.sum(np.maximum(0.0, float(depth_inflation) - surf)))
+        max_viol = max(max_viol, float(np.max(np.maximum(0.0, float(depth_inflation) - surf))))
     if static_tree is not None:
         d, _ = static_tree.query(positions)
         surf = d - half_res
-        total += float(np.sum(np.maximum(0.0, float(wall_inflation) - surf)))
-    return total
+        max_viol = max(max_viol, float(np.max(np.maximum(0.0, float(wall_inflation) - surf))))
+    return max_viol
 
 
 class GustoLocalPlanner:
@@ -231,6 +243,10 @@ class GustoLocalPlanner:
         _require_cpp()
         self.config = GustoConfig() if config is None else config
         cfg = self.config
+        if not np.isfinite(cfg.envelope_safety) or not (0.0 < float(cfg.envelope_safety) <= 1.0):
+            raise ValueError("config.envelope_safety must be finite and in (0, 1]")
+        if not np.isfinite(cfg.input_envelope_safety) or not (0.0 < float(cfg.input_envelope_safety) <= 1.0):
+            raise ValueError("config.input_envelope_safety must be finite and in (0, 1]")
         guide_cfg = LocalGuideConfig(
             lookahead_m=cfg.lookahead_m,
             horizon_m=cfg.horizon_m,
@@ -273,7 +289,13 @@ class GustoLocalPlanner:
         if self.mass <= 0.0 or self.inertia <= 0.0 or self.v_max <= 0.0 or self.depth_inflation < 0.0:
             raise ValueError("mass, inertia, v_max must be > 0 and depth_inflation >= 0")
 
-        self._a_max_axis = np.asarray(cfg.a_max_axis, dtype=float)
+        # GU-M4: Avoid double-scaling when input wrench_envelope is pre-scaled by input_envelope_safety,
+        # while applying envelope_safety accurately whenever it differs from input_envelope_safety.
+        self._safety_scale = float(cfg.envelope_safety) / float(cfg.input_envelope_safety)
+        if cfg.a_max_axis is not None:
+            self._a_max_axis = np.asarray(cfg.a_max_axis, dtype=float)
+        else:
+            self._a_max_axis = np.asarray(cfg.f_max_axis, dtype=float) / self.mass
 
     @property
     def grid(self):
@@ -294,10 +316,39 @@ class GustoLocalPlanner:
             )[0]
         R = Rotation.from_quat(q).as_matrix()
         Hw = (self._env_H_force @ R.T) * self.mass
-        h = self._env_h.copy()
+        h = self._env_h * self._safety_scale
         scale = np.max(np.abs(Hw), axis=1)
         scale = np.where(scale > 1e-12, scale, 1.0)
         return Hw / scale[:, None], h / scale
+
+    @staticmethod
+    def _nudge_waypoints_from_obstacles(
+        wps: np.ndarray,
+        depth_tree: Optional[cKDTree],
+        static_tree: Optional[cKDTree],
+        step_m: float = 0.15,
+    ) -> np.ndarray:
+        """Nudge intermediate guide waypoints away from nearest obstacles for retry."""
+        if len(wps) <= 2 or (depth_tree is None and static_tree is None):
+            return wps.copy()
+        out = wps.copy()
+        for idx in range(1, len(out) - 1):
+            pt = out[idx]
+            best_d = float("inf")
+            best_obs = None
+            for tree in (depth_tree, static_tree):
+                if tree is None:
+                    continue
+                d, nn = tree.query(pt)
+                if float(d) < best_d:
+                    best_d = float(d)
+                    best_obs = tree.data[int(nn)]
+            if best_obs is not None and best_d < 1.0:
+                away = pt - best_obs
+                nrm = float(np.linalg.norm(away))
+                if nrm > 1e-6:
+                    out[idx] = pt + (away / nrm) * float(step_m)
+        return out
 
     @staticmethod
     def _sample_polyline(wps: np.ndarray, n_knots: int) -> np.ndarray:
@@ -427,13 +478,13 @@ class GustoLocalPlanner:
 
             guide_len = float(np.sum(np.linalg.norm(np.diff(wps, axis=0), axis=1)))
             v0_norm = float(np.linalg.norm(v0_arr))
-            a_min = float(np.min(self._a_max_axis))
-            a_eff = max(float(cfg.envelope_safety) * a_min, 1e-3)
+            a_max_axis_eff = self._a_max_axis * float(cfg.envelope_safety)
+            a_eff = max(float(np.min(a_max_axis_eff)), 1e-3)
             t_vel = guide_len / max(float(cfg.alpha) * self.v_max, 0.025)
             t_kin = float(np.sqrt(4.0 * max(guide_len, 0.0) / a_eff)) + v0_norm / a_eff
             total_time = float(np.clip(max(t_vel, t_kin), cfg.t_min_s, cfg.t_max_s))
             if is_final:
-                total_time = max(total_time, v0_norm / max(0.5 * a_min, 1e-3) + 2.0)
+                total_time = max(total_time, v0_norm / max(0.5 * a_eff, 1e-3) + 2.0)
 
             lo_b = wps.min(axis=0) - 1.2
             hi_b = wps.max(axis=0) + 1.2
@@ -461,19 +512,51 @@ class GustoLocalPlanner:
             dt = 0.0
             total_iters = 0
             retries_used = 0
+            time_retries = 0
+            clearance_retries = 0
+            last_fail_reason = ""
             attempt_times = []
+            wps_try = wps.copy()
+
+            attempt_time = float(np.clip(total_time, cfg.t_min_s, cfg.t_max_s))
+            n_knots = int(np.clip(round(attempt_time / cfg.knot_dt), cfg.min_knots, cfg.max_knots))
 
             for retry_idx in range(max_retries + 1):
-                attempt_time = float(
-                    np.clip(total_time * (retry_scale ** retry_idx), cfg.t_min_s, cfg.t_max_s)
-                )
                 if retry_idx > 0:
-                    if attempt_times and attempt_time <= attempt_times[-1] + 1e-6:
-                        break
-                    retries_used += 1
-                attempt_times.append(attempt_time)
+                    if last_fail_reason == "clearance":
+                        clearance_retries += 1
+                        retries_used += 1
+                        # M-3: On clearance failure, densify knots instead of only stretching time,
+                        # and nudge guide waypoints away from obstacles on a subsequent retry.
+                        n_knots = int(
+                            np.clip(
+                                max(n_knots + 1, round(n_knots * float(cfg.retry_knot_scale))),
+                                cfg.min_knots,
+                                cfg.max_knots,
+                            )
+                        )
+                        if clearance_retries >= 2:
+                            wps_try = self._nudge_waypoints_from_obstacles(
+                                wps_try, depth_tree, static_tree
+                            )
+                    else:
+                        time_retries += 1
+                        next_time = float(
+                            np.clip(
+                                total_time * (retry_scale ** time_retries),
+                                cfg.t_min_s,
+                                cfg.t_max_s,
+                            )
+                        )
+                        if attempt_times and next_time <= attempt_times[-1] + 1e-6:
+                            break
+                        attempt_time = next_time
+                        retries_used += 1
+                        n_knots = int(
+                            np.clip(round(attempt_time / cfg.knot_dt), cfg.min_knots, cfg.max_knots)
+                        )
 
-                n_knots = int(np.clip(round(attempt_time / cfg.knot_dt), cfg.min_knots, cfg.max_knots))
+                attempt_times.append(attempt_time)
                 dt = attempt_time / n_knots
 
                 sub = cpp.ScpSubproblemSolver(
@@ -484,7 +567,7 @@ class GustoLocalPlanner:
                     v0_arr,
                     float(self.v_max),
                     bool(is_final),
-                    self._a_max_axis,
+                    a_max_axis_eff,
                     np.asarray(H_world, dtype=float),
                     np.asarray(h_env, dtype=float),
                     int(cfg.k_depth + cfg.k_static),
@@ -495,7 +578,7 @@ class GustoLocalPlanner:
                     float(cfg.osqp_time_limit_s),
                     bool(cfg.osqp_polish),
                 )
-                ref = self._sample_polyline(wps, n_knots)
+                ref = self._sample_polyline(wps_try, n_knots)
                 ref[0] = p0_arr
                 ref[-1] = plan_end
 
@@ -517,8 +600,12 @@ class GustoLocalPlanner:
                         float(cfg.rho_min),
                         float(cfg.rho_max),
                         float(cfg.step_tol),
-                        float(cfg.viol_tol),
+                        float(cfg.viol_tol) * max(1, n_knots - 1),
                         int(cfg.max_iter),
+                        gusto_rho_good=float(cfg.gusto_rho_good),
+                        gusto_rho_accept=float(cfg.gusto_rho_accept),
+                        omega_grow=float(cfg.omega_grow),
+                        omega_max=float(cfg.omega_max),
                     )
                 )
                 iters = int(it_tr)
@@ -532,17 +619,22 @@ class GustoLocalPlanner:
                     )
                 total_iters += iters
                 if cur is not None:
+                    # GU-M3: Exempt fixed initial knot k = 0 (p0) from post-solve violation check.
                     cur_viol = _true_point_violation(
-                        cur[0],
+                        cur[0][1:],
                         depth_tree,
                         static_tree,
                         self.grid.resolution,
                         self.depth_inflation,
                         cfg.wall_inflation_m,
                     )
-                    if cur_viol <= cfg.viol_tol:
+                    post_tol = float(cfg.viol_tol if cfg.post_viol_tol is None else cfg.post_viol_tol)
+                    if cur_viol <= post_tol:
                         break
+                    last_fail_reason = "clearance"
                     cur = None
+                else:
+                    last_fail_reason = "solver"
 
             if cur is None:
                 raise GustoPlanError(

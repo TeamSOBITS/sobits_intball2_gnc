@@ -4,6 +4,7 @@
 #include <Eigen/Sparse>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -15,6 +16,35 @@ namespace sobits_intball2_gnc::guidance::ipc_mpc
 
 namespace
 {
+
+// IP-M1: 13 antipodal unit-normal pairs defining a 26-hedron (3 axis + 6 edge + 4 corner pairs).
+// The circumradius of { v : |n_i^T v| <= 1 } is sqrt(9 - 2*sqrt(2) - 2*sqrt(6)) ~= 1.1280915,
+// so scaling the apothem to v_cap / circumradius guarantees ||v||_2 <= v_cap at every vertex.
+std::array<Eigen::Vector3d, 13> buildInscribedVelocityNormals()
+{
+  const double s2 = 1.0 / std::sqrt(2.0);
+  const double s3 = 1.0 / std::sqrt(3.0);
+  return {
+      Eigen::Vector3d(1.0, 0.0, 0.0),
+      Eigen::Vector3d(0.0, 1.0, 0.0),
+      Eigen::Vector3d(0.0, 0.0, 1.0),
+      Eigen::Vector3d(s2, s2, 0.0),
+      Eigen::Vector3d(s2, -s2, 0.0),
+      Eigen::Vector3d(s2, 0.0, s2),
+      Eigen::Vector3d(s2, 0.0, -s2),
+      Eigen::Vector3d(0.0, s2, s2),
+      Eigen::Vector3d(0.0, s2, -s2),
+      Eigen::Vector3d(s3, s3, s3),
+      Eigen::Vector3d(s3, s3, -s3),
+      Eigen::Vector3d(s3, -s3, s3),
+      Eigen::Vector3d(s3, -s3, -s3),
+  };
+}
+
+double poly26Circumradius()
+{
+  return std::sqrt(9.0 - 2.0 * std::sqrt(2.0) - 2.0 * std::sqrt(6.0));
+}
 
 // Radially project a0 into H_world * (mass * a) <= h_env when violated.
 // Since 0 is strictly inside the wrench envelope (h_r > 0), scaling a0 toward 0
@@ -185,6 +215,10 @@ IpcMpcResult solveIpcMpc(
   {
     throw std::invalid_argument("cost and slack weights must be finite and non-negative");
   }
+  if (!std::isfinite(cfg.max_accept_sfc_slack_m))
+  {
+    throw std::invalid_argument("max_accept_sfc_slack_m must be finite");
+  }
   if (!std::isfinite(cfg.eps) || cfg.eps <= 0.0)
   {
     throw std::invalid_argument("eps must be positive and finite");
@@ -279,11 +313,20 @@ IpcMpcResult solveIpcMpc(
   const double c_p_u = (1.0 / 6.0) * h3;
   const double c_v_u = 0.5 * h2;
 
-  // Effective velocity cap: keep QP feasible even if initial velocity already exceeds v_cap
-  // or if a0_eff pushes v1 slightly above v0 in one step.
-  const double v0_inf = v0.cwiseAbs().maxCoeff();
-  const double v1_min_inf = (v0 + h * a0_eff).cwiseAbs().maxCoeff() - c_v_u * cfg.j_max;
-  const double v_cap_eff = std::max({cfg.v_cap, v0_inf + 0.01, v1_min_inf + 0.005});
+  // IP-M1: Inscribed 26-hedron velocity apothem guaranteeing ||v||_2 <= v_cap at every vertex,
+  // relaxed minimally only if initial velocity or a0_eff drift already exceeds the polyhedron.
+  const auto vel_normals = buildInscribedVelocityNormals();
+  const double base_v_apothem = cfg.v_cap / poly26Circumradius();
+  const Eigen::Vector3d v1_drift = v0 + h * a0_eff;
+  double v0_poly = 0.0;
+  double v1_min_poly = 0.0;
+  for (const auto& n : vel_normals)
+  {
+    v0_poly = std::max(v0_poly, std::abs(n.dot(v0)));
+    const double min_abs_v1 = std::abs(n.dot(v1_drift)) - c_v_u * cfg.j_max * n.lpNorm<1>();
+    v1_min_poly = std::max(v1_min_poly, min_abs_v1);
+  }
+  const double v_apothem = std::max({base_v_apothem, v0_poly + 0.01, v1_min_poly + 0.005});
 
   // Sparse multiple-shooting decision vector z in R^(13*N):
   // For each stage r = 0..N-1 (input u_r, next state x_{r+1}, slack s_{r+1}):
@@ -353,13 +396,14 @@ IpcMpcResult solveIpcMpc(
   // Build sparse constraint matrix A with bounds l <= A * z <= u
   const double inf = std::numeric_limits<double>::infinity();
   const int n_accel_rows = static_cast<int>(accel_bounds.size());
+  const int n_vel_rows = static_cast<int>(vel_normals.size());
 
   std::vector<Eigen::Triplet<double>> a_triplets;
   std::vector<double> l_vec;
   std::vector<double> u_vec;
 
   const std::size_t est_rows =
-      static_cast<std::size_t>(N * (9 + 7 + n_accel_rows + (n_cor > 0 ? 22 : 0)));
+      static_cast<std::size_t>(N * (9 + 4 + n_vel_rows + n_accel_rows + (n_cor > 0 ? 32 : 0)));
   l_vec.reserve(est_rows);
   u_vec.reserve(est_rows);
   a_triplets.reserve(est_rows * 4);
@@ -416,16 +460,20 @@ IpcMpcResult solveIpcMpc(
     }
   }
 
-  // (B) Box bounds: jerk, velocity, non-negative slack (7 * N rows)
+  // (B) Jerk box bounds, inscribed 26-hedron velocity bounds (IP-M1), and non-negative slack
   for (int r = 0; r < N; ++r)
   {
     for (int ax = 0; ax < 3; ++ax)
     {
       const int row_u = pushRowBounds(-cfg.j_max, cfg.j_max);
       a_triplets.emplace_back(row_u, idxU(r, ax), 1.0);
-
-      const int row_v = pushRowBounds(-v_cap_eff, v_cap_eff);
-      a_triplets.emplace_back(row_v, idxV(r, ax), 1.0);
+    }
+    for (const auto& n : vel_normals)
+    {
+      const int row_v = pushRowBounds(-v_apothem, v_apothem);
+      if (std::abs(n.x()) > 0.0) a_triplets.emplace_back(row_v, idxV(r, 0), n.x());
+      if (std::abs(n.y()) > 0.0) a_triplets.emplace_back(row_v, idxV(r, 1), n.y());
+      if (std::abs(n.z()) > 0.0) a_triplets.emplace_back(row_v, idxV(r, 2), n.z());
     }
     const int row_s = pushRowBounds(0.0, inf);
     a_triplets.emplace_back(row_s, idxS(r), 1.0);
@@ -572,7 +620,6 @@ IpcMpcResult solveIpcMpc(
       res.U(r, 2) = solved.x(idxU(r, 2));
       max_s = std::max(max_s, std::max(0.0, solved.x(idxS(r))));
     }
-    res.max_slack = max_s;
 
     // Roll out predicted states (N+1, 3) with exact ZOH triple integrator
     res.P.resize(N + 1, 3);
@@ -590,6 +637,52 @@ IpcMpcResult solveIpcMpc(
       res.P.row(r + 1) = pr + h * vr + c_p_a * ar + c_p_u * ur;
       res.V.row(r + 1) = vr + h * ar + c_v_u * ur;
       res.A.row(r + 1) = ar + h * ur;
+    }
+
+    // IP-01: Compute max_sfc_slack as the conservative maximum of the QP slack variables
+    // and the actual geometric SFC/AABB violation of the rolled-out horizon positions.
+    double max_geom_viol = 0.0;
+    if (n_cor > 0)
+    {
+      for (int r = 0; r < N; ++r)
+      {
+        const int seg_idx = seg_indices.empty()
+                                ? std::min(r, n_cor - 1)
+                                : seg_indices[static_cast<std::size_t>(r)];
+        const SegmentCorridor& cor = corridors[static_cast<std::size_t>(seg_idx)];
+        Eigen::Vector3d lo_eff = cor.lo;
+        Eigen::Vector3d hi_eff = cor.hi;
+        if (seg_idx == 0)
+        {
+          lo_eff = lo_eff.cwiseMin(p0 - Eigen::Vector3d::Constant(1e-3));
+          hi_eff = hi_eff.cwiseMax(p0 + Eigen::Vector3d::Constant(1e-3));
+        }
+        const Eigen::Vector3d pk = res.P.row(r + 1).transpose();
+        for (int ax = 0; ax < 3; ++ax)
+        {
+          max_geom_viol = std::max(max_geom_viol, lo_eff(ax) - pk(ax));
+          max_geom_viol = std::max(max_geom_viol, pk(ax) - hi_eff(ax));
+        }
+        for (const auto& pl : cor.planes)
+        {
+          const double n_norm = pl.normal.norm();
+          if (n_norm < 1e-9)
+          {
+            continue;
+          }
+          const Eigen::Vector3d n = pl.normal / n_norm;
+          max_geom_viol = std::max(max_geom_viol, n.dot(pl.point) - n.dot(pk));
+        }
+      }
+    }
+
+    res.max_slack = max_s;
+    res.max_sfc_slack = std::max(max_s, max_geom_viol);
+
+    if (cfg.max_accept_sfc_slack_m >= 0.0 && res.max_sfc_slack > cfg.max_accept_sfc_slack_m)
+    {
+      res.success = false;
+      res.status = "sfc_slack_exceeded";
     }
   }
 

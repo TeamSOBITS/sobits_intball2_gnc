@@ -77,14 +77,15 @@ void registerScpGusto(py::module_& m)
              const ArrayIn& ref,
              double rho,
              const ArrayIn& G_all,
-             const ArrayIn& H_all) -> py::tuple {
+             const ArrayIn& H_all,
+             double penalty_weight) -> py::tuple {
             const Eigen::MatrixXd ref_eig = toEigenMatrix<Eigen::MatrixXd>(ref, "ref", -1, 3);
             const Eigen::MatrixXd G_all_eig = toEigenMatrix<Eigen::MatrixXd>(G_all, "G_all", -1, 3);
             const Eigen::VectorXd H_all_eig = toEigenVectorXd(H_all, "H_all");
             scp::ScpSubproblemResult res;
             {
               py::gil_scoped_release release;
-              res = self.solve(ref_eig, rho, G_all_eig, H_all_eig);
+              res = self.solve(ref_eig, rho, G_all_eig, H_all_eig, penalty_weight);
             }
             if (!res.success)
             {
@@ -95,7 +96,8 @@ void registerScpGusto(py::module_& m)
           py::arg("ref"),
           py::arg("rho"),
           py::arg("G_all"),
-          py::arg("H_all"))
+          py::arg("H_all"),
+          py::arg("penalty_weight") = -1.0)
       .def(
           "solve_trajectory",
           [](scp::ScpSubproblemSolver& self,
@@ -115,7 +117,11 @@ void registerScpGusto(py::module_& m)
              double rho_max,
              double step_tol,
              double viol_tol,
-             int max_iter) -> py::tuple {
+             int max_iter,
+             double gusto_rho_good,
+             double gusto_rho_accept,
+             double omega_grow,
+             double omega_max) -> py::tuple {
             const Eigen::MatrixXd ref_init_eig =
                 toEigenMatrix<Eigen::MatrixXd>(ref_init, "ref_init", -1, 3);
             const Eigen::MatrixXd depth_pts_eig =
@@ -136,6 +142,10 @@ void registerScpGusto(py::module_& m)
             lcfg.step_tol = step_tol;
             lcfg.viol_tol = viol_tol;
             lcfg.max_iter = max_iter;
+            lcfg.gusto_rho_good = gusto_rho_good;
+            lcfg.gusto_rho_accept = gusto_rho_accept;
+            lcfg.omega_grow = omega_grow;
+            lcfg.omega_max = omega_max;
             scp::ScpTrajectoryResult res;
             {
               py::gil_scoped_release release;
@@ -166,5 +176,9 @@ void registerScpGusto(py::module_& m)
           py::arg("rho_max") = 0.6,
           py::arg("step_tol") = 0.015,
           py::arg("viol_tol") = 1e-9,
-          py::arg("max_iter") = 15);
+          py::arg("max_iter") = 15,
+          py::arg("gusto_rho_good") = 0.1,
+          py::arg("gusto_rho_accept") = 0.9,
+          py::arg("omega_grow") = 2.0,
+          py::arg("omega_max") = 1e5);
 }

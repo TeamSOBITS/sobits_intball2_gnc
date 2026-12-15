@@ -11,7 +11,7 @@ sudo apt-get install -y \
     pybind11-dev \
     ros-humble-gazebo-msgs \
     ros-humble-rviz-2d-overlay-plugins
-# Optional planners: install_scripts/toppra.sh (static_toppra), install_scripts/ompl_rrt.sh (replan_rrt_star)
+# Optional planners: install_scripts/ompl_rrt.sh (replan_rrt_star), install_scripts/osqp.sh (replan_gusto / replan_scvx / direct_ipc)
 
 # C++実装パッケージ（sobits_intball2_gnc_cpp、本リポジトリ直下のgnc_cpp/に
 # gnc_py/と並ぶ別colconパッケージとして配置）のMINCO軌道最適化用gcopterヘッダ取得

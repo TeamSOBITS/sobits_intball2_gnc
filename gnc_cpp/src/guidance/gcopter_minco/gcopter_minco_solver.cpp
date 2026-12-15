@@ -1,13 +1,36 @@
+/*
+ * GCOPTER-style MINCO_S3NU stage solver with exact barycentric unconstrained
+ * intermediate waypoint mapping over intersection polytopes P_k ∩ P_{k+1}.
+ *
+ * Barycentric simplex parameterization, 3D dual vertex enumeration, and norm
+ * restriction layer adapted from GCOPTER (MIT License):
+ *   Copyright (c) 2021 Zhepei Wang (wangzhepei@live.com) and Fei Gao (fgaoaa@zju.edu.cn)
+ *   See licenses/GCOPTER-MIT.txt for full license text.
+ */
+
 #include "sobits_intball2_gnc_cpp/guidance/gcopter_minco/gcopter_minco_solver.hpp"
 #include "sobits_intball2_gnc_cpp/guidance/common/minco_utils.hpp"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+#include "sobits_intball2_gnc_cpp/guidance/common/sdlp.hpp"
 #include "gcopter/lbfgs.hpp"
 #include "gcopter/minco.hpp"
+#include "gcopter/quickhull.hpp"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <limits>
+#include <set>
 #include <stdexcept>
+#include <vector>
 
 namespace sobits_intball2_gnc::guidance::gcopter_minco
 {
@@ -20,36 +43,331 @@ using common::dTdTau;
 using common::forwardT;
 using common::smoothedL1;
 
+struct Vector3dLexLess
+{
+  bool operator()(const Eigen::Vector3d& l, const Eigen::Vector3d& r) const
+  {
+    return l(0) < r(0) ||
+           (l(0) == r(0) &&
+            (l(1) < r(1) ||
+             (l(1) == r(1) && l(2) < r(2))));
+  }
+};
+
+void filterVertices(const Eigen::Matrix3Xd& raw_v, double epsilon, Eigen::Matrix3Xd& out_v)
+{
+  if (raw_v.cols() == 0)
+  {
+    out_v.resize(3, 0);
+    return;
+  }
+  const double mag = std::max(std::fabs(raw_v.maxCoeff()), std::fabs(raw_v.minCoeff()));
+  const double res = std::max(std::fabs(epsilon), std::max(mag, 1.0) * DBL_EPSILON);
+  std::set<Eigen::Vector3d, Vector3dLexLess> seen;
+  out_v.resize(3, raw_v.cols());
+  int count = 0;
+  for (Eigen::Index i = 0; i < raw_v.cols(); ++i)
+  {
+    const Eigen::Vector3d v = raw_v.col(i);
+    if (!v.allFinite())
+    {
+      continue;
+    }
+    const Eigen::Vector3d key = (v / res).array().round();
+    if (seen.insert(key).second)
+    {
+      out_v.col(count++) = v;
+    }
+  }
+  out_v.conservativeResize(3, count);
+}
+
+// Find a strictly interior Chebyshev center of h_poly (rows: a^T x + b <= 0, unit normals).
+bool findPolytopeInterior(const Eigen::MatrixX4d& h_poly, Eigen::Vector3d& interior)
+{
+  const Eigen::Index m = h_poly.rows();
+  if (m < 4)
+  {
+    return false;
+  }
+  Eigen::MatrixX4d A(m, 4);
+  Eigen::VectorXd b(m);
+  A.leftCols<3>() = h_poly.leftCols<3>();
+  A.col(3).setConstant(1.0);
+  b = -h_poly.col(3);
+
+  Eigen::Vector4d c(0.0, 0.0, 0.0, -1.0);
+  Eigen::Vector4d sol = Eigen::Vector4d::Zero();
+  const double minmaxsd = gnc_sdlp::linprog<4>(c, A, b, sol);
+  if (!std::isfinite(minmaxsd) || minmaxsd >= -1.0e-6 || !sol.allFinite())
+  {
+    return false;
+  }
+  interior = sol.head<3>();
+  // Verify strict interiority against all half-spaces.
+  const Eigen::VectorXd signed_dists = h_poly.leftCols<3>() * interior + h_poly.col(3);
+  if (signed_dists.maxCoeff() >= -1.0e-9)
+  {
+    return false;
+  }
+  return true;
+}
+
+// Enumerate 3D vertices of the intersection polytope P_a ∩ P_b via dual QuickHull.
+// Returns true iff a bounded, full-dimensional 3D vertex set (>= 4 vertices) is found.
+bool enumerateIntersectionVertices(
+    const PolyhedronH& poly_a,
+    const PolyhedronH& poly_b,
+    Eigen::Matrix3Xd& out_verts,
+    double epsilon = 1.0e-6)
+{
+  const Eigen::Index total_rows = poly_a.rows() + poly_b.rows();
+  if (total_rows < 4)
+  {
+    return false;
+  }
+
+  // Stack finite, non-degenerate half-spaces with unit outward normals.
+  std::vector<Eigen::RowVector4d> normalized_rows;
+  normalized_rows.reserve(static_cast<std::size_t>(total_rows));
+  auto append_poly = [&](const PolyhedronH& poly) {
+    for (Eigen::Index r = 0; r < poly.rows(); ++r)
+    {
+      const Eigen::RowVector4d row = poly.row(r);
+      if (!row.allFinite())
+      {
+        continue;
+      }
+      const double nrm = row.head<3>().norm();
+      if (nrm <= 1.0e-12)
+      {
+        continue;
+      }
+      normalized_rows.push_back(row / nrm);
+    }
+  };
+  append_poly(poly_a);
+  append_poly(poly_b);
+
+  if (normalized_rows.size() < 4)
+  {
+    return false;
+  }
+
+  Eigen::MatrixX4d h_poly(static_cast<Eigen::Index>(normalized_rows.size()), 4);
+  for (std::size_t i = 0; i < normalized_rows.size(); ++i)
+  {
+    h_poly.row(static_cast<Eigen::Index>(i)) = normalized_rows[i];
+  }
+
+  Eigen::Vector3d inner = Eigen::Vector3d::Zero();
+  if (!findPolytopeInterior(h_poly, inner))
+  {
+    return false;
+  }
+
+  const Eigen::VectorXd d_inner = -h_poly.col(3) - h_poly.leftCols<3>() * inner;
+  if ((d_inner.array() <= 1.0e-12).any() || !d_inner.allFinite())
+  {
+    return false;
+  }
+
+  // Dual points D_i = a_i / d_inner_i; deduplicate near-identical dual points before QuickHull.
+  Eigen::Matrix3Xd raw_dual =
+      (h_poly.leftCols<3>().array().colwise() / d_inner.array()).transpose();
+  Eigen::Matrix3Xd dual_pts;
+  filterVertices(raw_dual, 1.0e-9, dual_pts);
+  if (dual_pts.cols() < 4 || !dual_pts.allFinite())
+  {
+    return false;
+  }
+
+  quickhull::QuickHull<double> qh;
+  const double qh_eps = std::min(epsilon, quickhull::defaultEps<double>());
+  const auto cvx_hull = qh.getConvexHull(
+      dual_pts.data(), static_cast<std::size_t>(dual_pts.cols()), false, true, qh_eps);
+  const auto& id_buf = cvx_hull.getIndexBuffer();
+  const Eigen::Index n_facets = static_cast<Eigen::Index>(id_buf.size() / 3);
+  if (n_facets < 4)
+  {
+    return false;
+  }
+
+  Eigen::Matrix3Xd raw_verts(3, n_facets);
+  Eigen::Index valid_verts = 0;
+  for (Eigen::Index i = 0; i < n_facets; ++i)
+  {
+    const Eigen::Vector3d p0 = dual_pts.col(static_cast<Eigen::Index>(id_buf[3 * i]));
+    const Eigen::Vector3d p1 = dual_pts.col(static_cast<Eigen::Index>(id_buf[3 * i + 1]));
+    const Eigen::Vector3d p2 = dual_pts.col(static_cast<Eigen::Index>(id_buf[3 * i + 2]));
+    const Eigen::Vector3d normal = (p1 - p0).cross(p2 - p1);
+    const double denom = normal.dot(p1);
+    if (!std::isfinite(denom) || std::fabs(denom) <= 1.0e-12)
+    {
+      continue;
+    }
+    const Eigen::Vector3d v_rel = normal / denom;
+    if (!v_rel.allFinite())
+    {
+      continue;
+    }
+    raw_verts.col(valid_verts++) = v_rel;
+  }
+  if (valid_verts < 4)
+  {
+    return false;
+  }
+  raw_verts.conservativeResize(3, valid_verts);
+
+  Eigen::Matrix3Xd filtered_rel;
+  filterVertices(raw_verts, epsilon, filtered_rel);
+  if (filtered_rel.cols() < 4)
+  {
+    return false;
+  }
+
+  Eigen::Matrix3Xd abs_verts = filtered_rel.colwise() + inner;
+  if (!abs_verts.allFinite())
+  {
+    return false;
+  }
+
+  // Verify every enumerated vertex lies within the intersection polytope within tolerance.
+  const Eigen::MatrixXd check =
+      (h_poly.leftCols<3>() * abs_verts).colwise() + h_poly.col(3);
+  if (!check.allFinite() || check.maxCoeff() > 1.0e-3)
+  {
+    return false;
+  }
+
+  out_verts = std::move(abs_verts);
+  return true;
+}
+
+struct TinyNlsTarget
+{
+  const Eigen::Matrix3Xd* verts = nullptr;
+  Eigen::Vector3d target = Eigen::Vector3d::Zero();
+};
+
+double costTinyBarycentricNls(void* ptr, const Eigen::VectorXd& xi, Eigen::VectorXd& grad_xi)
+{
+  const auto* data = static_cast<const TinyNlsTarget*>(ptr);
+  const Eigen::Matrix3Xd& V = *data->verts;
+  const double sqr_norm = xi.squaredNorm();
+  const double norm = std::sqrt(std::max(sqr_norm, 1.0e-24));
+  const double inv_norm = 1.0 / norm;
+  const Eigen::VectorXd u = xi * inv_norm;
+  const Eigen::VectorXd w = u.cwiseProduct(u);
+  const Eigen::Vector3d delta = V * w - data->target;
+
+  double cost = delta.squaredNorm();
+  const Eigen::VectorXd vt_g = V.transpose() * (2.0 * delta);
+  const Eigen::VectorXd grad_u = (2.0 * u.array() * vt_g.array()).matrix();
+  grad_xi = (grad_u - u * u.dot(grad_u)) * inv_norm;
+
+  const double sqr_viol = sqr_norm - 1.0;
+  if (sqr_viol > 0.0)
+  {
+    const double c2 = sqr_viol * sqr_viol;
+    cost += c2 * sqr_viol;
+    grad_xi += (6.0 * c2) * xi;
+  }
+  return cost;
+}
+
+Eigen::VectorXd backwardBarycentricPoint(
+    const Eigen::Matrix3Xd& verts,
+    const Eigen::Vector3d& target)
+{
+  const Eigen::Index m = verts.cols();
+  Eigen::VectorXd xi = Eigen::VectorXd::Constant(m, std::sqrt(1.0 / static_cast<double>(m)));
+
+  TinyNlsTarget data;
+  data.verts = &verts;
+  data.target = target;
+
+  lbfgs::lbfgs_parameter_t nls_params;
+  nls_params.past = 0;
+  nls_params.delta = 1.0e-5;
+  nls_params.g_epsilon = FLT_EPSILON;
+  nls_params.max_iterations = 64;
+
+  double min_sqr_d = 0.0;
+  lbfgs::lbfgs_optimize(xi, min_sqr_d, &costTinyBarycentricNls, nullptr, nullptr, &data, nls_params);
+  if (!xi.allFinite() || xi.squaredNorm() <= 1.0e-12)
+  {
+    xi.setConstant(std::sqrt(1.0 / static_cast<double>(m)));
+  }
+  else
+  {
+    xi.normalize();
+  }
+  return xi;
+}
+
+struct InnerWaypointParam
+{
+  bool use_barycentric = false;
+  int offset = 0;
+  int dim = 3;
+  Eigen::Matrix3Xd verts;  // 3 x m when use_barycentric == true
+};
+
 struct OptContext
 {
   int n_seg = 0;
   int n_inner = 0;
+  int total_p_dim = 0;
   Eigen::Matrix3d head_pva;
   Eigen::Matrix3d tail_pva;
   const std::vector<PolyhedronH>* corridors = nullptr;
   const Eigen::MatrixXd* wrench_H_world = nullptr;
   const Eigen::VectorXd* wrench_h = nullptr;
+  std::vector<InnerWaypointParam> inner_params;
   GcopterMincoConfig cfg;
   minco::MINCO_S3NU minco_solver;
 };
+
+void forwardInnerPoints(
+    const OptContext& ctx,
+    const Eigen::VectorXd& x,
+    Eigen::Matrix3Xd& in_ps)
+{
+  in_ps.resize(3, ctx.n_inner);
+  for (int j = 0; j < ctx.n_inner; ++j)
+  {
+    const auto& p = ctx.inner_params[static_cast<std::size_t>(j)];
+    if (p.use_barycentric)
+    {
+      const Eigen::VectorXd xi_j = x.segment(p.offset, p.dim);
+      const double norm = std::sqrt(std::max(xi_j.squaredNorm(), 1.0e-24));
+      const Eigen::VectorXd u = xi_j / norm;
+      in_ps.col(j) = p.verts * u.cwiseProduct(u);
+    }
+    else
+    {
+      in_ps.col(j) = x.segment<3>(p.offset);
+    }
+  }
+}
 
 double objectiveCallback(void* instance, const Eigen::VectorXd& x, Eigen::VectorXd& g)
 {
   auto* ctx = static_cast<OptContext*>(instance);
   const int N = ctx->n_seg;
   const int n_in = ctx->n_inner;
+  const int p_dim = ctx->total_p_dim;
   const auto& cfg = ctx->cfg;
   const double lam = cfg.weight_scale;
 
   Eigen::Matrix3Xd inPs(3, n_in);
-  for (int j = 0; j < n_in; ++j)
-  {
-    inPs.col(j) = x.segment<3>(3 * j);
-  }
+  forwardInnerPoints(*ctx, x, inPs);
+
   Eigen::VectorXd T(N);
   for (int s = 0; s < N; ++s)
   {
-    T[s] = forwardT(x[3 * n_in + s], cfg.t_min);
+    T[s] = forwardT(x[p_dim + s], cfg.t_min);
   }
 
   ctx->minco_solver.setParameters(inPs, T);
@@ -237,14 +555,38 @@ double objectiveCallback(void* instance, const Eigen::VectorXd& x, Eigen::Vector
   Eigen::VectorXd gdT_total(N);
   ctx->minco_solver.propogateGrad(gdC, gdT, gdP, gdT_total);
 
-  g.resize(3 * n_in + N);
+  g.resize(p_dim + N);
   for (int j = 0; j < n_in; ++j)
   {
-    g.segment<3>(3 * j) = gdP.col(j);
+    const auto& p = ctx->inner_params[static_cast<std::size_t>(j)];
+    if (p.use_barycentric)
+    {
+      const Eigen::VectorXd xi_j = x.segment(p.offset, p.dim);
+      const double sqr_norm = xi_j.squaredNorm();
+      const double norm = std::sqrt(std::max(sqr_norm, 1.0e-24));
+      const double inv_norm = 1.0 / norm;
+      const Eigen::VectorXd u = xi_j * inv_norm;
+      const Eigen::VectorXd vt_g = p.verts.transpose() * gdP.col(j);
+      const Eigen::VectorXd grad_u = (2.0 * u.array() * vt_g.array()).matrix();
+      g.segment(p.offset, p.dim) = (grad_u - u * u.dot(grad_u)) * inv_norm;
+
+      // GCOPTER norm restriction layer: keeps ||xi_j||_2 bounded near unit sphere.
+      const double sqr_viol = sqr_norm - 1.0;
+      if (sqr_viol > 0.0)
+      {
+        const double c2 = sqr_viol * sqr_viol;
+        cost += c2 * sqr_viol;
+        g.segment(p.offset, p.dim) += (6.0 * c2) * xi_j;
+      }
+    }
+    else
+    {
+      g.segment<3>(p.offset) = gdP.col(j);
+    }
   }
   for (int s = 0; s < N; ++s)
   {
-    g[3 * n_in + s] = gdT_total[s] * dTdTau(x[3 * n_in + s]);
+    g[p_dim + s] = gdT_total[s] * dTdTau(x[p_dim + s]);
   }
   if (!std::isfinite(cost) || !g.allFinite())
   {
@@ -291,23 +633,70 @@ GcopterMincoResult solveGcopterMincoStage(
   ctx.cfg = cfg;
   ctx.minco_solver.setConditions(head_pva, tail_pva, N);
 
-  const int dim = 3 * (N - 1) + N;
+  // GC-02: Build exact barycentric parameterization over P_j ∩ P_{j+1} per intermediate waypoint,
+  // with clean per-waypoint Euclidean fallback if an intersection polytope is degenerate.
+  ctx.inner_params.resize(static_cast<std::size_t>(N - 1));
+  int p_offset = 0;
+  for (int j = 0; j < N - 1; ++j)
+  {
+    auto& param = ctx.inner_params[static_cast<std::size_t>(j)];
+    param.offset = p_offset;
+    Eigen::Matrix3Xd verts;
+    if (cfg.use_barycentric &&
+        enumerateIntersectionVertices(
+            corridors[static_cast<std::size_t>(j)],
+            corridors[static_cast<std::size_t>(j + 1)],
+            verts))
+    {
+      param.use_barycentric = true;
+      param.verts = std::move(verts);
+      param.dim = static_cast<int>(param.verts.cols());
+    }
+    else
+    {
+      param.use_barycentric = false;
+      param.dim = 3;
+    }
+    p_offset += param.dim;
+  }
+  ctx.total_p_dim = p_offset;
+
+  const int dim = ctx.total_p_dim + N;
   Eigen::VectorXd x(dim);
-  if (warm_start_x && warm_start_x->size() == dim)
+  if (warm_start_x && warm_start_x->size() == dim && warm_start_x->allFinite())
   {
     x = *warm_start_x;
+    for (int j = 0; j < N - 1; ++j)
+    {
+      const auto& p = ctx.inner_params[static_cast<std::size_t>(j)];
+      if (p.use_barycentric && x.segment(p.offset, p.dim).squaredNorm() <= 1.0e-12)
+      {
+        x.segment(p.offset, p.dim).setConstant(std::sqrt(1.0 / static_cast<double>(p.dim)));
+      }
+    }
   }
   else
   {
     for (int j = 0; j < N - 1; ++j)
     {
-      x.segment<3>(3 * j) = init_inner_pts.col(j);
+      const auto& p = ctx.inner_params[static_cast<std::size_t>(j)];
+      if (p.use_barycentric)
+      {
+        x.segment(p.offset, p.dim) = backwardBarycentricPoint(p.verts, init_inner_pts.col(j));
+      }
+      else
+      {
+        x.segment<3>(p.offset) = init_inner_pts.col(j);
+      }
     }
     for (int s = 0; s < N; ++s)
     {
-      x[3 * (N - 1) + s] = backwardT(init_seg_times[s], cfg.t_min);
+      x[ctx.total_p_dim + s] = backwardT(init_seg_times[s], cfg.t_min);
     }
   }
+
+  Eigen::VectorXd init_grad(dim);
+  const double init_cost = objectiveCallback(&ctx, x, init_grad);
 
   lbfgs::lbfgs_parameter_t param;
   param.mem_size = cfg.lbfgs_mem_size;
@@ -324,22 +713,40 @@ GcopterMincoResult solveGcopterMincoStage(
   res.lbfgs_status = rc;
   res.status = lbfgs::lbfgs_strerror(rc);
   res.final_cost = final_cost;
-  res.opt_x = x;
-  res.opt_inner_pts.resize(3, N - 1);
-  for (int j = 0; j < N - 1; ++j)
-  {
-    res.opt_inner_pts.col(j) = x.segment<3>(3 * j);
-  }
+  forwardInnerPoints(ctx, x, res.opt_inner_pts);
   res.opt_seg_times.resize(N);
   for (int s = 0; s < N; ++s)
   {
-    res.opt_seg_times[s] = std::clamp(forwardT(x[3 * (N - 1) + s], cfg.t_min), cfg.t_min, cfg.t_max);
+    res.opt_seg_times[s] = std::clamp(forwardT(x[ctx.total_p_dim + s], cfg.t_min), cfg.t_min, cfg.t_max);
   }
   ctx.minco_solver.setParameters(res.opt_inner_pts, res.opt_seg_times);
   res.coeffs = ctx.minco_solver.getCoeffs();
-  // L-BFGS returns >= 0 on convergence / max_iterations / stop, and some negative codes
-  // (like LBFGSERR_MAXIMUMLINESEARCH or LBFGSERR_MINIMUMSTEP) still yield a valid improved x.
-  res.success = std::isfinite(final_cost) && res.opt_seg_times.allFinite() && res.coeffs.allFinite();
+
+  // GC-03: Reject negative L-BFGS return codes properly; only accept benign
+  // LBFGSERR_MAXIMUMITERATION / LBFGSERR_MAXIMUMLINESEARCH when cost decreased
+  // and the resulting trajectory is finite and valid.
+  const bool trajectory_valid =
+      std::isfinite(final_cost) &&
+      final_cost < 1.0e29 &&
+      x.allFinite() &&
+      res.opt_inner_pts.allFinite() &&
+      res.opt_seg_times.allFinite() &&
+      res.coeffs.allFinite();
+  const bool rc_ok =
+      (rc >= 0) ||
+      ((rc == lbfgs::LBFGSERR_MAXIMUMITERATION || rc == lbfgs::LBFGSERR_MAXIMUMLINESEARCH) &&
+       std::isfinite(init_cost) && final_cost < init_cost);
+
+  res.success = trajectory_valid && rc_ok;
+  if (res.success)
+  {
+    res.opt_x = x;
+  }
+  else
+  {
+    // Prevent invalid rc < 0 states from polluting warm_start_x in callers.
+    res.opt_x.resize(0);
+  }
   return res;
 }
 

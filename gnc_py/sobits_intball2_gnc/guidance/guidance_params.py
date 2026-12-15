@@ -149,37 +149,19 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.gcopter_replan_period": 1.0,
     "guidance.gcopter_goal_facing_hold_m": 0.3,
     "guidance.gcopter_path_facing_max_rate_deg": 20.0,
+    "guidance.gcopter_sfc_backend": "box",
     # "replan_gusto" only (GuSTO SCP, optional OSQP via install_scripts/osqp.sh;
     # same conditions as replan_gcopter). Latched per goal.
     "guidance.gusto_local_max_vel": 0.15,
     "guidance.gusto_replan_period": 1.0,
     "guidance.gusto_goal_facing_hold_m": 0.3,
     "guidance.gusto_path_facing_max_rate_deg": 20.0,
-    # "replan_ct_scvx" only (continuous-time SCvx, optional OSQP; same conditions
-    # as replan_gcopter). Latched per goal.
-    "guidance.ct_scvx_local_max_vel": 0.15,
-    "guidance.ct_scvx_replan_period": 1.0,
-    "guidance.ct_scvx_goal_facing_hold_m": 0.3,
-    "guidance.ct_scvx_path_facing_max_rate_deg": 20.0,
-    # "replan_corridor_qp" only (piecewise-quintic corridor QP, optional OSQP;
-    # same conditions as replan_gcopter). Latched per goal.
-    "guidance.corridor_qp_local_max_vel": 0.15,
-    "guidance.corridor_qp_replan_period": 1.0,
-    "guidance.corridor_qp_goal_facing_hold_m": 0.3,
-    "guidance.corridor_qp_path_facing_max_rate_deg": 20.0,
-    # "replan_astrobee_qp" only (degree-7 Hermite corridor QP, optional OSQP;
-    # same conditions as replan_gcopter). Latched per goal.
-    "guidance.astrobee_qp_local_max_vel": 0.15,
-    "guidance.astrobee_qp_replan_period": 1.0,
-    "guidance.astrobee_qp_goal_facing_hold_m": 0.3,
-    "guidance.astrobee_qp_path_facing_max_rate_deg": 20.0,
-    # "replan_dynus" only (ST-SFC MINVO Bezier QP + safe/contingency + yaw B-spline,
-    # optional OSQP; supports face_travel and look_at, needs global_planner=astar
-    # and obstacle_source=depth). Latched per goal.
-    "guidance.dynus_local_max_vel": 0.15,
-    "guidance.dynus_replan_period": 1.0,
-    "guidance.dynus_goal_facing_hold_m": 0.3,
-    "guidance.dynus_path_facing_max_rate_deg": 20.0,
+    # "replan_scvx" only (FOH-SCvx, Malyuta et al. 2022, optional OSQP; same
+    # conditions as replan_gcopter). Latched per goal.
+    "guidance.scvx_local_max_vel": 0.15,
+    "guidance.scvx_replan_period": 1.0,
+    "guidance.scvx_goal_facing_hold_m": 0.3,
+    "guidance.scvx_path_facing_max_rate_deg": 20.0,
     # "direct_dial_mpc" only (10 Hz diffusion-annealed sampling MPC with direct force).
     "guidance.dial_mpc_local_max_vel": 0.15,
     "guidance.dial_mpc_control_dt": 0.10,
@@ -189,14 +171,6 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.dial_mpc_goal_facing_hold_m": 0.30,
     "guidance.dial_mpc_path_facing_max_rate_deg": 18.0,
     "guidance.dial_mpc_stale_timeout": 0.30,
-    # "direct_mppi" only (1-stage MPPI preset of DIAL-MPC with direct force).
-    "guidance.mppi_local_max_vel": 0.15,
-    "guidance.mppi_control_dt": 0.10,
-    "guidance.mppi_horizon": 25,
-    "guidance.mppi_n_sample": 512,
-    "guidance.mppi_goal_facing_hold_m": 0.30,
-    "guidance.mppi_path_facing_max_rate_deg": 18.0,
-    "guidance.mppi_stale_timeout": 0.30,
     # "direct_ipc" only (10 Hz OSQP SFC + sparse linear MPC with direct force).
     "guidance.ipc_local_max_vel": 0.15,
     "guidance.ipc_control_dt": 0.10,
@@ -205,6 +179,7 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.ipc_goal_facing_hold_m": 0.30,
     "guidance.ipc_path_facing_max_rate_deg": 18.0,
     "guidance.ipc_stale_timeout": 0.30,
+    "guidance.ipc_mpc_sfc_backend": "firi",
     # replan_minco obstacle avoidance (docs/2026-09-24_obstacle_avoidance_
     # production_integration_plan.md). The map/grid ones are read once at startup;
     # the minco_* ones latch per goal like the rest.
@@ -282,6 +257,12 @@ OBSTACLE_SOURCES = frozenset({"boxes", "depth"})
 
 ATTITUDE_REFERENCE_MODES = frozenset({"fixed", "face_travel", "look_at"})
 CAMERA_NAMES = frozenset({"main", "stereo"})
+SFC_BACKENDS = frozenset({"box", "emvp", "firi"})
+SFC_BACKEND_PARAM_KEYS = {
+    "guidance.gcopter_sfc_backend": "gcopter",
+    "guidance.ipc_mpc_sfc_backend": "ipc_mpc",
+}
+SFC_BACKEND_PARAMS = frozenset(SFC_BACKEND_PARAM_KEYS.keys())
 MOTION_PROFILES = {
     "fast": {
         "attitude_reference_mode": "fixed",
@@ -322,6 +303,7 @@ MOTION_PROFILE_FIELDS = frozenset(
 # goal latches the values in effect at that moment (Category B,
 # docs/archive/achieved/2026-08-21_dynamic_parameter_classification.md).
 _GOAL_EXECUTE_PARAMS = {
+    "target_speed": ("target_speed", float),
     "minco_via_half_width": ("minco_via_half_width", float),
     "minco_wrench_safety_margin": ("wrench_envelope_safety_margin", float),
     "pre_align": ("pre_align", bool),
@@ -366,22 +348,10 @@ _GOAL_EXECUTE_PARAMS = {
     "gusto_replan_period": ("gusto_replan_period", float),
     "gusto_goal_facing_hold_m": ("gusto_goal_facing_hold_m", float),
     "gusto_path_facing_max_rate_deg": ("gusto_path_facing_max_rate_deg", float),
-    "ct_scvx_local_max_vel": ("ct_scvx_local_max_vel", float),
-    "ct_scvx_replan_period": ("ct_scvx_replan_period", float),
-    "ct_scvx_goal_facing_hold_m": ("ct_scvx_goal_facing_hold_m", float),
-    "ct_scvx_path_facing_max_rate_deg": ("ct_scvx_path_facing_max_rate_deg", float),
-    "corridor_qp_local_max_vel": ("corridor_qp_local_max_vel", float),
-    "corridor_qp_replan_period": ("corridor_qp_replan_period", float),
-    "corridor_qp_goal_facing_hold_m": ("corridor_qp_goal_facing_hold_m", float),
-    "corridor_qp_path_facing_max_rate_deg": ("corridor_qp_path_facing_max_rate_deg", float),
-    "astrobee_qp_local_max_vel": ("astrobee_qp_local_max_vel", float),
-    "astrobee_qp_replan_period": ("astrobee_qp_replan_period", float),
-    "astrobee_qp_goal_facing_hold_m": ("astrobee_qp_goal_facing_hold_m", float),
-    "astrobee_qp_path_facing_max_rate_deg": ("astrobee_qp_path_facing_max_rate_deg", float),
-    "dynus_local_max_vel": ("dynus_local_max_vel", float),
-    "dynus_replan_period": ("dynus_replan_period", float),
-    "dynus_goal_facing_hold_m": ("dynus_goal_facing_hold_m", float),
-    "dynus_path_facing_max_rate_deg": ("dynus_path_facing_max_rate_deg", float),
+    "scvx_local_max_vel": ("scvx_local_max_vel", float),
+    "scvx_replan_period": ("scvx_replan_period", float),
+    "scvx_goal_facing_hold_m": ("scvx_goal_facing_hold_m", float),
+    "scvx_path_facing_max_rate_deg": ("scvx_path_facing_max_rate_deg", float),
     "dial_mpc_local_max_vel": ("dial_mpc_local_max_vel", float),
     "dial_mpc_control_dt": ("dial_mpc_control_dt", float),
     "dial_mpc_horizon": ("dial_mpc_horizon", int),
@@ -390,13 +360,6 @@ _GOAL_EXECUTE_PARAMS = {
     "dial_mpc_goal_facing_hold_m": ("dial_mpc_goal_facing_hold_m", float),
     "dial_mpc_path_facing_max_rate_deg": ("dial_mpc_path_facing_max_rate_deg", float),
     "dial_mpc_stale_timeout": ("dial_mpc_stale_timeout", float),
-    "mppi_local_max_vel": ("mppi_local_max_vel", float),
-    "mppi_control_dt": ("mppi_control_dt", float),
-    "mppi_horizon": ("mppi_horizon", int),
-    "mppi_n_sample": ("mppi_n_sample", int),
-    "mppi_goal_facing_hold_m": ("mppi_goal_facing_hold_m", float),
-    "mppi_path_facing_max_rate_deg": ("mppi_path_facing_max_rate_deg", float),
-    "mppi_stale_timeout": ("mppi_stale_timeout", float),
     "ipc_local_max_vel": ("ipc_local_max_vel", float),
     "ipc_control_dt": ("ipc_control_dt", float),
     "ipc_horizon": ("ipc_horizon", int),
@@ -422,6 +385,32 @@ RELATIVE_GOAL_OVERRIDES = {
 DYNAMIC_TYPING_PARAMS = frozenset({
     "guidance.look_at_target_position",
 })
+
+
+def validate_sfc_backend(name, value):
+    """Validate an ``sfc_backend`` ROS 2 parameter value.
+
+    Accepts strings in :data:`SFC_BACKENDS` (``{"box", "emvp", "firi"}``),
+    normalized to stripped lowercase. Raises ``ValueError`` otherwise.
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            "%s must be one of %s (got %r)" % (name, sorted(SFC_BACKENDS), value)
+        )
+    normalized = value.strip().lower()
+    if normalized not in SFC_BACKENDS:
+        raise ValueError(
+            "%s must be one of %s (got %r)" % (name, sorted(SFC_BACKENDS), value)
+        )
+    return normalized
+
+
+def goal_sfc_backends(node):
+    """Read and validate the latched per-planner ``sfc_backend`` parameters."""
+    return {
+        key: validate_sfc_backend(param_name, node.get_parameter(param_name).value)
+        for param_name, key in SFC_BACKEND_PARAM_KEYS.items()
+    }
 
 
 def validate_look_at_target_position(value):

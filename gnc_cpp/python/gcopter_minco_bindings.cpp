@@ -32,7 +32,12 @@ void registerGcopterMinco(py::module_ &m)
          double influence_m,
          int max_planes,
          double plane_spacing_m,
-         const std::string& inside_policy) -> py::tuple {
+         const std::string& inside_policy,
+         const std::string& sfc_backend,
+         double voxel_half_res_m,
+         int sfc_iterations,
+         std::optional<ArrayIn> world_lo,
+         std::optional<ArrayIn> world_hi) -> py::tuple {
         const Eigen::MatrixXd waypoints_eig =
             toEigenMatrix<Eigen::MatrixXd>(waypoints, "waypoints", -1, 3);
         if (waypoints_eig.rows() < 2)
@@ -53,6 +58,19 @@ void registerGcopterMinco(py::module_ &m)
         cfg.influence_m = influence_m;
         cfg.max_planes = max_planes;
         cfg.plane_spacing_m = plane_spacing_m;
+        cfg.sfc_backend = gcom::parseSfcBackend(sfc_backend);
+        cfg.voxel_half_res_m = voxel_half_res_m;
+        cfg.sfc_iterations = sfc_iterations;
+        if (world_lo.has_value() != world_hi.has_value())
+        {
+          throw std::invalid_argument("world_lo and world_hi must be provided together");
+        }
+        if (world_lo.has_value())
+        {
+          cfg.use_world_bounds = true;
+          cfg.world_lo = toEigenVector3d(*world_lo, "world_lo");
+          cfg.world_hi = toEigenVector3d(*world_hi, "world_hi");
+        }
         if (inside_policy == "strict")
           cfg.inside_policy = gcom::InsidePointPolicy::StrictFail;
         else if (inside_policy == "relax_keep")
@@ -85,7 +103,12 @@ void registerGcopterMinco(py::module_ &m)
       py::arg("influence_m") = 0.9,
       py::arg("max_planes") = 32,
       py::arg("plane_spacing_m") = 0.15,
-      py::arg("inside_policy") = "relax_skip");
+      py::arg("inside_policy") = "relax_skip",
+      py::arg("sfc_backend") = "box",
+      py::arg("voxel_half_res_m") = 0.025,
+      py::arg("sfc_iterations") = 0,
+      py::arg("world_lo") = std::nullopt,
+      py::arg("world_hi") = std::nullopt);
 
   namespace gcm = sobits_intball2_gnc::guidance::gcopter_minco;
   m.def(
@@ -118,7 +141,9 @@ void registerGcopterMinco(py::module_ &m)
          std::optional<ArrayIn> warm_start_x,
          bool use_6dof_wrench,
          double mass,
-         double inertia) -> py::tuple {
+         double inertia,
+         bool use_barycentric,
+         const std::string& sfc_backend) -> py::tuple {
         const Eigen::Matrix3d head_pva_eig =
             toEigenMatrix<Eigen::Matrix3d>(head_pva, "head_pva", 3, 3);
         const Eigen::Matrix3d tail_pva_eig =
@@ -179,6 +204,8 @@ void registerGcopterMinco(py::module_ &m)
         cfg.use_6dof_wrench = use_6dof_wrench;
         cfg.mass = mass;
         cfg.inertia = inertia;
+        cfg.use_barycentric = use_barycentric;
+        cfg.sfc_backend = gcom::parseSfcBackend(sfc_backend);
 
         gcm::GcopterMincoResult res;
         {
@@ -220,5 +247,7 @@ void registerGcopterMinco(py::module_ &m)
       py::arg("warm_start_x") = std::nullopt,
       py::arg("use_6dof_wrench") = false,
       py::arg("mass") = 3.216,
-      py::arg("inertia") = 0.0136);
+      py::arg("inertia") = 0.0136,
+      py::arg("use_barycentric") = true,
+      py::arg("sfc_backend") = "box");
 }

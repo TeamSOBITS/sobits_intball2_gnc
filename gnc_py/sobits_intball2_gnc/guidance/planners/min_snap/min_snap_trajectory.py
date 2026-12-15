@@ -42,7 +42,7 @@ class MinSnapTrajectory:
 
     Satisfies the duck-typed interface ``StaticTrajectoryTracker`` needs
     (``sample(t) -> (p, v, a, q)``, ``sample_body_angular(t)`` and
-    ``global_total_duration``), same as ``ToppraTrajectory``/``MincoTrajectory``.
+    ``global_total_duration``), same as ``MincoTrajectory``.
 
     Args:
         position_waypoints: ``(n, 3)`` reference-frame positions, ``n >= 2``.

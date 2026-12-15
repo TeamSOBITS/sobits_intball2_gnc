@@ -142,22 +142,16 @@ else()
 endif()
 
 if(GNC_HAS_OSQP)
-  message(STATUS "OSQP found: enabling scp_gusto, ct_scvx, ipc_mpc, corridor_qp, astrobee_qp, and dynus C++ bindings (${GNC_OSQP_TARGET})")
+  message(STATUS "OSQP found: enabling scp_gusto, scvx, and ipc_mpc C++ bindings (${GNC_OSQP_TARGET})")
   list(APPEND GNC_CPP_CORE_SOURCES
     src/guidance/scp_gusto/scp_gusto_solver.cpp
-    src/guidance/ct_scvx/ct_scvx_solver.cpp
+    src/guidance/scvx/scvx_solver.cpp
     src/guidance/ipc_mpc/ipc_mpc_solver.cpp
-    src/guidance/corridor_qp/corridor_qp_solver.cpp
-    src/guidance/astrobee_qp/astrobee_qp_solver.cpp
-    src/guidance/dynus/dynus_solver.cpp
   )
   list(APPEND GNC_PYBIND_SOURCES
     python/scp_gusto_bindings.cpp
-    python/ct_scvx_bindings.cpp
+    python/scvx_bindings.cpp
     python/ipc_mpc_bindings.cpp
-    python/corridor_qp_bindings.cpp
-    python/astrobee_qp_bindings.cpp
-    python/dynus_bindings.cpp
   )
 elseif(NOT GNC_ENABLE_OSQP STREQUAL "OFF")
   if(GNC_ENABLE_OSQP STREQUAL "ON")
@@ -238,15 +232,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_jaxa_controller gnc_cpp_core)
   ament_add_gtest(test_dial_mpc test/test_dial_mpc.cpp)
   target_link_libraries(test_dial_mpc gnc_cpp_core)
+  ament_add_gtest(test_corridor_builder test/test_corridor_builder.cpp)
+  target_link_libraries(test_corridor_builder gnc_cpp_core)
   if(GNC_HAS_OSQP)
     ament_add_gtest(test_ipc_mpc test/test_ipc_mpc.cpp)
     target_link_libraries(test_ipc_mpc gnc_cpp_core)
-    ament_add_gtest(test_corridor_qp test/test_corridor_qp.cpp)
-    target_link_libraries(test_corridor_qp gnc_cpp_core)
-    ament_add_gtest(test_astrobee_qp test/test_astrobee_qp.cpp)
-    target_link_libraries(test_astrobee_qp gnc_cpp_core)
-    ament_add_gtest(test_dynus test/test_dynus.cpp)
-    target_link_libraries(test_dynus gnc_cpp_core)
   endif()
 endif()
 

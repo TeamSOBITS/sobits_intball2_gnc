@@ -26,6 +26,7 @@ import math
 from typing import List, Optional
 
 DEFAULT_DIRECT_FORCE_TIMEOUT = 0.15
+DEFAULT_DIRECT_FORCE_REENTRY_DWELL_S = 0.08
 DEFAULT_STAMP_TOLERANCE = 0.05
 DEFAULT_MAX_FORCE_NORM = 0.25
 _TIME_EPS = 1e-12
@@ -99,14 +100,26 @@ class ControlModeManager:
         direct_force_timeout: float = DEFAULT_DIRECT_FORCE_TIMEOUT,
         stamp_tolerance: float = DEFAULT_STAMP_TOLERANCE,
         max_force_norm: float = DEFAULT_MAX_FORCE_NORM,
+        direct_force_reentry_dwell_s: float = DEFAULT_DIRECT_FORCE_REENTRY_DWELL_S,
+        direct_force_reentry_timeout: Optional[float] = None,
     ) -> None:
         self._direct_force_timeout = float(direct_force_timeout)
+        self._direct_force_reentry_dwell_s = max(0.0, float(direct_force_reentry_dwell_s))
+        if direct_force_reentry_timeout is None:
+            self._direct_force_reentry_timeout = min(
+                self._direct_force_timeout, max(0.05, self._direct_force_timeout * 0.67)
+            )
+        else:
+            self._direct_force_reentry_timeout = min(
+                self._direct_force_timeout, max(0.0, float(direct_force_reentry_timeout))
+            )
         self._stamp_tolerance = float(stamp_tolerance)
         self._stamp_tolerance_ns = int(round(self._stamp_tolerance * _NS_PER_SEC))
         self._max_force_norm = float(max_force_norm)
         self._mode = ControlMode.HOLD
         # Tuple of (force_list, received_t, stamp_ns) for the last valid direct_force sample.
         self._last_valid_df = None
+        self._df_reentry_since: Optional[float] = None
 
     @property
     def mode(self) -> ControlMode:
@@ -119,6 +132,7 @@ class ControlModeManager:
     def reset(self) -> None:
         """Clear latched direct-force state and return to ``HOLD``."""
         self._last_valid_df = None
+        self._df_reentry_since = None
         self._mode = ControlMode.HOLD
 
     def evaluate(
@@ -193,8 +207,30 @@ class ControlModeManager:
             else:
                 df_reason = "direct_force_timeout"
 
+        # Hysteresis band for TRAJECTORY -> DIRECT_FORCE re-entry to prevent mode thrashing.
+        if prev_mode == ControlMode.TRAJECTORY:
+            if df_live:
+                df_age = float(t) - self._last_valid_df[1]
+                if df_age > self._direct_force_reentry_timeout + _TIME_EPS:
+                    df_live = False
+                    df_force = None
+                    df_reason = "direct_force_reentry_hysteresis"
+                    self._df_reentry_since = None
+                elif self._direct_force_reentry_dwell_s > 0.0:
+                    if self._df_reentry_since is None or float(t) < self._df_reentry_since:
+                        self._df_reentry_since = float(t)
+                    if (float(t) - self._df_reentry_since) + _TIME_EPS < self._direct_force_reentry_dwell_s:
+                        df_live = False
+                        df_force = None
+                        df_reason = "direct_force_reentry_dwell"
+            else:
+                self._df_reentry_since = None
+        else:
+            self._df_reentry_since = None
+
         # Priority 3: DIRECT_FORCE
         if df_live:
+            self._df_reentry_since = None
             self._mode = ControlMode.DIRECT_FORCE
             return ModeDecision(
                 mode=self._mode,

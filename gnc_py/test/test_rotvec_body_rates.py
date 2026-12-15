@@ -11,12 +11,8 @@ from sobits_intball2_gnc.control.utils.quat_math import (
     right_jacobian,
     rotvec_rates_to_body_rates,
 )
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.guidance.trajectory_tracking.static_trajectory_tracker import (
     StaticTrajectoryTracker,
-)
-from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
-    wrench_envelope_halfspaces,
 )
 from sobits_intball2_gnc.guidance.utils.attitude_reference import IDENTITY_QUAT
 
@@ -86,49 +82,29 @@ def _errors_vs_sampled_quat(traj):
     return np.array(omega_err), np.array(omega_dot_err), omega_peak, omega_dot_peak
 
 
-def _toppra_turning():
-    pytest.importorskip("toppra")
-    from sobits_intball2_gnc.guidance.planners.toppra.toppra_trajectory import (
-        ToppraTrajectory,
-    )
-    alloc = ThrustAllocator()
-    return ToppraTrajectory(
-        TURNING_ROUTE, IDENTITY_QUAT.copy(),
-        max_vel=0.5, mass=3.216, inertia=0.0136,
-        wrench_envelope=wrench_envelope_halfspaces(alloc.A, alloc.fj_max),
-        max_angular_rate=np.radians(90.0), forward_axis=(1.0, 0.0, 0.0),
-        face_travel=True,
-    )
-
-
-def test_toppra_sample_body_angular_matches_sampled_quaternion():
-    traj = _toppra_turning()
-    omega_err, omega_dot_err, omega_peak, omega_dot_peak = _errors_vs_sampled_quat(traj)
-    assert omega_err.max() < 1e-3 * omega_peak
-    # ParametrizeConstAccel makes r_ddot piecewise constant: the finite
-    # difference straddling a knot is off there, so compare the median.
-    assert np.median(omega_dot_err) < 1e-2 * omega_dot_peak
-
-
-def test_minco_sample_body_angular_matches_sampled_quaternion():
+def _minco_turning():
     pytest.importorskip("sobits_intball2_gnc_cpp")
     from sobits_intball2_gnc.guidance.planners.minco.minco_trajectory import MincoTrajectory
 
-    traj = MincoTrajectory(TURNING_ROUTE, IDENTITY_QUAT.copy())
+    return MincoTrajectory(TURNING_ROUTE, IDENTITY_QUAT.copy())
+
+
+def test_minco_sample_body_angular_matches_sampled_quaternion():
+    traj = _minco_turning()
     omega_err, omega_dot_err, omega_peak, omega_dot_peak = _errors_vs_sampled_quat(traj)
     assert omega_err.max() < 1e-3 * omega_peak
     assert omega_dot_err.max() < 1e-2 * omega_dot_peak
 
 
 def test_sample_body_angular_is_zero_once_q_is_held_at_the_end():
-    traj = _toppra_turning()
+    traj = _minco_turning()
     for t in (traj.global_total_duration, traj.global_total_duration + 5.0):
         omega, omega_dot = traj.sample_body_angular(t)
         assert np.all(omega == 0.0) and np.all(omega_dot == 0.0)
 
 
 def test_static_tracker_exposes_rates_of_its_last_sample():
-    traj = _toppra_turning()
+    traj = _minco_turning()
     tracker = StaticTrajectoryTracker(traj)
     t = 0.5 * traj.global_total_duration
     tracker.sample(t)
