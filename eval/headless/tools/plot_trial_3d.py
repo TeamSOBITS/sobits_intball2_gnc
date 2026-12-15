@@ -1624,12 +1624,14 @@ def plot_trial(
         n_frames = min(max(2, int(max_frames)), len(t))
         indices = np.linspace(0, len(t) - 1, n_frames, dtype=int)
         frames: list[Image.Image] = []
+        quantize = getattr(Image, "Quantize", Image)
+        dither = getattr(Image, "Dither", Image)
         for idx in indices:
             rgb = _update_frame(int(idx))
             pal = rgb.quantize(
                 colors=128,
-                method=Image.Quantize.MEDIANCUT,
-                dither=Image.Dither.NONE,
+                method=quantize.MEDIANCUT,
+                dither=dither.NONE,
             )
             frames.append(pal)
         if fps is not None and int(fps) > 0:
