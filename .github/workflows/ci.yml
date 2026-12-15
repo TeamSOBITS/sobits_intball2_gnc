@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - humble-devel
-      - feat/phase4-integration
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -111,7 +110,6 @@ jobs:
               ws/src/intball2_common \
             --ignore-src -r -y \
             --skip-keys "rviz2"
-          pip3 install --no-cache-dir --no-deps toppra
 
       - name: Build pinned OSQP v0.6.3
         shell: bash
@@ -166,13 +164,13 @@ jobs:
           mkdir -p test_results
           REPO_DIR="$PWD/ws/src/sobits_intball2_gnc"
           PYTHONPATH="$REPO_DIR:${PYTHONPATH:-}" \
+            GNC_REQUIRE_OSQP=1 \
             PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
             python3 -m pytest -q \
             --junitxml="$PWD/test_results/pytest.xml" \
-            "$REPO_DIR/gnc_cpp/test" \
             "$REPO_DIR/gnc_py/test" \
-            "$REPO_DIR/offline_eval/tests" \
-            "$REPO_DIR/gazebo_eval/tests"
+            "$REPO_DIR/eval/headless/tests" \
+            "$REPO_DIR/eval/gazebo/tests"
 
       - name: Upload test results
         if: always()

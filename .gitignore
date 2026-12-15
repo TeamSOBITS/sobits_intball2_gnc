@@ -62,6 +62,7 @@ qtcreator-*
 
 # Colcon custom files
 COLCON_IGNORE
+!eval/COLCON_IGNORE
 AMENT_IGNORE
 
 # End of https://www.toptal.com/developers/gitignore/api/linux,ros2,cmake
@@ -92,4 +93,4 @@ CLAUDE.md
 !/docs/minco_obstacle_avoidance.gif
 
 # Gazebo batch trial runner outputs
-gazebo_eval/results/
+eval/gazebo/results/
