@@ -1,0 +1,160 @@
+# Unified obstacle pattern SSOT shared by eval/headless/ and eval/gazebo/.
+#
+# Supported obstacle types:
+#   - type: mesh
+#       slot: <optional identifier>
+#       mesh: <filename>.dae
+#       position: [x, y, z]         # ISS frame (iss_body) [m]
+#       rotation_rpy: [r, p, y]     # extrinsic XYZ Euler [rad]
+#   - type: box
+#       slot: <optional identifier>
+#       size: [sx, sy, sz]          # full box dimensions [m]
+#       position: [x, y, z]         # ISS frame (iss_body) [m]
+#       rotation_rpy: [r, p, y]     # extrinsic XYZ Euler [rad]
+#       mass: 1.0                   # optional [kg] (used in Gazebo physics SDF)
+#   - type: object                  # portable object from intball2_programs models/<model>.sdf
+#       slot: <optional identifier>
+#       model: laptop               # template name in intball2_programs/models/
+#       size: [sx, sy, sz]          # bounding box [m] (clearance checks, optional collision)
+#       position: [x, y, z]         # ISS frame (iss_body) [m]
+#       collision: false            # optional; true adds a box collision block
+
+patterns:
+  none: []
+
+  # Canonical score_manager (rules.yaml) coordinates
+  a:
+    - slot: human_pos_1
+      type: mesh
+      mesh: float2_orange.dae
+      position: [10.8, -6.0, 4.8]
+      rotation_rpy: [0.0, 0.0, 1.57]
+
+  # look_at targets: each publishes its own TF frame (add people to the list to combine).
+  #   look_marker: a small box publishing the TF frame `look_target`
+  #   laptop:      the competition laptop (intball2_programs template, no collision),
+  #                publishing `laptop`
+  look_marker:
+    - slot: look_target
+      type: box
+      size: [0.10, 0.10, 0.10]
+      position: [11.5, -4.5, 5.5]
+      publish_tf: true
+      tf_frame: look_target
+
+  laptop:
+    - slot: laptop
+      type: object
+      model: laptop
+      size: [0.35, 0.25, 0.03]
+      position: [11.5, -4.5, 5.5]
+      publish_tf: true
+      tf_frame: laptop
+
+  b:
+    - slot: human_pos_1
+      type: mesh
+      mesh: float2_blue.dae
+      position: [10.8, -6.0, 4.8]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_pos_2
+      type: mesh
+      mesh: float2_green.dae
+      position: [11.6, -7.0, 5.2]
+      rotation_rpy: [0.0, 0.0, 1.57]
+
+  c:
+    - slot: human_pos_1
+      type: mesh
+      mesh: float_purple.dae
+      position: [10.8, -6.0, 4.8]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_pos_2
+      type: mesh
+      mesh: float2_orange.dae
+      position: [11.6, -7.0, 5.2]
+      rotation_rpy: [0.0, 0.0, 1.57]
+
+  # Former eval/headless 1/2/3-human slalom placements
+  slalom_1:
+    - slot: human_a1
+      type: mesh
+      mesh: float_blue.dae
+      position: [10.95, -5.65, 4.95]
+      rotation_rpy: [0.0, 0.0, 1.57]
+
+  slalom_2:
+    - slot: human_b1
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.70, -4.90, 4.93]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_b2
+      type: mesh
+      mesh: float_purple.dae
+      position: [11.15, -6.45, 4.93]
+      rotation_rpy: [0.0, 0.0, 1.57]
+
+  slalom_3:
+    - slot: human_c1
+      type: mesh
+      mesh: float2_blue.dae
+      position: [11.00, -4.35, 4.90]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_c2
+      type: mesh
+      mesh: float2_green.dae
+      position: [10.72, -5.95, 4.95]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_c3
+      type: mesh
+      mesh: float2_orange.dae
+      position: [11.15, -7.10, 4.95]
+      rotation_rpy: [0.0, 0.0, 1.57]
+
+  # Holdout 2-3 human placements
+  h1:
+    - slot: human_h1_1
+      type: mesh
+      mesh: float2_purple.dae
+      position: [10.85, -5.20, 4.95]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_h1_2
+      type: mesh
+      mesh: float_blue.dae
+      position: [11.10, -6.70, 4.90]
+      rotation_rpy: [0.0, 0.0, 1.57]
+
+  h2:
+    - slot: human_h2_1
+      type: mesh
+      mesh: float_orange.dae
+      position: [11.12, -4.55, 4.95]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_h2_2
+      type: mesh
+      mesh: float2_green.dae
+      position: [10.72, -5.70, 4.90]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_h2_3
+      type: mesh
+      mesh: float_purple.dae
+      position: [11.05, -7.25, 4.93]
+      rotation_rpy: [0.0, 0.0, 1.57]
+
+  h3:
+    - slot: human_h3_1
+      type: mesh
+      mesh: float2_blue.dae
+      position: [10.72, -4.30, 4.92]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_h3_2
+      type: mesh
+      mesh: float2_orange.dae
+      position: [11.15, -5.45, 4.95]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_h3_3
+      type: mesh
+      mesh: float2_purple.dae
+      position: [10.72, -7.08, 4.90]
+      rotation_rpy: [0.0, 0.0, 1.57]
