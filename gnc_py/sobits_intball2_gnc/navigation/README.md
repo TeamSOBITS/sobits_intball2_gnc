@@ -11,22 +11,24 @@ navigation/
 
 ## 地点登録方法
 
-1. YAML に登録された地点を TF としてパブリッシュする
+1. YAML に登録された地点を TF としてパブリッシュします．
    ```sh
    ros2 run sobits_intball2_gnc location_broadcaster
    ```
    - `maps/iss_location.yaml` の地点を `iss_body` 座標系の TF フレームとして 10Hz で配信します．
    - YAML ファイルの変更をリアルタイムで検知し，再起動なしに反映します．
 
-2. ロケーション登録 GUI を起動する
+2. ロケーション登録 GUI を起動します．
    ```sh
    ros2 run sobits_intball2_gnc location_setting
    ```
-   - Zenity のファイル選択ダイアログが開きます（デフォルト: [maps/iss_location.yaml](../../maps/iss_location.yaml)）．
+   - Zenity のファイル選択ダイアログが開きます（デフォルト：[maps/iss_location.yaml](../../maps/iss_location.yaml)）．
    - シミュレータ内でロボットを登録したい地点・姿勢に移動させ，GUI で地点名を入力して **SNAP CURRENT POS** を押すと登録されます．
    - 登録済みの地点の削除・リネームも GUI から行えます．
 
 ## 地図配信方法
+
+`octomap_marker_publisher` を単体起動して OctoMap を RViz へ配信します（`gnc_bringup.launch.py` では既定 OFF です．起動する場合は `use_octomap_marker:=true` を指定します）．
 
 ```sh
 ros2 run sobits_intball2_gnc octomap_marker_publisher
@@ -35,9 +37,8 @@ ros2 run sobits_intball2_gnc octomap_marker_publisher
 - [maps/jem_octomap.bt](../../maps/jem_octomap.bt)（JEM を切り出した OctoMap）を，占有ボクセルの cube list Marker として `octomap_marker` に 1 回だけ配信します．
 - QoS は `RELIABLE` + `TRANSIENT_LOCAL` のため，後から起動した RViz でも受信できます．
 - `iss_body` 座標系に `frame_locked` で置くので，ISS が動いても RViz 上で追従します．
-- パラメータ: `map_file`（別の `.bt` を指定），`frame_id`（既定 `iss_body`）．
+- パラメータ：`map_file`（別の `.bt` を指定），`frame_id`（既定 `iss_body`）．
 - RViz で見るためだけのノードで，障害物判定などの計画側は別に地図を読み込みます．
-- `gnc_bringup.launch.py` が自動で起動します．
 
 ## 既知の制約（実機化に向けて）
 

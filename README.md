@@ -44,7 +44,7 @@
 <!-- レポジトリの概要 -->
 ## 概要
 
-Int-Ball2 シミュレータでロボットを自律移動させたり，キーボードや Joy-Con で操作（テレオペ）したりするための ROS 2 Humble 対応パッケージです．
+Int-Ball2 シミュレータでロボットを自律移動させたり，キーボードや Joy-Con で操作（テレオペ）したりするための ROS 2 Humble 対応パッケージです．本パッケージでは，`replan_space_gcopter`（*Space-GCOPTER*）拡張プリセット（ESDF 壁面ゲート・クリアランス考慮探索・10 Hz SafetyGatekeeper＋`pi_stop`/`pi_backoff` 補助軌道），WLS-QP 最適推力配分＋8 ファン duty 直接出力，任意有効化（既定 OFF）の制御拡張（SO(3) 姿勢制御・遅延補償），およびマルチ深度入力（`virtual` / `stereo` / `da3` / `da3_stereo` / `stereo_da3`）を提供しています．なお `replan_space_gcopter`（*Space-GCOPTER*）は JAXA Int-Ball2 向けに独自開発した *GCOPTER* ベースの拡張であり，ZJU FAST Lab の公式リリースではありません．
 
 <p align="center">
   <img src="docs/minco_obstacle_avoidance.gif" alt="MINCOによる宇宙飛行士の回避（2倍速）" width="640">
@@ -88,9 +88,13 @@ Int-Ball2 シミュレータでロボットを自律移動させたり，キー�
    ```sh
    cd sobits_intball2_gnc/
    ```
-4. 依存パッケージをインストールします．
+4. 依存パッケージをインストールします（`rosdep install` と GCOPTER ヘッダ取得を実行）．
    ```sh
    bash install.sh
+   ```
+   評価ツール用の Python 依存（`eval/requirements.txt`）も導入する場合は `--eval` を付けて実行します（または `pip install -r eval/requirements.txt`）．
+   ```sh
+   bash install.sh --eval
    ```
 5. ワークスペースのルートへ移動します．
    ```sh
@@ -117,7 +121,7 @@ Int-Ball2 シミュレータでロボットを自律移動させたり，キー�
 Joy-Con で操作する場合は，Joy-Con をつなぐ PC（コンテナを使う場合はホスト）で次の準備を 1 回だけ行います．Joy-Con は L と R を 1 本ずつ使います．
 
 1. L と R の Joy-Con を Bluetooth でペアリングします．
-2. udev の規則を置きます．規則がないと，Joy-Con のデバイス（`/dev/input/eventN`）は root と `input` グループしか読めません．
+2. udev の規則を置きます（規則がないと `/dev/input/eventN` は root と `input` グループしか読めません）．
    ```sh
    echo 'SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="057e", ATTRS{id/product}=="2006|2007", MODE="0666"' | sudo tee /etc/udev/rules.d/99-joycon.rules
    ```
@@ -125,7 +129,7 @@ Joy-Con で操作する場合は，Joy-Con をつなぐ PC（コンテナを使�
    ```sh
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
-3. Joy-Con をつなぎ直してから，4 つの入力デバイス（Joy-Con (L)・Joy-Con (L) (IMU)・Joy-Con (R)・Joy-Con (R) (IMU)）が認識されたことを確認します．
+3. Joy-Con をつなぎ直してから，4 つの入力デバイス（L・L IMU・R・R IMU）が認識されたことを確認します．
    ```sh
    grep -H Joy-Con /sys/class/input/event*/device/name
    ```
@@ -133,7 +137,7 @@ Joy-Con で操作する場合は，Joy-Con をつなぐ PC（コンテナを使�
    ```sh
    ls -l /dev/input/eventN
    ```
-4. コンテナの中で使う場合は，Joy-Con をつないだあとでコンテナを起動します．コンテナからは起動時にあったデバイスしか見えないためです．Joy-Con をつなぎ直してデバイスの番号が変わったときも，コンテナを再起動してください．
+4. コンテナの中で使う場合は，Joy-Con をつないだあとでコンテナを起動します（デバイス番号が変わったときはコンテナを再起動してください）．
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
@@ -165,18 +169,23 @@ Joy-Con で操作する場合は，Joy-Con をつなぐ PC（コンテナを使�
 
 通常は `guidance.motion_profile`（`fast` / `avoidance` / `custom`）で移動方式を選びます（既定は `fast` = `static_minco`）．
 
-- 高速移動（`static_minco`・姿勢固定・到着時姿勢合わせなし）に切り替える場合：
-  ```sh
-  ros2 param set /guidance_node guidance.motion_profile fast
-  ```
-- 障害物回避（`replan_minco`・進行方向向き・A\* 経路・障害物回避）に切り替える場合：
-  ```sh
-  ros2 param set /guidance_node guidance.motion_profile avoidance
-  ```
-- 個別手法や詳細パラメータ（`guidance.trajectory_tracking_mode` や `look_at` 等）を直接指定する場合：
-  ```sh
-  ros2 param set /guidance_node guidance.motion_profile custom
-  ```
+高速移動（`static_minco`・姿勢固定・到着時姿勢合わせなし）に切り替えます．
+
+```sh
+ros2 param set /guidance_node guidance.motion_profile fast
+```
+
+障害物回避（`replan_minco`・進行方向向き・A\* 経路・障害物回避）に切り替えます．
+
+```sh
+ros2 param set /guidance_node guidance.motion_profile avoidance
+```
+
+個別手法や詳細パラメータ（`guidance.trajectory_tracking_mode` や `look_at` 等）を直接指定します．
+
+```sh
+ros2 param set /guidance_node guidance.motion_profile custom
+```
 
 `custom` で指定できる移動方式は次の通りです．
 
@@ -184,6 +193,7 @@ Joy-Con で操作する場合は，Joy-Con をつなぐ PC（コンテナを使�
 | --- | --- | --- | --- |
 | `static_minco` | 一括計画 | MINCO 最小制御努力軌道（既定） | 不要 |
 | `static_min_snap` | 一括計画 | Minimum-Snap 多項式軌道 | 不要 |
+| `replan_space_gcopter` | 局所再計画 | v2.0 拡張プリセット（`replan_gcopter` 基盤＋壁面ゲート・TTL・クリアランス考慮探索・10 Hz SafetyGatekeeper，[replan_space_gcopter_override.yaml](gnc_py/config/replan_space_gcopter_override.yaml)） | 不要 |
 | `replan_minco` | 局所再計画 | 1 Hz 非同期 MINCO＋rebound 障害物回避 | 不要 |
 | `replan_rrt_star` | 局所再計画 | OMPL RRT\* 局所経路計画（`look_at` 対応） | `ompl_rrt.sh` |
 | `replan_gcopter` | 局所再計画 | 安全飛行回廊（SFC）＋6-DoF MINCO（既定 `gcopter_sfc_backend: box`） | 不要 |
@@ -199,13 +209,19 @@ ros2 param set /guidance_node guidance.gcopter_sfc_backend firi
 ```
 
 > [!TIP]
-> 各手法の前提条件や詳細パラメータは [guidance/README.md](gnc_py/sobits_intball2_gnc/guidance/README.md) を参照してください．シミュレータ用の仮想深度カメラ・障害物配置は [gnc_cpp/README.md](gnc_cpp/README.md#仮想カメラシム専用) を参照してください．
+> 各手法の前提条件・マルチ深度入力（`guidance.depth.extra_sources`）・詳細パラメータは [guidance/README.md](gnc_py/sobits_intball2_gnc/guidance/README.md)，WLS-QP 推力配分や既定 OFF の制御拡張（SO(3)・遅延補償）は [control/README.md](gnc_py/sobits_intball2_gnc/control/README.md)，仮想深度カメラ・障害物配置は [gnc_cpp/README.md](gnc_cpp/README.md#仮想カメラシム専用) を参照してください．
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
 ### RViz 可視化
 
-`gnc_bringup.launch.py` で開く [gnc.rviz](gnc_py/rviz/gnc.rviz) には，大域・局所軌道（`/gnc/trajectory_path_speed`・`/gnc/trajectory_path_speed_local`），直接並進力指令（`/gnc/direct_force_cmd`），安全飛行回廊（`/gnc/sfc_markers`），注視 FOV・視線（`/gnc/look_at_markers`），および画面左上の状態表示（`/gnc/guidance_method_label`: 制御モード・実効手法/プロファイル・姿勢モード・再計画の遅れ・推定速度 `est speed`・速度上限 `speed cap`）をまとめて配置しています．状態表示には `ros-humble-rviz-2d-overlay-plugins`（`install.sh` で導入）が必要で，未導入でも動作し，この表示だけが出ません．機体上の制御モード表示（`/gnc/control_status_marker`）は発行を続け，RViz では既定で無効にしています．各トピックの仕様は [guidance/README.md](gnc_py/sobits_intball2_gnc/guidance/README.md#topics-actions-services) および [control/README.md](gnc_py/sobits_intball2_gnc/control/README.md#io) を参照してください．
+`gnc_bringup.launch.py` で開く [gnc.rviz](gnc_py/rviz/gnc.rviz) には主要な計画・制御可視化トピックを配置しています．
+
+- **軌道・制御**: 大域・局所軌道（`/gnc/trajectory_path_speed`・`/gnc/trajectory_path_speed_local`），直接並進力指令（`/gnc/direct_force_cmd`），安全飛行回廊（`/gnc/sfc_markers`），注視 FOV・視線（`/gnc/look_at_markers`），SafetyGatekeeper 補助停止軌道（`/guidance/backup_trajectory`）
+- **画面左上の状態表示**: `/gnc/guidance_method_label`（制御モード・実効手法/プロファイル・姿勢モード・再計画遅延・推定速度・速度上限）．`ros-humble-rviz-2d-overlay-plugins`（`install.sh` で導入）が未導入でも他機能は動作します．
+- **機体上マーカー**: `/gnc/control_status_marker` は発行を継続し，RViz では既定で非表示にしています．
+
+各トピックの仕様は [guidance/README.md](gnc_py/sobits_intball2_gnc/guidance/README.md#topics-actions-services) および [control/README.md](gnc_py/sobits_intball2_gnc/control/README.md#io) を参照してください．
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
 
@@ -239,12 +255,14 @@ ros2 param set /guidance_node guidance.gcopter_sfc_backend firi
 
 テレオペで機体が壁に近づくときに壁に向かう速さを弱め，機体を壁の手前で止める機能です（CBF による速度指令の制限）．キーボードと Joy-Con のどちらで操作していても効きます．teleop ノード起動時は OFF です．
 
-- Panel 右上の「SHARED CTRL」ボタン，またはサービスで ON にします．
-  ```sh
-  ros2 service call /gnc/teleop/set_shared_control std_srvs/srv/SetBool "{data: true}"
-  ```
-- ON の間は，Panel の「TRANSLATION」の右に壁までの距離と速度を弱めた割合が表示されます（例：`SHARED CTRL ON · wall 0.42 m · assist 40%`）．Joy-Con で操作しているときは，弱めた割合に応じて R の Joy-Con が振動します．
-- 弱めるのは並進のうち壁に向かう成分だけです．壁に沿う動き，壁から離れる動き，回転は変わりません．
+Panel 右上の「SHARED CTRL」ボタン，またはサービスで ON にします．
+
+```sh
+ros2 service call /gnc/teleop/set_shared_control std_srvs/srv/SetBool "{data: true}"
+```
+
+- ON の間は，Panel の「TRANSLATION」の右に壁までの距離と速度を弱めた割合が表示されます（例：`SHARED CTRL ON · wall 0.42 m · assist 40%`）．Joy-Con 操作時は弱めた割合に応じて R の Joy-Con が振動します．
+- 弱めるのは並進のうち壁に向かう成分のみで，壁に沿う動き・壁から離れる動き・回転は変わりません．
 - 壁までの距離の表（ESDF，`gnc_py/maps/jem_esdf.*`）を読み込めないときは ON にできず，Panel に `SHARED CTRL: NO MAP` と表示されます．
 
 仕組み・設定・地図の作り直しは [teleop/README.md](teleop/README.md#shared-control) を参照してください．
@@ -255,15 +273,15 @@ ros2 param set /guidance_node guidance.gcopter_sfc_backend firi
 
 | モジュール / パッケージ | 役割・詳細 |
 | --- | --- |
-| **[Guidance](gnc_py/sobits_intball2_gnc/guidance/README.md)** | 経路・目標軌道・直接並進力指令の生成と追従（一括計画・1 Hz 局所再計画・10 Hz 直接並進力 MPC） |
+| **[Guidance](gnc_py/sobits_intball2_gnc/guidance/README.md)** | 経路・目標軌道・直接並進力指令の生成と追従（一括計画・1 Hz 局所再計画・10 Hz 直接並進力 MPC・SafetyGatekeeper・マルチ深度入力） |
 | **[Navigation](gnc_py/sobits_intball2_gnc/navigation/README.md)** | 移動先地点の TF と地図を配信（自己位置はシミュレータの TF を使用） |
-| **[Control](gnc_py/sobits_intball2_gnc/control/README.md)** | 位置・姿勢保持および目標軌道・直接並進力指令の追従（`jaxa_control_node`） |
-| **[C++実装・仮想カメラ](gnc_cpp/README.md)** | 軌道生成・直接並進力 MPC（MINCO / GCOPTER / GuSTO / FOH-SCvx / DIAL-MPC / IPC-MPC）・切替式 SFC 生成器（`box` / `emvp` / `firi`）・占有格子地図・RRT\*・JAXA 制御器移植・シム用仮想深度カメラノード |
+| **[Control](gnc_py/sobits_intball2_gnc/control/README.md)** | 位置・姿勢保持および目標軌道・直接並進力指令の追従（`jaxa_control_node`，WLS-QP 推力配分・SO(3) 姿勢制御・遅延補償） |
+| **[C++実装・仮想カメラ](gnc_cpp/README.md)** | 軌道生成・直接並進力 MPC・切替式 SFC 生成器・補助停止軌道・静的 ESDF ビュー・占有格子地図（単調 TTL・マルチ深度）・RRT\*・JAXA 制御器移植・仮想深度カメラ |
 | **[Teleop](teleop/README.md)** | キーボードおよび Joy-Con による相対移動テレオペ（RViz Panel 含む）と，壁に近づく速さを弱める Shared Control |
-| **[評価ハーネス一覧](eval/README.md)** | `eval/headless/`（純 Python 閉ループ評価）・`eval/gazebo/`（Gazebo バッチ自動試行・新配置チェッカー）（`COLCON_IGNORE` 付き） |
-| **[ヘッドレス評価](eval/headless/README.md)** | 純 Python の閉ループ評価ハーネス（全対応手法・計算遅延モデル・3D 可視化対応） |
-| **[Gazebo 自動試行評価](eval/gazebo/README.md)** | Gazebo 上でのバッチ自動試行・メトリクス集計・新配置チェッカー |
-| **[ESDF ツール](gnc_py/tools/README.md)** | `jem_octomap.bt` から壁までの距離の表（`gnc_py/maps/jem_esdf.*`，Shared Control が使用）を作るツール（ビルド・インストール対象外） |
+| **[評価ハーネス一覧](eval/README.md)** | `eval/headless/`（純 Python 閉ループ評価）・`eval/gazebo/`（Gazebo バッチ自動試行・横断監査・新配置チェッカー）（`COLCON_IGNORE` 付き） |
+| **[ヘッドレス評価](eval/headless/README.md)** | 純 Python の閉ループ評価ハーネス（全登録手法・SO(3) 制御アブレーション・計算遅延モデル・3D 可視化） |
+| **[Gazebo 自動試行評価](eval/gazebo/README.md)** | Gazebo 上での 14 手法バッチ自動試行・`events.jsonl` 記録・横断監査・新配置チェッカー |
+| **[ESDF ツール](gnc_py/sobits_intball2_gnc/guidance/README.md#static-esdf-tools)** | `jem_octomap.bt` から静的距離場（`gnc_py/maps/jem_esdf.*`，Shared Control・Guidance 壁面ゲートが使用）を作るツール（`gnc_py/tools/`，ビルド対象外） |
 | **[Gazebo 検証ツール](gnc_py/tools/gazebo/README.md)** | 追従解析・制動確認・障害物配置スクリプト |
 
 ```text
@@ -274,7 +292,12 @@ sobits_intball2_gnc/
 ├── eval/                # 評価ハーネス群（COLCON_IGNORE 付き・ビルド対象外: headless / gazebo）
 ├── install_scripts/     # 任意依存の追加導入スクリプト（ompl_rrt.sh / osqp.sh）
 ├── licenses/            # 第三者ライセンス全文・帰属表示（Apache-2.0.txt / GCOPTER-MIT.txt / THIRD_PARTY_NOTICES.md）
-└── docs/                # デモ GIF・スクリーンショット画像・課題メモ
+└── docs/                # 現役ドキュメント 5 本・デモ GIF・画像・archive/
+    ├── gnc_architecture_notes.md
+    ├── perception_depth_integration.md
+    ├── future_research.md
+    ├── gazebo_refactor_verification_runbook_20261219.md
+    └── archive/         # 完了済みの設計メモ・検証ログ
 ```
 
 <p align="right">(<a href="#readme-top">上に戻る</a>)</p>
@@ -306,7 +329,7 @@ sobits_intball2_gnc/
 ## 参考文献
 
 <details>
-  <summary>参考文献一覧（17件）</summary>
+  <summary>参考文献一覧（16件）</summary>
 
 - Seidel, Raimund. "Small-dimensional linear programming and convex hulls made easy." *Discrete & Computational Geometry*, vol. 6, no. 1, 1991, pp. 423–434. ([DOI:10.1007/BF02574699](https://doi.org/10.1007/BF02574699))
 - Mellinger, Daniel, and Vijay Kumar. "Minimum snap trajectory generation and control for quadrotors." *2011 IEEE International Conference on Robotics and Automation (ICRA)*, 2011, pp. 2520–2525. ([DOI:10.1109/ICRA.2011.5980409](https://doi.org/10.1109/ICRA.2011.5980409))

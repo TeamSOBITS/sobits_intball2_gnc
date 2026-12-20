@@ -1,7 +1,6 @@
 # tools/gazebo/
 
-シミュレータを動かして手で確認するスクリプト置き場です．pytest のテストではなく，`colcon test` では実行されません．
-`gnc_bringup.launch.py` で起動したシミュレータと control が必要で，リポジトリルートから `python3` で直接実行します．
+Gazebo シミュレータを動かして手動検証を行うスクリプト群です（pytest 対象外・`colcon test` 非実行）．`gnc_bringup.launch.py` でシミュレータと制御ノードを起動した状態で，リポジトリルートから `python3` で直接実行します．
 
 最初に `PYTHONPATH` へ `gnc_py` を追加します．
 
@@ -9,20 +8,23 @@
 export PYTHONPATH="$HOME/colcon_ws/src/sobits_intball2_gnc/gnc_py:$PYTHONPATH"
 ```
 
-各スクリプトの引数は `--help` で確認できます．
+各スクリプトの引数・詳細は `--help` で確認できます．
 
 ```sh
 python3 gnc_py/tools/gazebo/<script>.py --help
 ```
 
-各スクリプトの目的・引数・出力は，先頭の docstring と `--help` を参照してください．
+## スクリプト一覧
 
-## 目的別の入口
-
-- `move_to` の検証: `move_to_full_analysis.py`（追従誤差・ファンの飽和・指令と実現の wrench を 1 回で出力），`move_to_cancel_brake_test.py`，`move_to_with_disturbance.py`
-- 状態・自己位置の確認: `sim_status.py`（ノード・時計・トピック・自己位置・機体を誰が制御しているか．制御する主体がいなければ FATAL），`get_pose.py`
-- 障害物の配置: `spawn_obstacle.py`
-- ノードの停止: `stop_nodes.py`（`--list` で対象を確認。ノード名の完全一致だけを SIGINT で止め、自分自身と親は対象にしない。`--force` で SIGKILL）
+| スクリプト | 用途 |
+| --- | --- |
+| `move_to_full_analysis.py` | `move_to` 実行時の追従誤差・ファン飽和・指令/実現レンチを一括集計 |
+| `move_to_cancel_brake_test.py` | 移動中のキャンセル制動・静定を計測 |
+| `move_to_with_disturbance.py` | 外乱付与時の `move_to` 追従を確認 |
+| `sim_status.py` | ノード・時計・トピック・自己位置・制御主体を確認（制御主体不在時は FATAL） |
+| `get_pose.py` | 現在の自己位置・姿勢（`iss_body <- body`）を表示 |
+| `spawn_obstacle.py` | 仮想カメラ・Gazebo 用の箱・人物障害物を配置／一覧／削除 |
+| `stop_nodes.py` | 指定ノード名に完全一致するプロセスを SIGINT 停止（`--list` で事前確認，`--force` で SIGKILL，自プロセス・親は除外） |
 
 ## `move_to_full_analysis.py` の使い方
 
@@ -33,8 +35,7 @@ python3 gnc_py/tools/gazebo/move_to_full_analysis.py nav_entry \
   --set-mode static_minco --out-dir /tmp/trace --tag run1
 ```
 
-- `look_at` 評価は `--look-at-frame` を指定したときのみ有効になります．
-- カメラ軸の実測 TF は `main` が `cameraF_link`，`stereo` が `cameraL_link` を使用し，`<tag>_look_at.csv`・`metrics.json`・`tracked_trajectory.npz` を `--out-dir` へ出力します．
+- `look_at` 評価は `--look-at-frame` 指定時のみ有効になり，`<tag>_look_at.csv`・`metrics.json`・`tracked_trajectory.npz` を `--out-dir` へ出力します（実測 TF は `main` が `cameraF_link`，`stereo` が `cameraL_link`）．
 - カメラスナップショット（既定無効）を有効にすると，開始時・終了時，および移動距離 0.4 m または姿勢変化 20 deg ごとに生画像とメタデータ JSON を保存します．
 
 <details>
@@ -61,5 +62,5 @@ python3 gnc_py/tools/gazebo/move_to_full_analysis.py nav_entry \
 
 ## 守ること
 
-- 自己位置は `TfClient`（`sobits_intball2_gnc/common/ros/tf_client.py`）で取る．生の `tf2_ros.Buffer` を自前で作らない．
-- 機体を実際に動かすので，初めて回すときは短い `timeout` を付ける．
+- 自己位置は `TfClient`（`sobits_intball2_gnc/common/ros/tf_client.py`）で取得し，生の `tf2_ros.Buffer` を自前で作らないでください．
+- 機体を実際に動かすため，初めて実行するときは短い `timeout` を付けてください．
