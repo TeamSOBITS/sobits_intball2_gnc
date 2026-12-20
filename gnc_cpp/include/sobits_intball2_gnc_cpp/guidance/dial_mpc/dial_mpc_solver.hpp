@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sobits_intball2_gnc_cpp/mapping/esdf_view.hpp"
+
 #include <Eigen/Core>
 #include <cmath>
 #include <cstdint>
@@ -8,22 +10,7 @@
 namespace sobits_intball2_gnc::guidance::dial_mpc
 {
 
-struct EsdfView
-{
-  const float* data = nullptr;
-  int nx = 0;
-  int ny = 0;
-  int nz = 0;
-  Eigen::Vector3d origin = Eigen::Vector3d::Zero();
-  double resolution = 0.05;
-
-  bool valid() const noexcept
-  {
-    return data != nullptr && nx > 0 && ny > 0 && nz > 0 &&
-           std::isfinite(resolution) && resolution > 0.0 &&
-           std::isfinite(1.0 / resolution) && origin.allFinite();
-  }
-};
+using EsdfView = sobits_intball2_gnc::mapping::EsdfView;
 
 struct DialMpcConfig
 {
@@ -81,7 +68,7 @@ Eigen::Vector3d projectAccelToEnvelope(const Eigen::Vector3d& a,
                                        const Eigen::VectorXd& wrench_h);
 
 // Trilinear ESDF query on a 3D float grid with boundary clamping.
-double queryEsdfTrilinear(const EsdfView& esdf, const Eigen::Vector3d& p);
+using sobits_intball2_gnc::mapping::queryEsdfTrilinear;
 
 // Main DIAL-MPC solver (C++17, Eigen3-only, fully deterministic).
 DialMpcResult solveDialMpc(const Eigen::Vector3d& p0,

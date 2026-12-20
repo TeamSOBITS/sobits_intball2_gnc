@@ -45,32 +45,6 @@ void forEachOccupiedVoxel(const octomap::OcTree &tree, const std::function<void(
 
 }  // namespace
 
-std::size_t cropOctomap(const std::string &src, const std::string &dst, const std::vector<double> &lo,
-                        const std::vector<double> &hi)
-{
-    if (lo.size() != 3 || hi.size() != 3)
-    {
-        throw std::invalid_argument("lo/hi must have 3 values");
-    }
-    const auto tree = readTree(src);
-    octomap::OcTree cropped(tree->getResolution());
-    std::size_t count = 0;
-    forEachOccupiedVoxel(*tree, [&](double x, double y, double z) {
-        if (x < lo[0] || y < lo[1] || z < lo[2] || x > hi[0] || y > hi[1] || z > hi[2])
-        {
-            return;
-        }
-        cropped.updateNode(octomap::point3d(x, y, z), true);
-        count++;
-    });
-    cropped.prune();
-    if (!cropped.writeBinary(dst))
-    {
-        throw std::runtime_error("failed to write octomap: " + dst);
-    }
-    return count;
-}
-
 std::vector<double> octomapOccupiedPoints(const std::string &path, double &resolution)
 {
     const auto tree = readTree(path);

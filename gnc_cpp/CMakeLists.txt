@@ -105,6 +105,7 @@ set(GNC_CPP_CORE_SOURCES
   src/control/jaxa_attitude_controller.cpp
   src/control/jaxa_position_controller.cpp
   src/control/jaxa_thrust_allocator.cpp
+  src/guidance/common/backup_trajectory.cpp
   src/guidance/common/corridor_builder.cpp
   src/guidance/dial_mpc/dial_mpc_solver.cpp
   src/guidance/gcopter_minco/gcopter_minco_solver.cpp
@@ -222,6 +223,8 @@ install(DIRECTORY config/
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
+  file(GLOB_RECURSE _tp "${CMAKE_CURRENT_SOURCE_DIR}/third_party/*")
+  set(AMENT_LINT_AUTO_FILE_EXCLUDE ${_tp})
   ament_lint_auto_find_test_dependencies()
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_rebound_penalties test/test_rebound_penalties.cpp)
@@ -234,6 +237,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_dial_mpc gnc_cpp_core)
   ament_add_gtest(test_corridor_builder test/test_corridor_builder.cpp)
   target_link_libraries(test_corridor_builder gnc_cpp_core)
+  ament_add_gtest(test_occupancy_grid_wall_gate test/test_occupancy_grid_wall_gate.cpp)
+  target_link_libraries(test_occupancy_grid_wall_gate gnc_cpp_core)
+  ament_add_gtest(test_occupancy_grid_multidepth test/test_occupancy_grid_multidepth.cpp)
+  target_link_libraries(test_occupancy_grid_multidepth gnc_cpp_core)
+  ament_add_gtest(test_backup_trajectory test/test_backup_trajectory.cpp)
+  target_link_libraries(test_backup_trajectory gnc_cpp_core)
   if(GNC_HAS_OSQP)
     ament_add_gtest(test_ipc_mpc test/test_ipc_mpc.cpp)
     target_link_libraries(test_ipc_mpc gnc_cpp_core)

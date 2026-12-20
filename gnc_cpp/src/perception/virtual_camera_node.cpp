@@ -103,7 +103,7 @@ public:
         const int downsample = std::max<int>(1, declare_parameter<int>("virtual_camera.downsample", 4));
         const double rate_hz = declare_parameter<double>("virtual_camera.rate_hz", 10.0);
         min_range_ = declare_parameter<double>("virtual_camera.min_range", 0.25);
-        max_range_ = declare_parameter<double>("virtual_camera.max_range", 3.0);
+        max_range_ = declare_parameter<double>("virtual_camera.max_range", 2.5);
         frustum_depth_ = declare_parameter<double>("virtual_camera.frustum_depth", 1.0);
         threads_ = declare_parameter<int>("virtual_camera.threads", 4);
         publish_points_ = declare_parameter<bool>("virtual_camera.publish_points", false);
@@ -247,22 +247,38 @@ private:
         const Eigen::Matrix3d world_r_body = quatToMatrix(body.transform.rotation);
         const auto &bt = body.transform.translation;
 
+        const bool want_obstacles = obstacles_pub_->get_subscription_count() > 0;
+        bool any_camera = false;
+        for (const auto &c : cameras_) {
+            if (c.depth_pub->get_subscription_count() > 0 || c.points_pub->get_subscription_count() > 0) {
+                any_camera = true;
+                break;
+            }
+        }
+        if (!want_obstacles && !any_camera) return;
+
         std::vector<ShapeInstance> instances;
         std::vector<Box> boxes;
         placeObjects(instances, boxes);
-        for (std::size_t k = 0; k < cameras_.size(); ++k) {
-            VirtualCamera &c = cameras_[k];
-            const auto &mt = mounts[k].transform.translation;
-            c.pinhole.rotation = world_r_body * quatToMatrix(mounts[k].transform.rotation) * LINK_R_OPTICAL;
-            c.pinhole.origin = Eigen::Vector3d(bt.x, bt.y, bt.z) + world_r_body * Eigen::Vector3d(mt.x, mt.y, mt.z);
-            std::vector<float> depth = renderer_.render(c.pinhole, instances, boxes, max_range_, threads_);
-            for (float &z : depth) {
-                if (std::isnan(z)) z = std::numeric_limits<float>::infinity();
-                else if (z < min_range_) z = -std::numeric_limits<float>::infinity();
+        if (any_camera) {
+            for (std::size_t k = 0; k < cameras_.size(); ++k) {
+                VirtualCamera &c = cameras_[k];
+                if (c.depth_pub->get_subscription_count() == 0 && c.points_pub->get_subscription_count() == 0) {
+                    continue;
+                }
+                const auto &mt = mounts[k].transform.translation;
+                c.pinhole.rotation = world_r_body * quatToMatrix(mounts[k].transform.rotation) * LINK_R_OPTICAL;
+                c.pinhole.origin = Eigen::Vector3d(bt.x, bt.y, bt.z) + world_r_body * Eigen::Vector3d(mt.x, mt.y, mt.z);
+                std::vector<float> depth = renderer_.render(c.pinhole, instances, boxes, max_range_, threads_);
+                for (float &z : depth) {
+                    if (std::isnan(z)) z = std::numeric_limits<float>::infinity();
+                    else if (z < min_range_) z = -std::numeric_limits<float>::infinity();
+                }
+                publish(c, depth, body.header.stamp);
             }
-            publish(c, depth, body.header.stamp);
         }
-        obstacles_pub_->publish(obstacleMarkers(instances, boxes, body.header.stamp));
+        if (want_obstacles)
+            obstacles_pub_->publish(obstacleMarkers(instances, boxes, body.header.stamp));
     }
 
     // What the camera renders, in the reference frame, so RViz shows where it thinks the obstacles are.
@@ -335,7 +351,8 @@ private:
         // Only for viewing: skip building the cloud while nothing subscribes to it.
         if (publish_points_ && c.points_pub->get_subscription_count() > 0)
             c.points_pub->publish(pointCloud(pinhole, depth, header));
-        c.frustum_pub->publish(frustum(pinhole, header));
+        if (c.frustum_pub->get_subscription_count() > 0)
+            c.frustum_pub->publish(frustum(pinhole, header));
     }
 
     sensor_msgs::msg::PointCloud2 pointCloud(const PinholeCamera &pinhole, const std::vector<float> &depth,

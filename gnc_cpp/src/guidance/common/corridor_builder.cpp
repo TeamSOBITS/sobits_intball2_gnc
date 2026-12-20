@@ -34,7 +34,39 @@ struct CandidatePlane
   double applied_offset_m = -1.0;
   bool relaxed = false;
   bool floor_clamped = false;
+  std::size_t layer_idx = 0;
 };
+
+double layerHalfResConvex(const CorridorBuildConfig& cfg, std::size_t layer_idx, double half_res)
+{
+  if (cfg.static_layer_index >= 0 &&
+      layer_idx == static_cast<std::size_t>(cfg.static_layer_index))
+  {
+    return 0.0;
+  }
+  return std::max(0.0, half_res);
+}
+
+double layerHalfResBox(const CorridorBuildConfig& cfg, std::size_t layer_idx)
+{
+  return layerHalfResConvex(cfg, layer_idx, cfg.voxel_half_res_m);
+}
+
+double layerHardFloor(const CorridorBuildConfig& cfg, std::size_t layer_idx, double half_res = 0.0)
+{
+  double f = 0.0;
+  if (layer_idx < cfg.layer_hard_floor_m.size() && cfg.layer_hard_floor_m[layer_idx] > 0.0)
+  {
+    f = std::max(f, cfg.layer_hard_floor_m[layer_idx]);
+  }
+  if (cfg.human_hard_floor_m > 0.0 &&
+      cfg.human_layer_index >= 0 &&
+      layer_idx == static_cast<std::size_t>(cfg.human_layer_index))
+  {
+    f = std::max(f, cfg.human_hard_floor_m);
+  }
+  return (f > 0.0) ? (f + std::max(0.0, half_res)) : 0.0;
+}
 
 struct TaggedPlane
 {
@@ -793,20 +825,47 @@ bool runCoreSfc(SfcBackend backend,
 // - Residual-plane repair with CB-02 hard clearance floor
 // - Repair-preserving max_planes cap (FIRI audit #3)
 // - Exact Chebyshev radius interior check via vendored sdlp.hpp
+double effectiveSafeFloorForPoint(
+    const CorridorBuildConfig& cfg,
+    std::size_t layer_idx,
+    bool is_start_segment,
+    const Eigen::Vector3d& seg_start,
+    const Eigen::Vector3d& q_seg)
+{
+  const double base_floor = std::max(0.0, cfg.min_safe_clearance_m);
+  if (is_start_segment &&
+      cfg.static_layer_index >= 0 &&
+      static_cast<int>(layer_idx) == cfg.static_layer_index &&
+      cfg.start_escape_static_floor_m > 0.0 &&
+      cfg.start_escape_static_floor_m < base_floor &&
+      cfg.start_escape_max_m > 0.0)
+  {
+    if ((q_seg - seg_start).norm() <= cfg.start_escape_max_m + 1.0e-9)
+    {
+      return cfg.start_escape_static_floor_m;
+    }
+  }
+  return base_floor;
+}
+
 bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
                            const std::vector<Eigen::Vector3d>& pts,
                            const std::vector<double>& infls,
+                           const std::vector<std::size_t>& pt_layers,
                            const Eigen::Vector3d& a,
                            const Eigen::Vector3d& b,
                            const CorridorBuildConfig& cfg,
                            int& n_relaxed,
-                           int& n_floor_clamped)
+                           std::vector<int>& n_relaxed_by_layer,
+                           int& n_floor_clamped,
+                           bool is_start_segment = false)
 {
   const std::size_t k_count = planes.size();
   if (k_count < 4) return false;
 
   // 1. Compute required shift per obstacle plane (never shift outer box faces).
   std::vector<double> shifts(k_count, 0.0);
+  std::vector<std::size_t> shift_layer(k_count, 0);
   for (std::size_t i = 0; i < pts.size(); ++i)
   {
     double best_val = -std::numeric_limits<double>::infinity();
@@ -826,6 +885,7 @@ bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
       if (req > shifts[k_best])
       {
         shifts[k_best] = req;
+        shift_layer[k_best] = pt_layers[i];
       }
     }
   }
@@ -856,6 +916,10 @@ bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
     if (applied < shifts[k] - 1.0e-9)
     {
       n_relaxed += 1;
+      if (shift_layer[k] < n_relaxed_by_layer.size())
+      {
+        n_relaxed_by_layer[shift_layer[k]] += 1;
+      }
     }
     pl.d += applied;
     obs_planes.push_back(pl);
@@ -927,9 +991,16 @@ bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
       }
       if (covered) continue;
 
+      const std::size_t u_layer = pt_layers[u.idx];
       const Eigen::Vector3d n_out = (p - u.q_seg) / u.dist;
-      const double eff_floor = std::min(r_req, std::max(0.0, cfg.min_safe_clearance_m));
+      const double pt_safe_floor = effectiveSafeFloorForPoint(cfg, u_layer, is_start_segment, a, u.q_seg);
+      const double eff_floor = std::min(r_req, pt_safe_floor);
       const double raw_offset = std::max(0.0, std::min(r_req, u.dist - cfg.relax_margin_m));
+      const double layer_floor = layerHardFloor(cfg, u_layer, layerHalfResConvex(cfg, u_layer, cfg.voxel_half_res_m));
+      if (layer_floor > 0.0 && raw_offset < std::min(r_req, layer_floor) - 1.0e-9)
+      {
+        return false;
+      }
       const double offset = std::max(eff_floor, raw_offset);
       if (offset > raw_offset + 1.0e-12)
       {
@@ -938,6 +1009,10 @@ bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
       if (offset < r_req - 1.0e-9)
       {
         n_relaxed += 1;
+        if (u_layer < n_relaxed_by_layer.size())
+        {
+          n_relaxed_by_layer[u_layer] += 1;
+        }
       }
       const double d = -n_out.dot(p) + offset;
       TaggedPlane ep;
@@ -962,14 +1037,24 @@ bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
     else if (static_cast<int>(obs_planes.size() + extra_planes.size()) > cfg.max_planes)
     {
       const int keep_obs = cfg.max_planes - static_cast<int>(extra_planes.size());
-      const double cap_safe_floor = std::max(0.0, cfg.min_safe_clearance_m);
+      const Eigen::Vector3d ab_cap = b - a;
+      const double ab_cap_len2 = ab_cap.squaredNorm();
+      std::vector<double> cap_safe_floors(pts.size(), 0.0);
+      for (std::size_t i = 0; i < pts.size(); ++i)
+      {
+        const double t_i = (ab_cap_len2 >= 1.0e-24)
+                               ? std::clamp((pts[i] - a).dot(ab_cap) / ab_cap_len2, 0.0, 1.0)
+                               : 0.0;
+        const Eigen::Vector3d q_i = a + t_i * ab_cap;
+        cap_safe_floors[i] = effectiveSafeFloorForPoint(cfg, pt_layers[i], is_start_segment, a, q_i);
+      }
 
       // Build list of obstacle points not already safely separated by box_planes + extra_planes.
       std::vector<std::size_t> cap_uncovered;
       cap_uncovered.reserve(pts.size());
       for (std::size_t i = 0; i < pts.size(); ++i)
       {
-        const double min_req = std::min(infls[i], cap_safe_floor) - 1.0e-4;
+        const double min_req = std::min(infls[i], cap_safe_floors[i]) - 1.0e-4;
         bool covered = false;
         for (const auto& pl : box_planes)
         {
@@ -1027,7 +1112,7 @@ bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
           std::size_t count = 0;
           for (const std::size_t idx : cap_uncovered)
           {
-            const double min_req = std::min(infls[idx], cap_safe_floor) - 1.0e-4;
+            const double min_req = std::min(infls[idx], cap_safe_floors[idx]) - 1.0e-4;
             if (pl.n_out.dot(pts[idx]) + pl.d >= min_req)
             {
               ++count;
@@ -1056,7 +1141,7 @@ bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
         for (std::size_t r = 0; r < cap_uncovered.size(); ++r)
         {
           const std::size_t idx = cap_uncovered[r];
-          const double min_req = std::min(infls[idx], cap_safe_floor) - 1.0e-4;
+          const double min_req = std::min(infls[idx], cap_safe_floors[idx]) - 1.0e-4;
           if (chosen.n_out.dot(pts[idx]) + chosen.d < min_req)
           {
             cap_uncovered[write_idx++] = idx;
@@ -1078,10 +1163,17 @@ bool postProcess2LayerPoly(std::vector<TaggedPlane>& planes,
 
   // Post-cap hard-clearance re-verification (CB-01 B2):
   // Ensure max_planes truncation never leaves any local obstacle point below hard floor clearance.
-  const double safe_floor_cfg = std::max(0.0, cfg.min_safe_clearance_m);
+  const Eigen::Vector3d ab_post = b - a;
+  const double ab_post_len2 = ab_post.squaredNorm();
   for (std::size_t i = 0; i < pts.size(); ++i)
   {
-    const double min_req = std::min(infls[i], safe_floor_cfg);
+    const double t_i = (ab_post_len2 >= 1.0e-24)
+                           ? std::clamp((pts[i] - a).dot(ab_post) / ab_post_len2, 0.0, 1.0)
+                           : 0.0;
+    const Eigen::Vector3d q_i = a + t_i * ab_post;
+    const double safe_floor_pt = effectiveSafeFloorForPoint(cfg, pt_layers[i], is_start_segment, a, q_i);
+    const double layer_floor = layerHardFloor(cfg, pt_layers[i], layerHalfResConvex(cfg, pt_layers[i], cfg.voxel_half_res_m));
+    const double min_req = std::min(infls[i], std::max(safe_floor_pt, layer_floor));
     double sep = -std::numeric_limits<double>::infinity();
     for (const auto& pl : planes)
     {
@@ -1135,10 +1227,10 @@ CorridorBuildResult buildBoxCorridor(
     const CorridorBuildConfig& cfg)
 {
   CorridorBuildResult out;
+  out.n_relaxed_by_layer.assign(point_sets.size(), 0);
   const Eigen::Index n_seg = waypoints.rows() - 1;
   out.segments.reserve(static_cast<std::size_t>(n_seg));
   const double infl_r2 = cfg.influence_m * cfg.influence_m;
-  const double safe_floor_cfg = std::max(0.0, cfg.min_safe_clearance_m);
 
   for (Eigen::Index s = 0; s < n_seg; ++s)
   {
@@ -1160,17 +1252,19 @@ CorridorBuildResult buildBoxCorridor(
     const Eigen::Vector3d box_hi = a.cwiseMax(b).array() + cfg.influence_m;
 
     std::vector<CandidatePlane> cands;
-    for (const auto& layer : point_sets)
+    for (std::size_t layer_idx = 0; layer_idx < point_sets.size(); ++layer_idx)
     {
+      const auto& layer = point_sets[layer_idx];
       const Eigen::MatrixXd& pts = layer.first;
-      const double infl = layer.second;
+      const double layer_hr = layerHalfResBox(cfg, layer_idx);
+      const double infl = layer.second + layer_hr;
       if (pts.rows() == 0) continue;
       if (pts.cols() != 3)
       {
         throw std::invalid_argument("point_sets entries must have 3 columns");
       }
 
-      const double eff_floor = std::min(infl, safe_floor_cfg);
+      const double layer_floor = layerHardFloor(cfg, layer_idx, layer_hr);
 
       for (Eigen::Index idx = 0; idx < pts.rows(); ++idx)
       {
@@ -1202,12 +1296,18 @@ CorridorBuildResult buildBoxCorridor(
             return out;
           }
           const Eigen::Vector3d n = vec / dist;
-          cands.push_back(CandidatePlane{dist, occ + infl * n, n, infl, false, false});
+          cands.push_back(CandidatePlane{dist, occ + infl * n, n, infl, false, false, layer_idx});
         }
         else
         {
           if (dist < cfg.degenerate_eps)
           {
+            if (layer_floor > 0.0)
+            {
+              out.ok = false;
+              out.error = "degenerate obstacle point breached layer hard_floor_m";
+              return out;
+            }
             if (cfg.inside_policy == InsidePointPolicy::RelaxSkipDegenerate)
             {
               out.n_degenerate_skipped += 1;
@@ -1221,6 +1321,14 @@ CorridorBuildResult buildBoxCorridor(
 
           // CB-02: Enforce hard clearance floor so relaxation never erodes plane below eff_floor.
           const double raw_offset = std::max(0.0, std::min(infl, dist - cfg.relax_margin_m));
+          if (layer_floor > 0.0 && raw_offset < std::min(infl, layer_floor) - 1.0e-9)
+          {
+            out.ok = false;
+            out.error = "relaxation breached layer hard_floor_m";
+            return out;
+          }
+          const double pt_safe_floor = effectiveSafeFloorForPoint(cfg, layer_idx, (s == 0), a, q_seg);
+          const double eff_floor = std::min(infl, pt_safe_floor);
           const double offset = std::max(eff_floor, raw_offset);
           if (dist <= offset + 1.0e-9)
           {
@@ -1231,7 +1339,7 @@ CorridorBuildResult buildBoxCorridor(
           const bool floor_clamped = (offset > raw_offset + 1.0e-12);
           const bool relaxed = (offset < infl - 1.0e-12);
           const Eigen::Vector3d n = vec / dist;
-          cands.push_back(CandidatePlane{dist, occ + offset * n, n, offset, relaxed, floor_clamped});
+          cands.push_back(CandidatePlane{dist, occ + offset * n, n, offset, relaxed, floor_clamped, layer_idx});
         }
       }
     }
@@ -1262,7 +1370,14 @@ CorridorBuildResult buildBoxCorridor(
       }
       if (duplicate) continue;
       seg.planes.push_back(CorridorPlane{c.p_plane, c.normal, c.applied_offset_m});
-      if (c.relaxed) out.n_relaxed += 1;
+      if (c.relaxed)
+      {
+        out.n_relaxed += 1;
+        if (c.layer_idx < out.n_relaxed_by_layer.size())
+        {
+          out.n_relaxed_by_layer[c.layer_idx] += 1;
+        }
+      }
       if (c.floor_clamped) out.n_floor_clamped += 1;
     }
 
@@ -1278,6 +1393,7 @@ CorridorBuildResult buildConvexSfcCorridor(
     const CorridorBuildConfig& cfg)
 {
   CorridorBuildResult out;
+  out.n_relaxed_by_layer.assign(point_sets.size(), 0);
   const Eigen::Index n_seg = waypoints.rows() - 1;
   out.segments.reserve(static_cast<std::size_t>(n_seg));
 
@@ -1326,13 +1442,16 @@ CorridorBuildResult buildConvexSfcCorridor(
 
     std::vector<Eigen::Vector3d> pts;
     std::vector<double> infls;
+    std::vector<std::size_t> pt_layers;
     pts.reserve(256);
     infls.reserve(256);
+    pt_layers.reserve(256);
 
-    for (const auto& layer : point_sets)
+    for (std::size_t layer_idx = 0; layer_idx < point_sets.size(); ++layer_idx)
     {
+      const auto& layer = point_sets[layer_idx];
       const Eigen::MatrixXd& mat = layer.first;
-      const double target_infl = layer.second + half_res;
+      const double target_infl = layer.second + layerHalfResConvex(cfg, layer_idx, half_res);
       for (Eigen::Index i = 0; i < mat.rows(); ++i)
       {
         const double px = mat(i, 0);
@@ -1361,6 +1480,7 @@ CorridorBuildResult buildConvexSfcCorridor(
 
         pts.push_back(p);
         infls.push_back(target_infl);
+        pt_layers.push_back(layer_idx);
       }
     }
 
@@ -1378,8 +1498,8 @@ CorridorBuildResult buildConvexSfcCorridor(
       return out;
     }
 
-    if (!postProcess2LayerPoly(tagged_planes, pts, infls, a, b, cfg,
-                               out.n_relaxed, out.n_floor_clamped))
+    if (!postProcess2LayerPoly(tagged_planes, pts, infls, pt_layers, a, b, cfg,
+                               out.n_relaxed, out.n_relaxed_by_layer, out.n_floor_clamped, (s == 0)))
     {
       out.ok = false;
       out.error = std::string(sfcBackendName(cfg.sfc_backend)) +
@@ -1443,9 +1563,19 @@ CorridorBuildResult buildCorridorPlanesFromPoints(
   if (!std::isfinite(cfg.influence_m) || cfg.influence_m <= 0.0 ||
       !std::isfinite(cfg.sample_step_m) || cfg.sample_step_m <= 0.0 ||
       cfg.max_planes < 0 ||
-      !std::isfinite(cfg.min_safe_clearance_m) || cfg.min_safe_clearance_m < 0.0)
+      !std::isfinite(cfg.min_safe_clearance_m) || cfg.min_safe_clearance_m < 0.0 ||
+      !std::isfinite(cfg.human_hard_floor_m) || cfg.human_hard_floor_m < 0.0 ||
+      !std::isfinite(cfg.start_escape_static_floor_m) || cfg.start_escape_static_floor_m < 0.0 ||
+      !std::isfinite(cfg.start_escape_max_m) || cfg.start_escape_max_m < 0.0)
   {
     throw std::invalid_argument("Invalid CorridorBuildConfig");
+  }
+  for (double lf : cfg.layer_hard_floor_m)
+  {
+    if (!std::isfinite(lf) || lf < 0.0)
+    {
+      throw std::invalid_argument("Invalid layer_hard_floor_m in CorridorBuildConfig");
+    }
   }
 
   if (cfg.sfc_backend == SfcBackend::kBox)

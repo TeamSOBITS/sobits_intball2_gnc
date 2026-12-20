@@ -69,6 +69,21 @@ struct CorridorBuildConfig
   // Set to 0.0 to disable floor clamping explicitly.
   double min_safe_clearance_m = 0.125;
 
+  // Phase 2A: Hard rejection floor for human/dynamic layer (default 0.0 = disabled).
+  // When > 0.0, if relaxation would push human_layer_index below min(layer_infl, human_hard_floor_m),
+  // corridor building fails safely instead of silently shrinking human margin.
+  double human_hard_floor_m = 0.0;
+  int human_layer_index = 0;
+  // Optional static layer index (default -1). When >= 0, voxel_half_res_m is NOT added to that layer.
+  int static_layer_index = -1;
+  // Gap 2 start-escape static clearance floor (m). Default 0.0 = disabled.
+  // When > 0.0 and static_layer_index >= 0, applies ONLY to segment 0 static points
+  // whose closest point on segment 0 lies within start_escape_max_m of waypoints[0].
+  double start_escape_static_floor_m = 0.0;
+  double start_escape_max_m = 0.25;
+  // Optional per-layer hard floor (m) indexed by point_sets index (0.0 or omitted = disabled).
+  std::vector<double> layer_hard_floor_m;
+
   // CB-M1: Normal-aware plane deduplication thresholds for kBox mode.
   // Candidate planes with dot(n_cand, n_acc) > plane_normal_cos_thresh are deduplicated if their
   // parallel offset along n_acc is <= plane_parallel_offset_m (coplanar or dominated).
@@ -83,6 +98,7 @@ struct CorridorBuildResult
   std::vector<CorridorSegment> segments;
   int n_planes = 0;
   int n_relaxed = 0;
+  std::vector<int> n_relaxed_by_layer;
   int n_floor_clamped = 0;
   int n_degenerate_skipped = 0;
 };

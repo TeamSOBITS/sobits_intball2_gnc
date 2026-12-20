@@ -59,11 +59,6 @@ VoxelShape::VoxelShape(const std::vector<double> &points_flat, double resolution
     }
 }
 
-std::size_t VoxelShape::occupiedCount() const
-{
-    return static_cast<std::size_t>(std::count(occ_.begin(), occ_.end(), 1));
-}
-
 // Amanatides-Woo traversal in cell units.
 double VoxelShape::raycast(const Eigen::Vector3d &origin, const Eigen::Vector3d &dir, double max_range) const
 {

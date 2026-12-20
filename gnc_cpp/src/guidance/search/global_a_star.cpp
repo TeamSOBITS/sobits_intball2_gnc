@@ -72,6 +72,73 @@ GlobalAStar::GlobalAStar(const mapping::OccupancyGrid &grid, const Vector3d &low
     maxExpansions_ = maxExpansions > 0 ? maxExpansions : cellCount(box_);
 }
 
+void GlobalAStar::setClearanceConfig(const GlobalAStarClearanceConfig &config)
+{
+    clearanceConfig_ = config;
+}
+
+void GlobalAStar::setEsdf(const mapping::EsdfView &view)
+{
+    if (!view.valid())
+    {
+        esdfStorage_.reset();
+        return;
+    }
+    auto storage = std::make_shared<mapping::EsdfStorage>();
+    const std::size_t n = view.size();
+    storage->values.assign(view.data, view.data + n);
+    if (view.interior_mask != nullptr)
+    {
+        storage->interior_mask.assign(view.interior_mask, view.interior_mask + n);
+    }
+    storage->bindView(view.nx, view.ny, view.nz, view.origin, view.resolution);
+    esdfStorage_ = std::move(storage);
+}
+
+void GlobalAStar::setEsdf(std::shared_ptr<const mapping::EsdfStorage> storage)
+{
+    esdfStorage_ = std::move(storage);
+}
+
+void GlobalAStar::clearEsdf()
+{
+    esdfStorage_.reset();
+}
+
+bool GlobalAStar::hasEsdf() const
+{
+    return esdfStorage_ != nullptr && esdfStorage_->view.valid();
+}
+
+void GlobalAStar::setStartHeadingBias(const Vector3d &velocity, double weight,
+                                      double radius_m, double min_speed_mps)
+{
+    if (!velocity.allFinite() || !std::isfinite(weight) || !std::isfinite(radius_m) ||
+        !std::isfinite(min_speed_mps) || weight <= 0.0 || radius_m <= 0.0)
+    {
+        clearStartHeadingBias();
+        return;
+    }
+    const double speed = velocity.norm();
+    if (speed < std::max(1e-9, min_speed_mps))
+    {
+        clearStartHeadingBias();
+        return;
+    }
+    hasStartHeadingBias_ = true;
+    startHeadingUnit_ = velocity / speed;
+    startHeadingWeight_ = weight;
+    startHeadingRadiusM_ = radius_m;
+}
+
+void GlobalAStar::clearStartHeadingBias()
+{
+    hasStartHeadingBias_ = false;
+    startHeadingUnit_ = Vector3d::Zero();
+    startHeadingWeight_ = 0.0;
+    startHeadingRadiusM_ = 0.0;
+}
+
 std::int64_t GlobalAStar::cellCount(const Box &box)
 {
     std::int64_t n = 1;
@@ -148,6 +215,113 @@ bool GlobalAStar::edgeIsFree(const Vector3i &from, const Vector3i &to, const Box
     return true;
 }
 
+std::unordered_map<std::int64_t, double> GlobalAStar::buildDynamicDistMap(const Box &box) const
+{
+    std::unordered_map<std::int64_t, double> distMap;
+    if (!clearanceConfig_.enabled || clearanceConfig_.dynamic_weight <= 0.0 ||
+        clearanceConfig_.dynamic_radius_m <= 0.0 || !grid_.depthLayerEnabled())
+    {
+        return distMap;
+    }
+
+    const std::vector<Vector3d> centers = grid_.depthOccupiedCellCenters();
+    if (centers.empty())
+    {
+        return distMap;
+    }
+
+    const double radius = clearanceConfig_.dynamic_radius_m;
+    const int marginCells = static_cast<int>(std::ceil(radius / resolution_));
+    std::queue<std::pair<Vector3i, Vector3i>> q;
+
+    for (const Vector3d &c : centers)
+    {
+        Vector3i idx;
+        for (int a = 0; a < 3; a++)
+        {
+            idx[a] = static_cast<int>(std::floor(c[a] / resolution_));
+        }
+        if (idx.x() < box.lo.x() - marginCells || idx.x() > box.hi.x() + marginCells ||
+            idx.y() < box.lo.y() - marginCells || idx.y() > box.hi.y() + marginCells ||
+            idx.z() < box.lo.z() - marginCells || idx.z() > box.hi.z() + marginCells)
+        {
+            continue;
+        }
+        const std::int64_t k = key(idx);
+        if (distMap.find(k) == distMap.end())
+        {
+            distMap[k] = 0.0;
+            q.emplace(idx, idx);
+        }
+    }
+
+    const std::vector<Vector3i> &steps = offsets(26);
+    while (!q.empty())
+    {
+        const Vector3i cur = q.front().first;
+        const Vector3i src = q.front().second;
+        q.pop();
+
+        for (const Vector3i &off : steps)
+        {
+            const Vector3i nb = cur + off;
+            if (!inBox(nb, box))
+            {
+                continue;
+            }
+            const double d = (nb - src).cast<double>().norm() * resolution_;
+            if (d >= radius)
+            {
+                continue;
+            }
+            const std::int64_t nbKey = key(nb);
+            auto it = distMap.find(nbKey);
+            if (it == distMap.end() || d + 1e-9 < it->second)
+            {
+                distMap[nbKey] = d;
+                q.emplace(nb, src);
+            }
+        }
+    }
+    return distMap;
+}
+
+double GlobalAStar::cellClearancePenalty(
+    const Vector3i &idx, const std::unordered_map<std::int64_t, double> &dynDist) const
+{
+    if (!clearanceConfig_.enabled)
+    {
+        return 0.0;
+    }
+    double penalty = 0.0;
+    const double pwr = clearanceConfig_.power > 0.0 ? clearanceConfig_.power : 1.0;
+
+    if (clearanceConfig_.static_weight > 0.0 && clearanceConfig_.static_radius_m > 0.0 &&
+        hasEsdf())
+    {
+        const double dStatic = esdfStorage_->view.queryTrilinear(centreOf(idx));
+        if (std::isfinite(dStatic) && dStatic < clearanceConfig_.static_radius_m)
+        {
+            const double u = std::clamp(
+                1.0 - std::max(0.0, dStatic) / clearanceConfig_.static_radius_m, 0.0, 1.0);
+            penalty += clearanceConfig_.static_weight * std::pow(u, pwr);
+        }
+    }
+
+    if (clearanceConfig_.dynamic_weight > 0.0 && clearanceConfig_.dynamic_radius_m > 0.0 &&
+        !dynDist.empty())
+    {
+        const auto it = dynDist.find(key(idx));
+        if (it != dynDist.end() && it->second < clearanceConfig_.dynamic_radius_m)
+        {
+            const double u = std::clamp(
+                1.0 - std::max(0.0, it->second) / clearanceConfig_.dynamic_radius_m, 0.0, 1.0);
+            penalty += clearanceConfig_.dynamic_weight * std::pow(u, pwr);
+        }
+    }
+    return penalty;
+}
+
 GlobalAStar::Result GlobalAStar::search(const Vector3d &start, const Vector3d &goal,
                                     std::vector<Vector3d> &path)
 {
@@ -201,6 +375,8 @@ GlobalAStar::Result GlobalAStar::searchBox(const Vector3i &startIdx, const Vecto
     std::unordered_set<std::int64_t> closed;
     std::priority_queue<OpenEntry, std::vector<OpenEntry>, std::greater<OpenEntry>> open;
 
+    const std::unordered_map<std::int64_t, double> dynDist = buildDynamicDistMap(box);
+
     const std::int64_t startKey = key(startIdx), goalKey = key(goalIdx);
     nodes[startKey] = NodeRecord{0.0, -1, startIdx};
     open.emplace(heuristic(startIdx, goalIdx), startKey);
@@ -234,7 +410,25 @@ GlobalAStar::Result GlobalAStar::searchBox(const Vector3i &startIdx, const Vecto
             {
                 continue;
             }
-            const double g = current.g + std::sqrt(static_cast<double>(offset.squaredNorm()));
+            const double stepLen = std::sqrt(static_cast<double>(offset.squaredNorm()));
+            const double penalty =
+                clearanceConfig_.enabled ? cellClearancePenalty(nb, dynDist) : 0.0;
+            double reversePenalty = 0.0;
+            if (hasStartHeadingBias_)
+            {
+                const double distFromStart = (current.idx - startIdx).cast<double>().norm() * resolution_;
+                if (distFromStart < startHeadingRadiusM_)
+                {
+                    const Vector3d stepDir = offset.cast<double>() / stepLen;
+                    const double cosTheta = stepDir.dot(startHeadingUnit_);
+                    if (cosTheta < 0.0)
+                    {
+                        const double decay = 1.0 - distFromStart / startHeadingRadiusM_;
+                        reversePenalty = startHeadingWeight_ * (-cosTheta) * decay;
+                    }
+                }
+            }
+            const double g = current.g + stepLen * (1.0 + penalty + reversePenalty);
             const std::int64_t nbKey = key(nb);
             auto it = nodes.find(nbKey);
             if (it != nodes.end() && it->second.g <= g)

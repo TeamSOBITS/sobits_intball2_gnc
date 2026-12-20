@@ -1,14 +1,31 @@
 #pragma once
 
+#include "sobits_intball2_gnc_cpp/mapping/esdf_view.hpp"
 #include "sobits_intball2_gnc_cpp/mapping/occupancy_grid.hpp"
 
 #include <Eigen/Eigen>
 
 #include <cstdint>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace sobits_intball2_gnc::guidance
 {
+
+// Optional clearance-aware soft cost for GlobalAStar (default OFF for v1.0 parity).
+// Penalizes cells close to static walls (via EsdfView) and/or dynamic depth
+// obstacles (via OccupancyGrid::depthOccupiedCellCenters), with asymmetric weights
+// so paths prefer staying away from humans/dynamic obstacles.
+struct GlobalAStarClearanceConfig
+{
+    bool enabled = false;
+    double static_weight = 1.0;
+    double static_radius_m = 0.50;
+    double dynamic_weight = 4.0;
+    double dynamic_radius_m = 0.80;
+    double power = 2.0;
+};
 
 // A* over a world-coordinate box of an OccupancyGrid, for the route both
 // tracking methods share before departure (docs/minco_astar_reference_global.md
@@ -46,6 +63,16 @@ public:
               const Eigen::Vector3d &upper, int connectivity = 6, std::int64_t maxExpansions = 0,
               double narrowMarginM = 0.0);
 
+    void setClearanceConfig(const GlobalAStarClearanceConfig &config);
+    const GlobalAStarClearanceConfig &clearanceConfig() const { return clearanceConfig_; }
+    void setEsdf(const mapping::EsdfView &view);
+    void setEsdf(std::shared_ptr<const mapping::EsdfStorage> storage);
+    void clearEsdf();
+    bool hasEsdf() const;
+    void setStartHeadingBias(const Eigen::Vector3d &velocity, double weight = 1.5,
+                             double radius_m = 0.60, double min_speed_mps = 0.03);
+    void clearStartHeadingBias();
+
     Result search(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                   std::vector<Eigen::Vector3d> &path);
 
@@ -54,6 +81,7 @@ public:
     // without a narrow margin. Counting these is how the margin gets tuned.
     bool lastWidened() const { return lastWidened_; }
     std::int64_t maxExpansions() const { return maxExpansions_; }
+    const mapping::OccupancyGrid &grid() const { return grid_; }
 
 private:
     struct Box
@@ -67,6 +95,9 @@ private:
     Eigen::Vector3d centreOf(const Eigen::Vector3i &idx) const;
     bool occupied(const Eigen::Vector3i &idx) const;
     bool edgeIsFree(const Eigen::Vector3i &from, const Eigen::Vector3i &to, const Box &box) const;
+    std::unordered_map<std::int64_t, double> buildDynamicDistMap(const Box &box) const;
+    double cellClearancePenalty(const Eigen::Vector3i &idx,
+                                const std::unordered_map<std::int64_t, double> &dynDist) const;
     static bool inBox(const Eigen::Vector3i &idx, const Box &box);
     static std::int64_t cellCount(const Box &box);
 
@@ -76,6 +107,12 @@ private:
     int connectivity_;
     std::int64_t maxExpansions_;
     double narrowMarginM_;
+    GlobalAStarClearanceConfig clearanceConfig_;
+    std::shared_ptr<const mapping::EsdfStorage> esdfStorage_;
+    bool hasStartHeadingBias_ = false;
+    Eigen::Vector3d startHeadingUnit_ = Eigen::Vector3d::Zero();
+    double startHeadingWeight_ = 0.0;
+    double startHeadingRadiusM_ = 0.0;
     std::int64_t lastExpansions_ = 0;
     bool lastWidened_ = false;
 };

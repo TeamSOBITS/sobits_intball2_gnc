@@ -17,7 +17,6 @@ public:
 
     // Range along unit `dir` from `origin` (shape frame) to the first occupied cell, or NaN.
     double raycast(const Eigen::Vector3d &origin, const Eigen::Vector3d &dir, double max_range) const;
-    std::size_t occupiedCount() const;
     bool empty() const { return occ_.empty(); }
 
 private:

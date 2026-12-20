@@ -36,6 +36,11 @@ public:
     // restarts at 0, so the first call after a reset integrates over ``t`` itself.
     void reset();
 
+    // Anti-windup toggle: when true, forceCommand() holds s_ constant while still
+    // advancing ts_ = t so unfreezing never produces a dt spike. Defaults to false.
+    void setFreezeIntegral(bool freeze) { freeze_integral_ = freeze; }
+    bool freezeIntegral() const { return freeze_integral_; }
+
     const JaxaPositionControllerParams &params() const { return params_; }
     const Eigen::Vector3d &integral() const { return s_; }
 
@@ -43,6 +48,7 @@ private:
     JaxaPositionControllerParams params_;
     Eigen::Vector3d s_ = Eigen::Vector3d::Zero();
     double ts_ = 0.0;
+    bool freeze_integral_ = false;
 };
 
 }  // namespace sobits_intball2_gnc::control

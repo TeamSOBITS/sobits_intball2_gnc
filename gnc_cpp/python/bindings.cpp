@@ -2,6 +2,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -14,11 +15,13 @@
 #include "sobits_intball2_gnc_cpp/guidance/minco/constraint_points.hpp"
 #include "sobits_intball2_gnc_cpp/guidance/search/global_a_star.hpp"
 #include "sobits_intball2_gnc_cpp/guidance/minco/minco_planner.hpp"
+#include "array_conversion.hpp"
+#include "sobits_intball2_gnc_cpp/guidance/common/backup_trajectory.hpp"
+#include "sobits_intball2_gnc_cpp/mapping/esdf_view.hpp"
 #include "sobits_intball2_gnc_cpp/mapping/octomap_io.hpp"
 #include "sobits_intball2_gnc_cpp/guidance/rebound/rebound.hpp"
 #include "sobits_intball2_gnc_cpp/perception/depth_renderer.hpp"
 #include "sobits_intball2_gnc_cpp/perception/mesh_voxels.hpp"
-#include "gcopter/firi.hpp"
 
 namespace py = pybind11;
 
@@ -106,59 +109,6 @@ plan_minco(const std::vector<double>& waypoints_flat,
                           result.coeffs_flat, result.duration);
 }
 
-std::vector<double> firi_corridor_planes(const std::vector<double>& route_flat,
-                                         const std::vector<double>& obstacle_points_flat,
-                                         double inflation,
-                                         const std::vector<double>& lower,
-                                         const std::vector<double>& upper,
-                                         double local_margin) {
-  if (route_flat.size() < 6 || route_flat.size() % 3 != 0 || obstacle_points_flat.size() % 3 != 0 ||
-      lower.size() != 3 || upper.size() != 3 || inflation < 0.0) {
-    throw std::invalid_argument("route/obstacles must be flat xyz and bounds must have 3 values");
-  }
-  std::vector<Eigen::Vector3d> route, obstacles;
-  route.reserve(route_flat.size() / 3);
-  obstacles.reserve(obstacle_points_flat.size() / 3);
-  for (std::size_t i = 0; i < route_flat.size(); i += 3)
-    route.emplace_back(route_flat[i], route_flat[i + 1], route_flat[i + 2]);
-  for (std::size_t i = 0; i < obstacle_points_flat.size(); i += 3)
-    obstacles.emplace_back(obstacle_points_flat[i], obstacle_points_flat[i + 1], obstacle_points_flat[i + 2]);
-  const Eigen::Vector3d lo(lower[0], lower[1], lower[2]), hi(upper[0], upper[1], upper[2]);
-  std::vector<double> result;
-  for (std::size_t segment = 0; segment + 1 < route.size(); ++segment) {
-    const auto a = route[segment], b = route[segment + 1];
-    const Eigen::Vector3d margin = Eigen::Vector3d::Constant(local_margin);
-    const Eigen::Vector3d segmentLo = local_margin < 0.0 ? lo : lo.cwiseMax(a.cwiseMin(b) - margin);
-    const Eigen::Vector3d segmentHi = local_margin < 0.0 ? hi : hi.cwiseMin(a.cwiseMax(b) + margin);
-    Eigen::Matrix<double, 6, 4> bounds = Eigen::Matrix<double, 6, 4>::Zero();
-    for (int axis = 0; axis < 3; ++axis) {
-      bounds(2 * axis, axis) = 1.0; bounds(2 * axis, 3) = -segmentHi(axis);
-      bounds(2 * axis + 1, axis) = -1.0; bounds(2 * axis + 1, 3) = segmentLo(axis);
-    }
-    std::vector<Eigen::Vector3d> points;
-    for (const auto& p : obstacles) {
-      if ((p.array() < segmentLo.array()).any() || (p.array() > segmentHi.array()).any()) continue;
-      for (int dx = -1; dx <= 1; ++dx)
-        for (int dy = -1; dy <= 1; ++dy)
-          for (int dz = -1; dz <= 1; ++dz)
-            points.push_back(p + inflation * Eigen::Vector3d(dx, dy, dz));
-    }
-    Eigen::Matrix3Xd cloud(3, points.size());
-    for (std::size_t i = 0; i < points.size(); ++i) cloud.col(i) = points[i];
-    Eigen::MatrixX4d poly;
-    if (!firi::firi(bounds, cloud, a, b, poly) ||
-        (poly * Eigen::Vector4d(a.x(), a.y(), a.z(), 1.0)).maxCoeff() > 1e-6 ||
-        (poly * Eigen::Vector4d(b.x(), b.y(), b.z(), 1.0)).maxCoeff() > 1e-6) {
-      throw std::runtime_error("FIRI failed to contain a route segment");
-    }
-    for (int row = 0; row < poly.rows(); ++row) {
-      result.push_back(static_cast<double>(segment));
-      result.insert(result.end(), {poly(row, 0), poly(row, 1), poly(row, 2), poly(row, 3)});
-    }
-  }
-  return result;
-}
-
 std::tuple<bool, int, std::vector<double>, std::vector<double>, double>
 plan_minco_heuristic_time(const std::vector<double>& waypoints_flat,
                            const std::vector<double>& v0,
@@ -211,6 +161,17 @@ Eigen::Matrix3d rowMajor3(const std::vector<double>& m) {
   return r;
 }
 
+Eigen::Matrix3d toRotFromQuatOrMat(
+    const sobits_intball2_gnc::python_bindings::ArrayIn& arr, const char* name) {
+  if (arr.ndim() == 2 && arr.shape(0) == 3 && arr.shape(1) == 3) {
+    return sobits_intball2_gnc::python_bindings::toEigenMatrix<Eigen::Matrix3d>(arr, name, 3, 3);
+  }
+  const Eigen::VectorXd q =
+      sobits_intball2_gnc::python_bindings::toEigenVectorXd(arr, name, 4);
+  return sobits_intball2_gnc::guidance::common::rotationFromQuatXyzw(
+      Eigen::Vector4d(q(0), q(1), q(2), q(3)));
+}
+
 Eigen::Vector3d vec3(const std::vector<double>& v) {
   if (v.size() != 3) throw std::invalid_argument("expected 3 values");
   return Eigen::Vector3d(v[0], v[1], v[2]);
@@ -247,38 +208,158 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
   py::class_<mapping::OccupancyGrid>(m, "OccupancyGrid",
       "Occupancy grid with cube inflation: a static layer (add_box/add_points) plus an optional "
       "log-odds layer fed by depth images inside a fixed box (enable_depth_layer/integrate_depth).")
-      .def(py::init<double, double>(), py::arg("resolution"), py::arg("inflation"))
+      .def(py::init([](double resolution, double inflation,
+                       std::optional<double> static_inflation,
+                       std::optional<double> depth_inflation,
+                       bool sphere_inflation) {
+             if (!static_inflation.has_value() && !depth_inflation.has_value() && !sphere_inflation)
+               return std::make_unique<mapping::OccupancyGrid>(resolution, inflation);
+             return std::make_unique<mapping::OccupancyGrid>(
+                 resolution,
+                 static_inflation.value_or(inflation),
+                 depth_inflation.value_or(inflation),
+                 sphere_inflation);
+           }), py::arg("resolution"), py::arg("inflation"),
+           py::arg("static_inflation") = py::none(),
+           py::arg("depth_inflation") = py::none(),
+           py::arg("sphere_inflation") = false)
+      .def_property_readonly("static_inflation", &mapping::OccupancyGrid::staticInflation)
+      .def_property_readonly("depth_inflation", &mapping::OccupancyGrid::depthInflation)
+      .def_property_readonly("static_inflation_cells", &mapping::OccupancyGrid::staticInflationCells)
+      .def_property_readonly("depth_inflation_cells", &mapping::OccupancyGrid::depthInflationCells)
+      .def_property_readonly("sphere_inflation", &mapping::OccupancyGrid::sphereInflation)
       .def_property_readonly("resolution", &mapping::OccupancyGrid::resolution)
       .def("add_box", [](mapping::OccupancyGrid& g, const std::vector<double>& center,
                          const std::vector<double>& half_extent) {
-             g.addBox(Eigen::Vector3d(center[0], center[1], center[2]),
-                      Eigen::Vector3d(half_extent[0], half_extent[1], half_extent[2]));
+             const Eigen::Vector3d c(center[0], center[1], center[2]);
+             const Eigen::Vector3d h(half_extent[0], half_extent[1], half_extent[2]);
+             py::gil_scoped_release release;
+             g.addBox(c, h);
            }, py::arg("center"), py::arg("half_extent"))
       .def("add_points", [](mapping::OccupancyGrid& g, const std::vector<double>& points_flat) {
+             py::gil_scoped_release release;
              for (size_t k = 0; k + 2 < points_flat.size(); k += 3)
                g.addPoint(Eigen::Vector3d(points_flat[k], points_flat[k + 1], points_flat[k + 2]));
            }, py::arg("points_flat"))
-      .def("inflated_occupied", [](const mapping::OccupancyGrid& g, const std::vector<double>& p) {
+      .def("static_occupied", [](const mapping::OccupancyGrid& g, const std::vector<double>& p) {
+             const Eigen::Vector3d pt = vec3(p);
+             py::gil_scoped_release release;
              const auto lock = g.readLock();
-             return g.inflatedOccupied(Eigen::Vector3d(p[0], p[1], p[2]));
+             return g.staticOccupied(pt);
+           }, py::arg("point"), "Static-layer occupancy of the cell containing point (with static inflation).")
+      .def("static_raw_occupied", [](const mapping::OccupancyGrid& g, const std::vector<double>& p) {
+             const Eigen::Vector3d pt = vec3(p);
+             py::gil_scoped_release release;
+             const auto lock = g.readLock();
+             return g.staticRawOccupied(pt);
+           }, py::arg("point"), "Uninflated static-layer occupancy of the cell containing point.")
+      .def("inflated_occupied", [](const mapping::OccupancyGrid& g, const std::vector<double>& p) {
+             const Eigen::Vector3d pt(p[0], p[1], p[2]);
+             py::gil_scoped_release release;
+             const auto lock = g.readLock();
+             return g.inflatedOccupied(pt);
            }, py::arg("point"))
       .def("enable_depth_layer", [](mapping::OccupancyGrid& g, const std::vector<double>& lower,
                                     const std::vector<double>& upper, double p_hit, double p_miss, double p_min,
-                                    double p_max, double p_occ, double min_range, double max_range, int skip_pixel) {
-             g.enableDepthLayer(vec3(lower), vec3(upper),
-                                {p_hit, p_miss, p_min, p_max, p_occ, min_range, max_range, skip_pixel});
+                                    double p_max, double p_occ, double min_range, double max_range, int skip_pixel,
+                                    bool init_unknown, double depth_ttl_s, double depth_max_range_m,
+                                    double near_out_of_fov_keep_radius_m, double near_out_of_fov_max_ttl_s,
+                                    double depth_max_lifetime_s) {
+             const Eigen::Vector3d lo = vec3(lower);
+             const Eigen::Vector3d hi = vec3(upper);
+             const mapping::DepthLayerParams params{
+                 p_hit, p_miss, p_min, p_max, p_occ, min_range, max_range, skip_pixel,
+                 init_unknown, depth_ttl_s, depth_max_range_m,
+                 near_out_of_fov_keep_radius_m, near_out_of_fov_max_ttl_s,
+                 depth_max_lifetime_s};
+             py::gil_scoped_release release;
+             g.enableDepthLayer(lo, hi, params);
            }, py::arg("lower"), py::arg("upper"), py::arg("p_hit") = 0.65, py::arg("p_miss") = 0.35,
            py::arg("p_min") = 0.12, py::arg("p_max") = 0.90, py::arg("p_occ") = 0.80,
            py::arg("min_range") = 0.25, py::arg("max_range") = 3.0, py::arg("skip_pixel") = 1,
+           py::arg("init_unknown") = false, py::arg("depth_ttl_s") = 0.0, py::arg("depth_max_range_m") = 0.0,
+           py::arg("near_out_of_fov_keep_radius_m") = 0.0, py::arg("near_out_of_fov_max_ttl_s") = 0.0,
+           py::arg("depth_max_lifetime_s") = 0.0,
            "Allocate the depth layer over the box [lower, upper] (grid frame); cells start at p_min "
-           "(unknown = free) and are occupied while their probability >= p_occ.")
+           "(or UNKNOWN when init_unknown=True) and are occupied while their probability >= p_occ.")
       .def("clear_depth_layer", &mapping::OccupancyGrid::clearDepthLayer,
            py::call_guard<py::gil_scoped_release>())
+      .def("clear_sphere_known_free", [](mapping::OccupancyGrid& g,
+                                         const std::vector<double>& center,
+                                         double radius_m,
+                                         bool preserve_occupied) {
+             const Eigen::Vector3d c = vec3(center);
+             py::gil_scoped_release release;
+             return g.clearSphereKnownFree(c, radius_m, preserve_occupied);
+           }, py::arg("center"), py::arg("radius_m"), py::arg("preserve_occupied") = true,
+           "Initialize UNKNOWN cells within radius_m of center to KNOWN_FREE (never overwriting static "
+           "occupied cells, or depth-occupied cells when preserve_occupied=True). Returns cleared count.")
+      .def("hold_depth_ttl", &mapping::OccupancyGrid::holdDepthTtl,
+           py::arg("now_s") = -1.0,
+           py::call_guard<py::gil_scoped_release>(),
+           "Temporarily pause TTL-based expiry of depth-occupied cells (miss rays still clear).")
+      .def("resume_depth_ttl", &mapping::OccupancyGrid::resumeDepthTtl,
+           py::arg("now_s") = -1.0,
+           py::arg("refresh_timestamps") = true,
+           py::call_guard<py::gil_scoped_release>(),
+           "Resume depth TTL expiry and optionally refresh pre-hold occupied cells' timestamps to now_s "
+           "(or the latest integrated depth stamp when now_s < 0), capped by absolute max lifetime.")
+      .def_property_readonly("depth_ttl_held", [](const mapping::OccupancyGrid& g) {
+             py::gil_scoped_release release;
+             return g.depthTtlHeld();
+           },
+           "True while depth TTL expiry is paused.")
+      .def("expire_depth", &mapping::OccupancyGrid::expireDepth,
+           py::arg("now_s"),
+           py::call_guard<py::gil_scoped_release>(),
+           "Expire depth-occupied cells whose TTL has elapsed at now_s, independent of integrate_depth.")
+      .def("set_depth_source_profile", &mapping::OccupancyGrid::setDepthSourceProfile,
+           py::arg("source_id"), py::arg("profile"),
+           py::call_guard<py::gil_scoped_release>(),
+           "Configure DepthSourceModel for source_id from a named profile (gt/virtual, stereo, da3).")
+      .def("set_depth_source_timeout_ms", &mapping::OccupancyGrid::setDepthSourceTimeoutMs,
+           py::arg("source_id"), py::arg("timeout_ms"),
+           py::call_guard<py::gil_scoped_release>(),
+           "Configure per-source observation freshness timeout (ms) for coarse z-buffer retention.")
+      .def("invalidate_depth_source_observation", &mapping::OccupancyGrid::invalidateDepthSourceObservation,
+           py::arg("source_id"),
+           py::call_guard<py::gil_scoped_release>(),
+           "Invalidate and remove the coarse z-buffer observation for source_id.")
+      .def("depth_source_model", [](const mapping::OccupancyGrid& g, const std::string& source_id) {
+             mapping::DepthSourceModel m;
+             {
+               py::gil_scoped_release release;
+               m = g.depthSourceModel(source_id);
+             }
+             py::dict d;
+             d["p_hit"] = m.p_hit;
+             d["p_miss"] = m.p_miss;
+             d["spatial_filter"] = m.spatial_filter;
+             d["ratio_voting"] = m.ratio_voting;
+             d["pre_miss_exempt_m"] = m.pre_miss_exempt_m;
+             d["back_thickness_m"] = m.back_thickness_m;
+             d["allow_free_clear"] = m.allow_free_clear;
+             d["far_clear_m"] = m.far_clear_m;
+             d["max_range"] = m.max_range;
+             d["target_points_per_axis"] = m.target_points_per_axis;
+             d["frontal_close_wall_skip"] = m.frontal_close_wall_skip;
+             d["wall_gate_tol_hard"] = m.wall_gate.tol_hard_m;
+             d["wall_gate_tol_soft"] = m.wall_gate.tol_soft_m;
+             d["wall_gate_keep_cell"] = m.wall_gate.keep_cell_m;
+             return d;
+           }, py::arg("source_id") = "primary",
+           "Inspect the active DepthSourceModel dict for source_id.")
       .def("integrate_depth", [](mapping::OccupancyGrid& g,
                                  py::array_t<float, py::array::c_style | py::array::forcecast> depth,
                                  double fx, double fy, double cx, double cy,
                                  py::array_t<double, py::array::c_style | py::array::forcecast> rotation,
-                                 const std::vector<double>& origin) {
+                                 const std::vector<double>& origin,
+                                 double stamp_s,
+                                 bool allow_free_clear,
+                                 double min_range,
+                                 double max_range,
+                                 int skip_pixel,
+                                 const std::string& source_id) {
              if (depth.ndim() != 2) throw std::invalid_argument("depth must be (height, width)");
              const Eigen::Matrix3d r = rowMajor3(std::vector<double>(rotation.data(), rotation.data() + rotation.size()));
              const Eigen::Vector3d t = vec3(origin);
@@ -287,11 +368,15 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
              mapping::DepthIntegrationStats stats;
              {
                py::gil_scoped_release release;
-               stats = g.integrateDepth(data, width, height, fx, fy, cx, cy, r, t);
+               stats = g.integrateDepth(data, width, height, fx, fy, cx, cy, r, t, stamp_s,
+                                        allow_free_clear, min_range, max_range, skip_pixel, source_id);
              }
              return std::make_tuple(stats.points, stats.cells_updated, stats.cells_flipped);
            }, py::arg("depth"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
-           py::arg("rotation"), py::arg("origin"),
+           py::arg("rotation"), py::arg("origin"), py::arg("stamp_s") = -1.0,
+           py::arg("allow_free_clear") = true, py::arg("min_range") = -1.0,
+           py::arg("max_range") = -1.0, py::arg("skip_pixel") = 0,
+           py::arg("source_id") = "primary",
            "Integrate one (height, width) z-depth image in the optical frame (REP 117: -inf too close, "
            "+inf nothing within max_range, NaN invalid). rotation: optical -> grid frame, row-major; "
            "rotation may also be 3x3; origin: camera position. Returns (points, cells_updated, cells_flipped).")
@@ -300,13 +385,63 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
              return g.snapshot();
            }, "Consistent copy for a long read (a solve), so depth integration is not blocked meanwhile.")
       .def("last_integration_timing", [](const mapping::OccupancyGrid& g) {
+             py::gil_scoped_release release;
              const auto lock = g.readLock();
              return g.lastIntegrationTiming();
            }, "(lock_wait_s, integrate_s) of the last integrate_depth (steady clock).")
-      .def("depth_occupied", [](const mapping::OccupancyGrid& g, const std::vector<double>& p) {
+      .def("last_integration_prep_s", [](const mapping::OccupancyGrid& g) {
+             py::gil_scoped_release release;
              const auto lock = g.readLock();
-             return g.depthOccupied(vec3(p));
+             return g.lastIntegrationPrepS();
+           }, "Lock-free preprocessing time (s) of the last integrate_depth (steady clock).")
+      .def("last_integration_stats", [](const mapping::OccupancyGrid& g, const std::string& source_id) {
+             mapping::DepthIntegrationStats s;
+             {
+               py::gil_scoped_release release;
+               const auto lock = g.readLock();
+               s = g.lastIntegrationStats(source_id);
+             }
+             py::dict d;
+             d["points"] = s.points;
+             d["cells_updated"] = s.cells_updated;
+             d["cells_flipped"] = s.cells_flipped;
+             d["cells_expired"] = s.cells_expired;
+             d["lock_wait_s"] = s.lock_wait_s;
+             d["integrate_s"] = s.integrate_s;
+             d["prep_s"] = s.prep_s;
+             d["wall_gate_total_rays"] = s.wall_gate_total_rays;
+             d["wall_gate_blocked"] = s.wall_gate_blocked;
+             d["wall_gate_anchor_kept"] = s.wall_gate_anchor_kept;
+             return d;
+           }, py::arg("source_id") = "",
+           "DepthIntegrationStats dict for source_id (or most recently integrated source when empty).")
+      .def("depth_occupied", [](const mapping::OccupancyGrid& g, const std::vector<double>& p) {
+             const Eigen::Vector3d pt = vec3(p);
+             py::gil_scoped_release release;
+             const auto lock = g.readLock();
+             return g.depthOccupied(pt);
            }, py::arg("point"), "Depth-layer occupancy of the cell containing point, without inflation.")
+      .def("depth_state", [](const mapping::OccupancyGrid& g, const std::vector<double>& p) {
+             const Eigen::Vector3d pt = vec3(p);
+             py::gil_scoped_release release;
+             const auto lock = g.readLock();
+             return g.depthState(pt);
+           }, py::arg("point"), "Depth-layer state of the cell containing point: 0=FREE, 1=UNKNOWN, 2=OCCUPIED.")
+      .def("visible_free_distance", [](const mapping::OccupancyGrid& g, const std::vector<double>& origin,
+                                       const std::vector<double>& direction, double max_range,
+                                       bool stop_at_unknown, bool check_inflated,
+                                       int unknown_gap_tolerance_cells) {
+             const Eigen::Vector3d orig = vec3(origin);
+             const Eigen::Vector3d dir = vec3(direction);
+             py::gil_scoped_release release;
+             const auto lock = g.readLock();
+             return g.visibleFreeDistance(orig, dir, max_range,
+                                          stop_at_unknown, check_inflated,
+                                          unknown_gap_tolerance_cells);
+           }, py::arg("origin"), py::arg("direction"), py::arg("max_range") = 2.5,
+           py::arg("stop_at_unknown") = true, py::arg("check_inflated") = false,
+           py::arg("unknown_gap_tolerance_cells") = 0,
+           "Raycast visible KNOWN_FREE distance along direction from origin up to max_range.")
       .def("depth_occupied_cells", [](const mapping::OccupancyGrid& g) {
              std::vector<Eigen::Vector3d> centers;
              {
@@ -321,7 +456,158 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
              for (size_t i = 0; i < centers.size(); i++)
                for (int k = 0; k < 3; k++) view(i, k) = centers[i](k);
              return out;
-           }, "(N, 3) centers of the depth-occupied cells.");
+           }, "(N, 3) centers of the depth-occupied cells.")
+      .def("depth_occupied_cells_with_source_masks", [](const mapping::OccupancyGrid& g) {
+             std::pair<std::vector<Eigen::Vector3d>, std::vector<std::uint8_t>> res;
+             {
+               py::gil_scoped_release release;
+               const auto lock = g.readLock();
+               res = g.depthOccupiedCellsWithSourceMasks();
+             }
+             const auto& centers = res.first;
+             const auto& masks = res.second;
+             py::array_t<double> out_centers(
+                 {static_cast<py::ssize_t>(centers.size()), static_cast<py::ssize_t>(3)},
+                 {static_cast<py::ssize_t>(3 * sizeof(double)), static_cast<py::ssize_t>(sizeof(double))});
+             py::array_t<std::uint8_t> out_masks(
+                 {static_cast<py::ssize_t>(masks.size())},
+                 {static_cast<py::ssize_t>(sizeof(std::uint8_t))});
+             auto c_view = out_centers.mutable_unchecked<2>();
+             auto m_view = out_masks.mutable_unchecked<1>();
+             for (size_t i = 0; i < centers.size(); i++) {
+               for (int k = 0; k < 3; k++) c_view(i, k) = centers[i](k);
+               m_view(i) = masks[i];
+             }
+             return std::make_pair(out_centers, out_masks);
+           }, "Return ((N, 3) centers, (N,) uint8 source_mask) for depth-occupied cells.")
+      .def_property_readonly_static("SOURCE_MASK_GT", [](const py::object&) { return mapping::kSourceMaskGt; })
+      .def_property_readonly_static("SOURCE_MASK_STEREO", [](const py::object&) { return mapping::kSourceMaskStereo; })
+      .def_property_readonly_static("SOURCE_MASK_DA3", [](const py::object&) { return mapping::kSourceMaskDa3; })
+      .def("depth_log_odds", [](const mapping::OccupancyGrid& g, const std::vector<double>& p) {
+             const Eigen::Vector3d pt = vec3(p);
+             py::gil_scoped_release release;
+             const auto lock = g.readLock();
+             return g.depthLogOdds(pt);
+           }, py::arg("point"), "Raw depth log-odds of the cell containing point, or NaN if outside.")
+      .def("set_wall_gate_config", [](mapping::OccupancyGrid& g, bool enabled,
+                                      double tol_hard_m, double tol_soft_m, double keep_cell_m) {
+             mapping::WallGateConfig cfg;
+             cfg.enabled = enabled;
+             cfg.tol_hard_m = tol_hard_m;
+             cfg.tol_soft_m = tol_soft_m;
+             cfg.keep_cell_m = keep_cell_m;
+             py::gil_scoped_release release;
+             g.setWallGateConfig(cfg);
+           }, py::arg("enabled") = false, py::arg("tol_hard_m") = 0.12,
+           py::arg("tol_soft_m") = 0.20, py::arg("keep_cell_m") = 0.15,
+           "Configure the 2-band ESDF wall gate inside integrate_depth (default OFF).")
+      .def("wall_gate_config", [](const mapping::OccupancyGrid& g) {
+             mapping::WallGateConfig cfg;
+             {
+               py::gil_scoped_release release;
+               cfg = g.wallGateConfig();
+             }
+             py::dict d;
+             d["enabled"] = cfg.enabled;
+             d["tol_hard_m"] = cfg.tol_hard_m;
+             d["tol_soft_m"] = cfg.tol_soft_m;
+             d["keep_cell_m"] = cfg.keep_cell_m;
+             return d;
+           }, "Current 2-band ESDF wall-gate configuration dict.")
+      .def("set_wall_gate_esdf", [](mapping::OccupancyGrid& g,
+                                    py::array_t<float, py::array::c_style | py::array::forcecast> values,
+                                    const std::vector<double>& origin,
+                                    double resolution,
+                                    std::optional<py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>> interior_mask) {
+             if (values.ndim() != 3) throw std::invalid_argument("values must be a 3D float32 array");
+             mapping::EsdfView view;
+             view.data = values.data();
+             view.nx = static_cast<int>(values.shape(0));
+             view.ny = static_cast<int>(values.shape(1));
+             view.nz = static_cast<int>(values.shape(2));
+             view.origin = vec3(origin);
+             view.resolution = resolution;
+             if (interior_mask.has_value()) {
+               if (interior_mask->ndim() != 3 ||
+                   interior_mask->shape(0) != values.shape(0) ||
+                   interior_mask->shape(1) != values.shape(1) ||
+                   interior_mask->shape(2) != values.shape(2)) {
+                 throw std::invalid_argument("interior_mask must match values shape (nx, ny, nz)");
+               }
+               view.interior_mask = interior_mask->data();
+             }
+             py::gil_scoped_release release;
+             g.setWallGateEsdf(view);
+           }, py::arg("values"), py::arg("origin"), py::arg("resolution"),
+           py::arg("interior_mask") = py::none(),
+           "Attach an immutable copy of the static ESDF and optional interior uint8 mask for wall gating.")
+      .def("clear_wall_gate_esdf", &mapping::OccupancyGrid::clearWallGateEsdf,
+           py::call_guard<py::gil_scoped_release>())
+      .def("wall_gate_stats", [](const mapping::OccupancyGrid& g) {
+             mapping::WallGateStats s;
+             {
+               py::gil_scoped_release release;
+               s = g.wallGateStats();
+             }
+             py::dict d;
+             d["total_rays"] = s.total_rays;
+             d["blocked_wall_hits"] = s.blocked_wall_hits;
+             d["anchor_kept_hits"] = s.anchor_kept_hits;
+             d["direct_hits"] = s.direct_hits;
+             d["unmasked_hits"] = s.unmasked_hits;
+             return d;
+           }, "Cumulative wall-gate statistics dict.")
+      .def("last_wall_gate_stats", [](const mapping::OccupancyGrid& g) {
+             mapping::WallGateStats s;
+             {
+               py::gil_scoped_release release;
+               s = g.lastWallGateStats();
+             }
+             py::dict d;
+             d["total_rays"] = s.total_rays;
+             d["blocked_wall_hits"] = s.blocked_wall_hits;
+             d["anchor_kept_hits"] = s.anchor_kept_hits;
+             d["direct_hits"] = s.direct_hits;
+             d["unmasked_hits"] = s.unmasked_hits;
+             return d;
+           }, "Last-frame wall-gate statistics dict.")
+      .def("reset_wall_gate_stats", &mapping::OccupancyGrid::resetWallGateStats,
+           py::call_guard<py::gil_scoped_release>());
+  m.def("build_interior_mask", [](py::array_t<float, py::array::c_style | py::array::forcecast> values,
+                                  const std::vector<double>& origin,
+                                  double resolution,
+                                  const std::vector<double>& seed,
+                                  bool clamp_to_occupied_aabb,
+                                  int wall_shell_voxels,
+                                  float wall_eps) {
+          if (values.ndim() != 3) throw std::invalid_argument("values must be a 3D float32 array");
+          mapping::EsdfView view;
+          view.data = values.data();
+          view.nx = static_cast<int>(values.shape(0));
+          view.ny = static_cast<int>(values.shape(1));
+          view.nz = static_cast<int>(values.shape(2));
+          view.origin = vec3(origin);
+          view.resolution = resolution;
+          std::vector<std::uint8_t> mask;
+          {
+            py::gil_scoped_release release;
+            mask = mapping::buildInteriorMask(view, vec3(seed), clamp_to_occupied_aabb,
+                                              wall_shell_voxels, wall_eps);
+          }
+          const py::ssize_t nx = values.shape(0), ny = values.shape(1), nz = values.shape(2);
+          py::array_t<std::uint8_t> out({nx, ny, nz},
+                                        {ny * nz * static_cast<py::ssize_t>(sizeof(std::uint8_t)),
+                                         nz * static_cast<py::ssize_t>(sizeof(std::uint8_t)),
+                                         static_cast<py::ssize_t>(sizeof(std::uint8_t))});
+          if (mask.size() == static_cast<std::size_t>(nx * ny * nz))
+            std::copy(mask.begin(), mask.end(), out.mutable_data());
+          else
+            std::fill(out.mutable_data(), out.mutable_data() + nx * ny * nz, 0);
+          return out;
+        }, py::arg("values"), py::arg("origin"), py::arg("resolution"), py::arg("seed"),
+        py::arg("clamp_to_occupied_aabb") = true, py::arg("wall_shell_voxels") = 2,
+        py::arg("wall_eps") = 1e-6f,
+        "Build a 3D uint8 interior connected free-space flood-fill mask from an ESDF grid.");
   py::class_<perception::DepthRenderer>(m, "DepthRenderer",
       "Pinhole depth rendering by voxel ray traversal against a static map, voxel shapes and boxes.")
       .def(py::init<>())
@@ -341,10 +627,6 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
            "(height, width) float32 optical-axis depth, NaN where nothing is hit within max_range. "
            "rotation: optical frame -> world, row-major. instances: (shape_id, rotation, translation), "
            "boxes: (center, half_extent, rotation).");
-  m.def("crop_octomap", &sobits_intball2_gnc::mapping::cropOctomap, py::arg("src"), py::arg("dst"),
-        py::arg("lo"), py::arg("hi"),
-        "Write the occupied voxels of the OctoMap .bt `src` inside the box [lo, hi] to `dst`. "
-        "Returns the number of finest-resolution voxels written.");
   m.def("load_octomap_points", [](const std::string& path) {
           double resolution = 0.0;
           std::vector<double> points = sobits_intball2_gnc::mapping::octomapOccupiedPoints(path, resolution);
@@ -356,12 +638,7 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
           return perception::surfaceVoxelCenters(perception::loadDaeTriangles(path), resolution);
         }, py::arg("path"), py::arg("resolution"),
         "Voxelize a Collada mesh surface for the offline virtual-depth renderer.");
-  m.def("firi_corridor_planes", &firi_corridor_planes, py::call_guard<py::gil_scoped_release>(),
-        py::arg("route_flat"), py::arg("obstacle_points_flat"), py::arg("inflation"),
-        py::arg("lower"), py::arg("upper"), py::arg("local_margin") = -1.0,
-        "Generate FIRI half-spaces as [segment,nx,ny,nz,b] x n from an in-memory point cloud; "
-        "local_margin >= 0 restricts each corridor to its segment bounding box plus that margin.");
-  m.def("rebound_pairs", &rebound_pairs,
+  m.def("rebound_pairs", &rebound_pairs, py::call_guard<py::gil_scoped_release>(),
         py::arg("grid"), py::arg("segment_times"), py::arg("coeffs_flat"), py::arg("max_vel"),
         py::arg("touch_goal") = false, py::arg("obstacle_pairs") = std::vector<double>{},
         "Fine collision check and rebound pairs (Zhou et al., RA-L 2021) on a plan_minco result "
@@ -474,6 +751,9 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
            py::arg("v_ref"), py::arg("a_ref"),
            "q is the body attitude [x, y, z, w] in the reference frame; returns body-frame force.")
       .def("reset", &control::JaxaPositionController::reset)
+      .def("set_freeze_integral", &control::JaxaPositionController::setFreezeIntegral,
+           py::arg("freeze"))
+      .def_property_readonly("freeze_integral", &control::JaxaPositionController::freezeIntegral)
       .def_property_readonly("integral", [](const control::JaxaPositionController &c) {
              return toList(c.integral());
            });
@@ -555,8 +835,14 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
            "to the whole box on failure; 0 (the default) searches the whole box once.")
       .def("search", [](guidance::GlobalAStar &a, const std::vector<double> &start,
                         const std::vector<double> &goal) {
+             const Eigen::Vector3d s = toVec3(start, "start");
+             const Eigen::Vector3d g = toVec3(goal, "goal");
              std::vector<Eigen::Vector3d> path;
-             const auto result = a.search(toVec3(start, "start"), toVec3(goal, "goal"), path);
+             const auto result = [&]() {
+               py::gil_scoped_release release;
+               std::shared_lock<std::shared_mutex> grid_lock = a.grid().readLock();
+               return a.search(s, g, path);
+             }();
              std::vector<std::vector<double>> out;
              out.reserve(path.size());
              for (const Eigen::Vector3d &p : path)
@@ -566,7 +852,243 @@ PYBIND11_MODULE(sobits_intball2_gnc_cpp, m) {
              return std::make_pair(result, out);
            }, py::arg("start"), py::arg("goal"),
            "(Result, [[x, y, z], ...]); the path is empty unless the result is Success.")
+      .def("set_start_heading_bias", [](guidance::GlobalAStar &a, const std::vector<double> &velocity,
+                                        double weight, double radius_m, double min_speed_mps) {
+             a.setStartHeadingBias(toVec3(velocity, "velocity"), weight, radius_m, min_speed_mps);
+           }, py::arg("velocity"), py::arg("weight") = 1.5,
+           py::arg("radius_m") = 0.60, py::arg("min_speed_mps") = 0.03,
+           "Apply a soft penalty to reverse-heading expansions near the start cell.")
+      .def("clear_start_heading_bias", &guidance::GlobalAStar::clearStartHeadingBias,
+           "Disable start-heading reverse expansion penalty.")
+      .def("set_clearance_config", [](guidance::GlobalAStar &a, bool enabled,
+                                      double static_weight, double static_radius_m,
+                                      double dynamic_weight, double dynamic_radius_m,
+                                      double power) {
+             guidance::GlobalAStarClearanceConfig cfg;
+             cfg.enabled = enabled;
+             cfg.static_weight = static_weight;
+             cfg.static_radius_m = static_radius_m;
+             cfg.dynamic_weight = dynamic_weight;
+             cfg.dynamic_radius_m = dynamic_radius_m;
+             cfg.power = power;
+             a.setClearanceConfig(cfg);
+           }, py::arg("enabled") = false, py::arg("static_weight") = 1.0,
+           py::arg("static_radius_m") = 0.50, py::arg("dynamic_weight") = 4.0,
+           py::arg("dynamic_radius_m") = 0.80, py::arg("power") = 2.0,
+           "Configure optional clearance-aware soft cost (default OFF).")
+      .def("clearance_config", [](const guidance::GlobalAStar &a) {
+             const auto &cfg = a.clearanceConfig();
+             py::dict d;
+             d["enabled"] = cfg.enabled;
+             d["static_weight"] = cfg.static_weight;
+             d["static_radius_m"] = cfg.static_radius_m;
+             d["dynamic_weight"] = cfg.dynamic_weight;
+             d["dynamic_radius_m"] = cfg.dynamic_radius_m;
+             d["power"] = cfg.power;
+             return d;
+           }, "Current GlobalAStar clearance configuration dict.")
+      .def("set_esdf", [](guidance::GlobalAStar &a,
+                          py::array_t<float, py::array::c_style | py::array::forcecast> values,
+                          const std::vector<double> &origin,
+                          double resolution,
+                          std::optional<py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>> interior_mask) {
+             if (values.ndim() != 3) throw std::invalid_argument("values must be a 3D float32 array");
+             mapping::EsdfView view;
+             view.data = values.data();
+             view.nx = static_cast<int>(values.shape(0));
+             view.ny = static_cast<int>(values.shape(1));
+             view.nz = static_cast<int>(values.shape(2));
+             view.origin = vec3(origin);
+             view.resolution = resolution;
+             if (interior_mask.has_value()) {
+               if (interior_mask->ndim() != 3 ||
+                   interior_mask->shape(0) != values.shape(0) ||
+                   interior_mask->shape(1) != values.shape(1) ||
+                   interior_mask->shape(2) != values.shape(2)) {
+                 throw std::invalid_argument("interior_mask must match values shape (nx, ny, nz)");
+               }
+               view.interior_mask = interior_mask->data();
+             }
+             a.setEsdf(view);
+           }, py::arg("values"), py::arg("origin"), py::arg("resolution"),
+           py::arg("interior_mask") = py::none(),
+           "Attach an immutable copy of the static ESDF and optional interior uint8 mask for clearance-aware A*.")
+      .def("clear_esdf", &guidance::GlobalAStar::clearEsdf)
+      .def("has_esdf", &guidance::GlobalAStar::hasEsdf)
       .def_property_readonly("last_expansions", &guidance::GlobalAStar::lastExpansions)
       .def_property_readonly("last_widened", &guidance::GlobalAStar::lastWidened)
       .def_property_readonly("max_expansions", &guidance::GlobalAStar::maxExpansions);
+
+  py::class_<mapping::EsdfStorage, std::shared_ptr<mapping::EsdfStorage>>(m, "EsdfView",
+      "Owning 3D float32 ESDF grid view with optional interior uint8 mask.")
+      .def(py::init([](py::array_t<float, py::array::c_style | py::array::forcecast> values,
+                       const std::vector<double>& origin,
+                       double resolution,
+                       std::optional<py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>> interior_mask) {
+             if (values.ndim() != 3)
+               throw std::invalid_argument("values must be a 3D float32 array");
+             const int nx = static_cast<int>(values.shape(0));
+             const int ny = static_cast<int>(values.shape(1));
+             const int nz = static_cast<int>(values.shape(2));
+             const std::size_t n =
+                 static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny) * static_cast<std::size_t>(nz);
+             auto storage = std::make_shared<mapping::EsdfStorage>();
+             storage->values.assign(values.data(), values.data() + n);
+             if (interior_mask.has_value()) {
+               if (interior_mask->ndim() != 3 ||
+                   interior_mask->shape(0) != values.shape(0) ||
+                   interior_mask->shape(1) != values.shape(1) ||
+                   interior_mask->shape(2) != values.shape(2)) {
+                 throw std::invalid_argument("interior_mask must match values shape (nx, ny, nz)");
+               }
+               storage->interior_mask.assign(interior_mask->data(), interior_mask->data() + n);
+             }
+             storage->bindView(nx, ny, nz, vec3(origin), resolution);
+             if (!storage->view.valid())
+               throw std::invalid_argument("Invalid ESDF parameters");
+             return storage;
+           }),
+           py::arg("values"), py::arg("origin"), py::arg("resolution"),
+           py::arg("interior_mask") = py::none())
+      .def("valid", [](const mapping::EsdfStorage& s) { return s.view.valid(); })
+      .def("has_interior_mask", [](const mapping::EsdfStorage& s) { return s.view.hasInteriorMask(); })
+      .def("in_bounds", [](const mapping::EsdfStorage& s, const std::vector<double>& p) {
+             return s.view.inBounds(vec3(p));
+           }, py::arg("point"))
+      .def("is_interior", [](const mapping::EsdfStorage& s, const std::vector<double>& p) {
+             return s.view.isInterior(vec3(p));
+           }, py::arg("point"))
+      .def("query_trilinear", [](const mapping::EsdfStorage& s, const std::vector<double>& p) {
+             return s.view.queryTrilinear(vec3(p));
+           }, py::arg("point"))
+      .def("distance", [](const mapping::EsdfStorage& s, const std::vector<double>& p) {
+             return s.view.queryTrilinear(vec3(p));
+           }, py::arg("point"))
+      .def_property_readonly("nx", [](const mapping::EsdfStorage& s) { return s.view.nx; })
+      .def_property_readonly("ny", [](const mapping::EsdfStorage& s) { return s.view.ny; })
+      .def_property_readonly("nz", [](const mapping::EsdfStorage& s) { return s.view.nz; })
+      .def_property_readonly("resolution", [](const mapping::EsdfStorage& s) { return s.view.resolution; })
+      .def_property_readonly("origin", [](const mapping::EsdfStorage& s) {
+             return sobits_intball2_gnc::python_bindings::fromVector(s.view.origin);
+           });
+
+  namespace gcom = sobits_intball2_gnc::guidance::common;
+  namespace pb = sobits_intball2_gnc::python_bindings;
+
+  py::class_<gcom::BackupTrajectoryConfig>(m, "BackupTrajectoryConfig",
+      "Configuration for closed-form 5th-order Hermite backup trajectories (pi_stop).")
+      .def(py::init([](double t_min_s, double t_max_s, int num_duration_candidates,
+                       double sample_dt_s, int min_samples, double static_clearance_m,
+                       double human_clearance_m, bool require_known_free,
+                       double brake_vel_coeff, double brake_acc_coeff,
+                       bool allow_shorter_brake, int binary_refine_iters,
+                       double voxel_half_res_m, bool check_inflated_occupancy,
+                       int unknown_gap_tolerance_cells, bool allow_unknown_fallback) {
+             gcom::BackupTrajectoryConfig cfg;
+             cfg.t_min_s = t_min_s;
+             cfg.t_max_s = t_max_s;
+             cfg.num_duration_candidates = num_duration_candidates;
+             cfg.sample_dt_s = sample_dt_s;
+             cfg.min_samples = min_samples;
+             cfg.static_clearance_m = static_clearance_m;
+             cfg.human_clearance_m = human_clearance_m;
+             cfg.require_known_free = require_known_free;
+             cfg.brake_vel_coeff = brake_vel_coeff;
+             cfg.brake_acc_coeff = brake_acc_coeff;
+             cfg.allow_shorter_brake = allow_shorter_brake;
+             cfg.binary_refine_iters = binary_refine_iters;
+             cfg.voxel_half_res_m = voxel_half_res_m;
+             cfg.check_inflated_occupancy = check_inflated_occupancy;
+             cfg.unknown_gap_tolerance_cells = unknown_gap_tolerance_cells;
+             cfg.allow_unknown_fallback = allow_unknown_fallback;
+             return cfg;
+           }),
+           py::arg("t_min_s") = 0.3,
+           py::arg("t_max_s") = 12.0,
+           py::arg("num_duration_candidates") = 40,
+           py::arg("sample_dt_s") = 0.02,
+           py::arg("min_samples") = 20,
+           py::arg("static_clearance_m") = 0.15,
+           py::arg("human_clearance_m") = 0.22,
+           py::arg("require_known_free") = true,
+           py::arg("brake_vel_coeff") = 0.4,
+           py::arg("brake_acc_coeff") = 0.05,
+           py::arg("allow_shorter_brake") = true,
+           py::arg("binary_refine_iters") = 4,
+           py::arg("voxel_half_res_m") = 0.0,
+           py::arg("check_inflated_occupancy") = true,
+           py::arg("unknown_gap_tolerance_cells") = 0,
+           py::arg("allow_unknown_fallback") = false)
+      .def_readwrite("t_min_s", &gcom::BackupTrajectoryConfig::t_min_s)
+      .def_readwrite("t_max_s", &gcom::BackupTrajectoryConfig::t_max_s)
+      .def_readwrite("num_duration_candidates", &gcom::BackupTrajectoryConfig::num_duration_candidates)
+      .def_readwrite("sample_dt_s", &gcom::BackupTrajectoryConfig::sample_dt_s)
+      .def_readwrite("min_samples", &gcom::BackupTrajectoryConfig::min_samples)
+      .def_readwrite("static_clearance_m", &gcom::BackupTrajectoryConfig::static_clearance_m)
+      .def_readwrite("human_clearance_m", &gcom::BackupTrajectoryConfig::human_clearance_m)
+      .def_readwrite("require_known_free", &gcom::BackupTrajectoryConfig::require_known_free)
+      .def_readwrite("brake_vel_coeff", &gcom::BackupTrajectoryConfig::brake_vel_coeff)
+      .def_readwrite("brake_acc_coeff", &gcom::BackupTrajectoryConfig::brake_acc_coeff)
+      .def_readwrite("allow_shorter_brake", &gcom::BackupTrajectoryConfig::allow_shorter_brake)
+      .def_readwrite("binary_refine_iters", &gcom::BackupTrajectoryConfig::binary_refine_iters)
+      .def_readwrite("voxel_half_res_m", &gcom::BackupTrajectoryConfig::voxel_half_res_m)
+      .def_readwrite("check_inflated_occupancy", &gcom::BackupTrajectoryConfig::check_inflated_occupancy)
+      .def_readwrite("unknown_gap_tolerance_cells", &gcom::BackupTrajectoryConfig::unknown_gap_tolerance_cells)
+      .def_readwrite("allow_unknown_fallback", &gcom::BackupTrajectoryConfig::allow_unknown_fallback);
+
+  py::class_<gcom::BackupTrajectoryResult>(m, "BackupTrajectoryResult",
+      "Result of a closed-form 5th-order Hermite backup trajectory (pi_stop).")
+      .def_readonly("ok", &gcom::BackupTrajectoryResult::ok)
+      .def_readonly("mode", &gcom::BackupTrajectoryResult::mode)
+      .def_readonly("duration", &gcom::BackupTrajectoryResult::duration)
+      .def_property_readonly("p0", [](const gcom::BackupTrajectoryResult& r) { return pb::fromVector(r.p0); })
+      .def_property_readonly("v0", [](const gcom::BackupTrajectoryResult& r) { return pb::fromVector(r.v0); })
+      .def_property_readonly("a0", [](const gcom::BackupTrajectoryResult& r) { return pb::fromVector(r.a0); })
+      .def_property_readonly("pf", [](const gcom::BackupTrajectoryResult& r) { return pb::fromVector(r.pf); })
+      .def_property_readonly("coeffs", [](const gcom::BackupTrajectoryResult& r) { return pb::fromMatrix(r.coeffs); })
+      .def_readonly("min_static_clearance_m", &gcom::BackupTrajectoryResult::min_static_clearance_m)
+      .def_readonly("min_dynamic_clearance_m", &gcom::BackupTrajectoryResult::min_dynamic_clearance_m)
+      .def_readonly("max_wrench_usage", &gcom::BackupTrajectoryResult::max_wrench_usage)
+      .def_readonly("reason", &gcom::BackupTrajectoryResult::reason)
+      .def("evaluate", [](const gcom::BackupTrajectoryResult& r, double t) {
+             const auto st = r.evaluate(t);
+             return py::make_tuple(pb::fromVector(st.pos), pb::fromVector(st.vel),
+                                   pb::fromVector(st.acc), pb::fromVector(st.jerk));
+           }, py::arg("t"),
+           "Evaluate (pos, vel, acc, jerk) at time t [s], clamping to (pf, 0, 0, 0) for t >= duration.");
+
+  m.def("generate_stop_trajectory",
+        [](const pb::ArrayIn& p0,
+           const pb::ArrayIn& v0,
+           const pb::ArrayIn& a0,
+           const pb::ArrayIn& quat_xyzw,
+           double mass,
+           const pb::ArrayIn& wrench_H,
+           const pb::ArrayIn& wrench_g,
+           double rho_stop,
+           const mapping::OccupancyGrid* grid,
+           const mapping::EsdfStorage* esdf,
+           const std::optional<gcom::BackupTrajectoryConfig>& config) {
+          const Eigen::Vector3d p0_e = pb::toEigenVector3d(p0, "p0");
+          const Eigen::Vector3d v0_e = pb::toEigenVector3d(v0, "v0");
+          const Eigen::Vector3d a0_e = pb::toEigenVector3d(a0, "a0");
+          const Eigen::Matrix3d R_e = toRotFromQuatOrMat(quat_xyzw, "quat_xyzw");
+          const Eigen::MatrixXd H_e = pb::toEigenMatrix<Eigen::MatrixXd>(wrench_H, "wrench_H");
+          const Eigen::VectorXd g_e = pb::toEigenVectorXd(wrench_g, "wrench_g");
+          const gcom::BackupTrajectoryConfig cfg = config.value_or(gcom::BackupTrajectoryConfig{});
+          const mapping::EsdfView* esdf_view = (esdf != nullptr && esdf->view.valid()) ? &esdf->view : nullptr;
+          py::gil_scoped_release release;
+          std::shared_lock<std::shared_mutex> grid_lock;
+          if (grid != nullptr) grid_lock = grid->readLock();
+          return gcom::generateStopTrajectory(
+              p0_e, v0_e, a0_e, R_e, mass, H_e, g_e, rho_stop, grid, esdf_view, cfg);
+        },
+        py::arg("p0"), py::arg("v0"), py::arg("a0"), py::arg("quat_xyzw"),
+        py::arg("mass"), py::arg("wrench_H"), py::arg("wrench_g"),
+        py::arg("rho_stop") = 0.88,
+        py::arg("grid") = nullptr,
+        py::arg("esdf") = nullptr,
+        py::arg("config") = std::nullopt,
+        "Generate shortest-duration feasible 5th-order Hermite stop trajectory (pi_stop). "
+        "quat_xyzw accepts [x, y, z, w] or a 3x3 body-to-world rotation matrix.");
 }

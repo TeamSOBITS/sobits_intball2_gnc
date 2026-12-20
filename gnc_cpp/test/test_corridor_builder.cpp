@@ -78,6 +78,20 @@ inline void recordFailure(const char* file, int line, const std::string& msg)
     }                                                                                         \
   } while (0)
 
+#define ASSERT_EQ(a, b)                                                                       \
+  do                                                                                          \
+  {                                                                                           \
+    const auto _va = (a);                                                                     \
+    const auto _vb = (b);                                                                     \
+    if (!(_va == _vb))                                                                        \
+    {                                                                                         \
+      std::ostringstream _oss;                                                                \
+      _oss << "ASSERT_EQ failed: " #a " (" << _va << ") != " #b " (" << _vb << ")";           \
+      standalone_test::recordFailure(__FILE__, __LINE__, _oss.str());                         \
+      return;                                                                                 \
+    }                                                                                         \
+  } while (0)
+
 #define EXPECT_GT(a, b)                                                                       \
   do                                                                                          \
   {                                                                                           \
@@ -1042,6 +1056,256 @@ TEST(CorridorBuilderTest, Cb01_TimingSanity5000Points)
     }
     EXPECT_LT(avg_ms, max_avg_ms);
     EXPECT_GT(min_ovlp, 0.01);
+  }
+}
+
+TEST(CorridorBuilderPhase2A, PerLayerRelaxedAndHumanHardFloorRejection)
+{
+  Eigen::MatrixXd wps(2, 3);
+  wps << 0.0, 0.0, 0.0,
+         2.0, 0.0, 0.0;
+
+  // Layer 0 (human/dynamic, infl=0.40 m): point at y=0.19 m -> raw_offset = 0.185 m (< 0.22 m).
+  // Layer 1 (static wall, infl=0.20 m): point at y=-0.19 m -> raw_offset = 0.185 m (allowed down to 0.125 m).
+  Eigen::MatrixXd human_close(1, 3);
+  human_close << 1.0, 0.19, 0.0;
+  Eigen::MatrixXd wall_close(1, 3);
+  wall_close << 1.0, -0.19, 0.0;
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers = {
+      {human_close, 0.40},
+      {wall_close, 0.20},
+  };
+
+  // 1) Default OFF (human_hard_floor_m = 0.0): v1.0 behavior succeeds and tracks n_relaxed_by_layer.
+  for (const SfcBackend backend : {SfcBackend::kBox, SfcBackend::kFiri})
+  {
+    CorridorBuildConfig cfg_off;
+    cfg_off.sfc_backend = backend;
+    cfg_off.min_safe_clearance_m = 0.125;
+    cfg_off.human_hard_floor_m = 0.0;
+    const CorridorBuildResult res_off = buildCorridorPlanesFromPoints(wps, layers, cfg_off);
+    ASSERT_TRUE(res_off.ok);
+    ASSERT_EQ(res_off.n_relaxed_by_layer.size(), 2u);
+    EXPECT_GT(res_off.n_relaxed, 0);
+    EXPECT_EQ(res_off.n_relaxed_by_layer[0] + res_off.n_relaxed_by_layer[1], res_off.n_relaxed);
+
+    // 2) Enabled (human_hard_floor_m = 0.22 m): rejects when human layer breaches 0.22 m.
+    CorridorBuildConfig cfg_on = cfg_off;
+    cfg_on.human_hard_floor_m = 0.22;
+    cfg_on.human_layer_index = 0;
+    const CorridorBuildResult res_reject = buildCorridorPlanesFromPoints(wps, layers, cfg_on);
+    EXPECT_FALSE(res_reject.ok);
+  }
+
+  // 3) Human at y=0.30 m (raw_offset = 0.295 m >= 0.22 m) + static wall at y=-0.19 m:
+  //    both relax safely, human_hard_floor_m = 0.22 m succeeds, and both layers increment n_relaxed_by_layer.
+  Eigen::MatrixXd human_ok(1, 3);
+  human_ok << 1.0, 0.30, 0.0;
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers_ok = {
+      {human_ok, 0.40},
+      {wall_close, 0.20},
+  };
+  for (const SfcBackend backend : {SfcBackend::kBox, SfcBackend::kFiri})
+  {
+    CorridorBuildConfig cfg_ok;
+    cfg_ok.sfc_backend = backend;
+    cfg_ok.min_safe_clearance_m = 0.125;
+    cfg_ok.human_hard_floor_m = 0.22;
+    cfg_ok.human_layer_index = 0;
+    const CorridorBuildResult res_ok = buildCorridorPlanesFromPoints(wps, layers_ok, cfg_ok);
+    ASSERT_TRUE(res_ok.ok);
+    ASSERT_EQ(res_ok.n_relaxed_by_layer.size(), 2u);
+    EXPECT_GE(res_ok.n_relaxed_by_layer[0], 1);
+    EXPECT_EQ(res_ok.n_relaxed_by_layer[0] + res_ok.n_relaxed_by_layer[1], res_ok.n_relaxed);
+  }
+}
+
+
+TEST(CorridorBuilderTest, Pillar1_LayerHardFloorHalfResAndStaticLayerIndex)
+{
+  Eigen::MatrixXd wps(2, 3);
+  wps << 0.0, 0.0, 0.0,
+         2.0, 0.0, 0.0;
+  // Static wall at y = -0.185 m (continuous ESDF distance >= 0.180 m, but 0.185 - 0.025 = 0.160 < 0.180)
+  Eigen::MatrixXd wall_pts(1, 3);
+  wall_pts << 1.0, -0.185, 0.0;
+  // Human point at y = 0.265 m -> with human_hard_floor_m=0.25 + half_res=0.025 = 0.275 m,
+  // distance 0.265 m is strictly below 0.275 m -> must be rejected when relaxation is needed.
+  Eigen::MatrixXd human_too_close(1, 3);
+  human_too_close << 1.0, 0.265, 0.0;
+
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers = {
+      {human_too_close, 0.35},
+      {wall_pts, 0.18},
+  };
+  CorridorBuildConfig cfg;
+  cfg.sfc_backend = SfcBackend::kBox;
+  cfg.min_safe_clearance_m = 0.15;
+  cfg.human_hard_floor_m = 0.25;
+  cfg.human_layer_index = 0;
+  cfg.static_layer_index = 1;
+  cfg.voxel_half_res_m = 0.025;
+  const CorridorBuildResult res_fail = buildCorridorPlanesFromPoints(wps, layers, cfg);
+  EXPECT_FALSE(res_fail.ok);
+
+  // Move human to y = 0.29 m (> 0.25 + 0.025 = 0.275 m); static wall stays at -0.185 m (static_layer_index=1 has no +half_res)
+  Eigen::MatrixXd human_ok(1, 3);
+  human_ok << 1.0, 0.29, 0.0;
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers_ok = {
+      {human_ok, 0.35},
+      {wall_pts, 0.18},
+  };
+  const CorridorBuildResult res_ok = buildCorridorPlanesFromPoints(wps, layers_ok, cfg);
+  EXPECT_TRUE(res_ok.ok);
+}
+
+TEST(CorridorBuilderTest, BoxAddsHalfResWhenHumanHardFloorZeroExceptStaticLayerIndex)
+{
+  Eigen::MatrixXd wps(2, 3);
+  wps << 0.0, 0.0, 0.0,
+         2.0, 0.0, 0.0;
+
+  CorridorBuildConfig cfg;
+  cfg.sfc_backend = SfcBackend::kBox;
+  cfg.inside_policy = InsidePointPolicy::StrictFail;
+  cfg.human_hard_floor_m = 0.0;
+  cfg.static_layer_index = 1;
+  cfg.voxel_half_res_m = 0.025;
+
+  // Static layer (index 1, infl=0.20) at y=-0.21 does not add +half_res -> 0.21 > 0.20 succeeds;
+  // non-static layer (index 0, infl=0.20) at y=+0.26 adds +half_res=0.025 -> >= 0.225 clearance.
+  Eigen::MatrixXd depth_ok(1, 3);
+  depth_ok << 1.0, 0.26, 0.0;
+  Eigen::MatrixXd wall_boundary(1, 3);
+  wall_boundary << 1.0, -0.21, 0.0;
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers_ok = {
+      {depth_ok, 0.20},
+      {wall_boundary, 0.20},
+  };
+  const CorridorBuildResult res_ok = buildCorridorPlanesFromPoints(wps, layers_ok, cfg);
+  ASSERT_TRUE(res_ok.ok) << res_ok.error;
+  ASSERT_EQ(res_ok.segments.size(), 1u);
+  EXPECT_GE(signedClearanceLowerBound(res_ok.segments[0], Eigen::Vector3d(1.0, 0.26, 0.0)),
+            0.225 - 1.0e-6);
+
+  // Non-static layer (index 0, infl=0.20) at y=+0.21 adds +half_res=0.025 (target 0.225 >= 0.21) -> fails.
+  Eigen::MatrixXd depth_too_close(1, 3);
+  depth_too_close << 1.0, 0.21, 0.0;
+  Eigen::MatrixXd wall_far(1, 3);
+  wall_far << 1.0, -0.26, 0.0;
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers_fail = {
+      {depth_too_close, 0.20},
+      {wall_far, 0.20},
+  };
+  const CorridorBuildResult res_fail = buildCorridorPlanesFromPoints(wps, layers_fail, cfg);
+  EXPECT_FALSE(res_fail.ok);
+}
+
+TEST(CorridorBuilderTest, FiriStaticLayerIndexSuppressesHalfResOnlyForStaticLayer)
+{
+  Eigen::MatrixXd wps(2, 3);
+  wps << 0.0, 0.0, 0.0,
+         2.0, 0.0, 0.0;
+
+  CorridorBuildConfig cfg;
+  cfg.sfc_backend = SfcBackend::kFiri;
+  cfg.inside_policy = InsidePointPolicy::StrictFail;
+  cfg.human_hard_floor_m = 0.0;
+  cfg.static_layer_index = 1;
+  cfg.voxel_half_res_m = 0.025;
+
+  // Static layer (index 1, infl=0.20) at y=-0.21 has +half_res suppressed (target 0.20 < 0.21) -> succeeds;
+  // non-static layer (index 0, infl=0.20) at y=+0.26 adds +half_res=0.025 -> >= 0.225 clearance.
+  Eigen::MatrixXd depth_ok(1, 3);
+  depth_ok << 1.0, 0.26, 0.0;
+  Eigen::MatrixXd wall_boundary(1, 3);
+  wall_boundary << 1.0, -0.21, 0.0;
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers_ok = {
+      {depth_ok, 0.20},
+      {wall_boundary, 0.20},
+  };
+  const CorridorBuildResult res_ok = buildCorridorPlanesFromPoints(wps, layers_ok, cfg);
+  ASSERT_TRUE(res_ok.ok) << res_ok.error;
+  ASSERT_EQ(res_ok.segments.size(), 1u);
+  EXPECT_GE(signedClearanceLowerBound(res_ok.segments[0], Eigen::Vector3d(1.0, 0.26, 0.0)),
+            0.225 - 1.0e-4);
+
+  // Non-static layer (index 0, infl=0.20) at y=+0.21 still adds +half_res=0.025 (target 0.225 >= 0.21) -> fails.
+  Eigen::MatrixXd depth_too_close(1, 3);
+  depth_too_close << 1.0, 0.21, 0.0;
+  Eigen::MatrixXd wall_far(1, 3);
+  wall_far << 1.0, -0.26, 0.0;
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers_fail = {
+      {depth_too_close, 0.20},
+      {wall_far, 0.20},
+  };
+  const CorridorBuildResult res_fail = buildCorridorPlanesFromPoints(wps, layers_fail, cfg);
+  EXPECT_FALSE(res_fail.ok);
+}
+
+TEST(CorridorBuilder, StartEscapeStaticFloorAlignmentBoxAndFiri)
+{
+  Eigen::MatrixXd wps(3, 3);
+  wps << 0.0, 0.0, 0.0,
+         1.0, 0.0, 0.0,
+         2.0, 0.0, 0.0;
+
+  // Static wall at y = +0.11 m near start (0.10 < dist <= 0.125 m)
+  Eigen::MatrixXd wall_start(1, 3);
+  wall_start << 0.05, 0.11, 0.0;
+  Eigen::MatrixXd empty_depth(0, 3);
+  std::vector<std::pair<Eigen::MatrixXd, double>> layers_start = {
+      {empty_depth, 0.25},
+      {wall_start, 0.20},
+  };
+
+  for (SfcBackend backend : {SfcBackend::kBox, SfcBackend::kFiri})
+  {
+    CorridorBuildConfig cfg;
+    cfg.sfc_backend = backend;
+    cfg.min_safe_clearance_m = 0.125;
+    cfg.static_layer_index = 1;
+    cfg.human_layer_index = 0;
+    cfg.human_hard_floor_m = 0.25;
+    cfg.voxel_half_res_m = 0.025;
+
+    // Without start-escape floor, 0.11 m fails (< 0.125 m)
+    const CorridorBuildResult res_default = buildCorridorPlanesFromPoints(wps, layers_start, cfg);
+    EXPECT_FALSE(res_default.ok);
+
+    // With start_escape_static_floor_m = 0.10, segment 0 static wall at 0.11 m passes
+    cfg.start_escape_static_floor_m = 0.10;
+    cfg.start_escape_max_m = 0.25;
+    const CorridorBuildResult res_escape = buildCorridorPlanesFromPoints(wps, layers_start, cfg);
+    EXPECT_TRUE(res_escape.ok);
+
+    // Static wall < 0.10 m still fails safely
+    Eigen::MatrixXd wall_too_close(1, 3);
+    wall_too_close << 0.05, 0.09, 0.0;
+    std::vector<std::pair<Eigen::MatrixXd, double>> layers_too_close = {
+        {empty_depth, 0.25},
+        {wall_too_close, 0.20},
+    };
+    EXPECT_FALSE(buildCorridorPlanesFromPoints(wps, layers_too_close, cfg).ok);
+
+    // Normal segment (segment 1) at 0.11 m still fails (never relaxed outside start escape)
+    Eigen::MatrixXd wall_seg1(1, 3);
+    wall_seg1 << 1.5, 0.11, 0.0;
+    std::vector<std::pair<Eigen::MatrixXd, double>> layers_seg1 = {
+        {empty_depth, 0.25},
+        {wall_seg1, 0.20},
+    };
+    EXPECT_FALSE(buildCorridorPlanesFromPoints(wps, layers_seg1, cfg).ok);
+
+    // Dynamic/human layer near start at 0.11 m still fails (never relaxed)
+    Eigen::MatrixXd dyn_start(1, 3);
+    dyn_start << 0.05, 0.11, 0.0;
+    Eigen::MatrixXd empty_wall(0, 3);
+    std::vector<std::pair<Eigen::MatrixXd, double>> layers_dyn = {
+        {dyn_start, 0.25},
+        {empty_wall, 0.20},
+    };
+    EXPECT_FALSE(buildCorridorPlanesFromPoints(wps, layers_dyn, cfg).ok);
   }
 }
 

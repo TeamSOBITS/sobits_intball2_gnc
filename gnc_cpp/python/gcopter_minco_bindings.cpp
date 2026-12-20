@@ -24,8 +24,7 @@ using sobits_intball2_gnc::python_bindings::toEigenVectorXd;
 void registerGcopterMinco(py::module_ &m)
 {
   namespace gcom = sobits_intball2_gnc::guidance::common;
-  m.def(
-      "build_corridor_planes",
+  auto run_corridor_build =
       [](const ArrayIn& waypoints,
          const std::vector<std::pair<ArrayIn, double>>& point_sets,
          double corridor_expand_m,
@@ -36,8 +35,15 @@ void registerGcopterMinco(py::module_ &m)
          const std::string& sfc_backend,
          double voxel_half_res_m,
          int sfc_iterations,
-         std::optional<ArrayIn> world_lo,
-         std::optional<ArrayIn> world_hi) -> py::tuple {
+         const std::optional<ArrayIn>& world_lo,
+         const std::optional<ArrayIn>& world_hi,
+         double human_hard_floor_m,
+         int human_layer_index,
+         const std::vector<double>& layer_hard_floor_m,
+         double min_safe_clearance_m,
+         int static_layer_index,
+         double start_escape_static_floor_m,
+         double start_escape_max_m) -> std::pair<gcom::CorridorBuildResult, py::list> {
         const Eigen::MatrixXd waypoints_eig =
             toEigenMatrix<Eigen::MatrixXd>(waypoints, "waypoints", -1, 3);
         if (waypoints_eig.rows() < 2)
@@ -61,6 +67,13 @@ void registerGcopterMinco(py::module_ &m)
         cfg.sfc_backend = gcom::parseSfcBackend(sfc_backend);
         cfg.voxel_half_res_m = voxel_half_res_m;
         cfg.sfc_iterations = sfc_iterations;
+        cfg.human_hard_floor_m = human_hard_floor_m;
+        cfg.human_layer_index = human_layer_index;
+        cfg.static_layer_index = static_layer_index;
+        cfg.layer_hard_floor_m = layer_hard_floor_m;
+        cfg.min_safe_clearance_m = min_safe_clearance_m;
+        cfg.start_escape_static_floor_m = start_escape_static_floor_m;
+        cfg.start_escape_max_m = start_escape_max_m;
         if (world_lo.has_value() != world_hi.has_value())
         {
           throw std::invalid_argument("world_lo and world_hi must be provided together");
@@ -95,6 +108,36 @@ void registerGcopterMinco(py::module_ &m)
           }
           segs.append(py::make_tuple(fromVector(seg.lo), fromVector(seg.hi), pls));
         }
+        return {std::move(res), std::move(segs)};
+      };
+
+  m.def(
+      "build_corridor_planes",
+      [run_corridor_build](
+         const ArrayIn& waypoints,
+         const std::vector<std::pair<ArrayIn, double>>& point_sets,
+         double corridor_expand_m,
+         double influence_m,
+         int max_planes,
+         double plane_spacing_m,
+         const std::string& inside_policy,
+         const std::string& sfc_backend,
+         double voxel_half_res_m,
+         int sfc_iterations,
+         std::optional<ArrayIn> world_lo,
+         std::optional<ArrayIn> world_hi,
+         double human_hard_floor_m,
+         int human_layer_index,
+         std::vector<double> layer_hard_floor_m,
+         double min_safe_clearance_m,
+         int static_layer_index,
+         double start_escape_static_floor_m,
+         double start_escape_max_m) -> py::tuple {
+        auto [res, segs] = run_corridor_build(
+            waypoints, point_sets, corridor_expand_m, influence_m, max_planes, plane_spacing_m,
+            inside_policy, sfc_backend, voxel_half_res_m, sfc_iterations, world_lo, world_hi,
+            human_hard_floor_m, human_layer_index, layer_hard_floor_m, min_safe_clearance_m,
+            static_layer_index, start_escape_static_floor_m, start_escape_max_m);
         return py::make_tuple(res.ok, res.error, segs, res.n_planes, res.n_relaxed);
       },
       py::arg("waypoints"),
@@ -108,7 +151,72 @@ void registerGcopterMinco(py::module_ &m)
       py::arg("voxel_half_res_m") = 0.025,
       py::arg("sfc_iterations") = 0,
       py::arg("world_lo") = std::nullopt,
-      py::arg("world_hi") = std::nullopt);
+      py::arg("world_hi") = std::nullopt,
+      py::arg("human_hard_floor_m") = 0.0,
+      py::arg("human_layer_index") = 0,
+      py::arg("layer_hard_floor_m") = std::vector<double>{},
+      py::arg("min_safe_clearance_m") = 0.125,
+      py::arg("static_layer_index") = -1,
+      py::arg("start_escape_static_floor_m") = 0.0,
+      py::arg("start_escape_max_m") = 0.25);
+
+  m.def(
+      "build_corridor_planes_detailed",
+      [run_corridor_build](
+         const ArrayIn& waypoints,
+         const std::vector<std::pair<ArrayIn, double>>& point_sets,
+         double corridor_expand_m,
+         double influence_m,
+         int max_planes,
+         double plane_spacing_m,
+         const std::string& inside_policy,
+         const std::string& sfc_backend,
+         double voxel_half_res_m,
+         int sfc_iterations,
+         std::optional<ArrayIn> world_lo,
+         std::optional<ArrayIn> world_hi,
+         double human_hard_floor_m,
+         int human_layer_index,
+         std::vector<double> layer_hard_floor_m,
+         double min_safe_clearance_m,
+         int static_layer_index,
+         double start_escape_static_floor_m,
+         double start_escape_max_m) -> py::dict {
+        auto [res, segs] = run_corridor_build(
+            waypoints, point_sets, corridor_expand_m, influence_m, max_planes, plane_spacing_m,
+            inside_policy, sfc_backend, voxel_half_res_m, sfc_iterations, world_lo, world_hi,
+            human_hard_floor_m, human_layer_index, layer_hard_floor_m, min_safe_clearance_m,
+            static_layer_index, start_escape_static_floor_m, start_escape_max_m);
+        py::dict d;
+        d["ok"] = res.ok;
+        d["error"] = res.error;
+        d["segments"] = segs;
+        d["n_planes"] = res.n_planes;
+        d["n_relaxed"] = res.n_relaxed;
+        d["n_relaxed_by_layer"] = res.n_relaxed_by_layer;
+        d["n_floor_clamped"] = res.n_floor_clamped;
+        d["n_degenerate_skipped"] = res.n_degenerate_skipped;
+        return d;
+      },
+      py::arg("waypoints"),
+      py::arg("point_sets"),
+      py::arg("corridor_expand_m") = 0.35,
+      py::arg("influence_m") = 0.9,
+      py::arg("max_planes") = 32,
+      py::arg("plane_spacing_m") = 0.15,
+      py::arg("inside_policy") = "relax_skip",
+      py::arg("sfc_backend") = "box",
+      py::arg("voxel_half_res_m") = 0.025,
+      py::arg("sfc_iterations") = 0,
+      py::arg("world_lo") = std::nullopt,
+      py::arg("world_hi") = std::nullopt,
+      py::arg("human_hard_floor_m") = 0.0,
+      py::arg("human_layer_index") = 0,
+      py::arg("layer_hard_floor_m") = std::vector<double>{},
+      py::arg("min_safe_clearance_m") = 0.125,
+      py::arg("static_layer_index") = -1,
+      py::arg("start_escape_static_floor_m") = 0.0,
+      py::arg("start_escape_max_m") = 0.25);
 
   namespace gcm = sobits_intball2_gnc::guidance::gcopter_minco;
   m.def(
