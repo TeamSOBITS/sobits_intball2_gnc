@@ -52,7 +52,6 @@ import math
 from scipy.optimize import lsq_linear, linprog
 
 import numpy as np
-from rcl_interfaces.msg import ParameterDescriptor
 
 # Defaults mirror config/gnc_params.yaml so the node runs without a params file.
 DEFAULT_KJ = 4.082482905
@@ -208,6 +207,8 @@ class ThrustAllocator:
     @staticmethod
     def declare_parameters(node) -> None:
         """Declare the parameters this allocator reads (idempotent)."""
+        from rcl_interfaces.msg import ParameterDescriptor
+
         static_descriptor = ParameterDescriptor(read_only=True)
         for name, default in (
             ("thrust_allocator.kj", DEFAULT_KJ),

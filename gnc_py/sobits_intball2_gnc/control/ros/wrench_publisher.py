@@ -30,8 +30,8 @@ WRENCH_TOTAL_TOPIC = "/ctl/wrench_total"
 # the two can be compared without cross-topic staleness. See docs/
 # 2026-08-27_thrust_allocator_single_axis_saturation_findings.md.
 WRENCH_ACHIEVED_TOPIC = "/ctl/wrench_achieved"
-# JAXA's ctl_only -> fsm boundary; published only when control.thrust_allocation
-# is "jaxa_fsm", carrying the same total as WRENCH_TOTAL_TOPIC.
+# JAXA's ctl_only -> fsm boundary; published when optimal thrust allocation
+# (direct fan-duty output) is disabled, carrying the same total as WRENCH_TOTAL_TOPIC.
 JAXA_FSM_WRENCH_TOPIC = "/ctl/wrench"
 DEFAULT_QOS = QoSProfile(depth=1)
 

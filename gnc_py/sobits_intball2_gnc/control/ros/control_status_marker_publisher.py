@@ -12,7 +12,7 @@ from typing import Dict, Sequence, Tuple, Union
 
 import numpy as np
 
-from sobits_intball2_gnc.control.utils.control_mode_manager import ControlMode
+from sobits_intball2_gnc.control.controllers.control_mode_manager import ControlMode
 
 CONTROL_STATUS_MARKER_TOPIC = "/gnc/control_status_marker"
 CONTROL_STATUS_MARKER_NS = "control_status"

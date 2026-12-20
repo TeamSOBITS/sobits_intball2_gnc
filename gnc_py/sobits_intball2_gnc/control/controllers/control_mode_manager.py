@@ -129,6 +129,10 @@ class ControlModeManager:
     def last_valid_direct_force(self) -> Optional[List[float]]:
         return None if self._last_valid_df is None else list(self._last_valid_df[0])
 
+    @property
+    def direct_force_timeout(self) -> float:
+        return self._direct_force_timeout
+
     def reset(self) -> None:
         """Clear latched direct-force state and return to ``HOLD``."""
         self._last_valid_df = None

@@ -34,6 +34,21 @@ def make_attitude_controller(cfg):
         inertia=[x for row in inertia_rows(cfg) for x in row], kp=p["kp"], kd=p["kd"])
 
 
+def extract_thrust_allocator_params(cfg):
+    """Extract ``JaxaThrustAllocator`` parameters (``wp, wm, kj, fj0, pwm_max``) from ``jaxa_control`` dict."""
+    import numpy as np
+
+    fan = cfg["fan"]
+    if fan["number"] != len(FANS):
+        raise ValueError("jaxa_control.fan.number must be %d" % len(FANS))
+    wp = np.asarray([[float(fan["Wp"][f][k]) for k in WRENCH_KEYS] for f in FANS], dtype=float)
+    wm = np.asarray([[float(fan["Wm"][f][k]) for k in WRENCH_KEYS] for f in FANS], dtype=float)
+    kj = np.asarray([float(fan["kj"][f]) for f in FANS], dtype=float)
+    fj0 = np.asarray([float(fan["fj0"][f]) for f in FANS], dtype=float)
+    pwm_max = float(fan["PWMmax"])
+    return {"wp": wp, "wm": wm, "kj": kj, "fj0": fj0, "pwm_max": pwm_max}
+
+
 def make_thrust_allocator(cfg):
     import sobits_intball2_gnc_cpp
     fan = cfg["fan"]

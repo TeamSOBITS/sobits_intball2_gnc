@@ -46,19 +46,20 @@ class FanDutyPublisher:
     """
 
     def __init__(self, node: Node, qos_profile: QoSProfile = DEFAULT_QOS,
-                 active: bool = True) -> None:
+                 active: bool = True, topic: str = DUTY_TOPIC) -> None:
         self._node = node
+        self._topic = str(topic)
         self.declare_parameters(node)
         self._kj = float(node.get_parameter("thrust_allocator.kj").value)
         self._fan_count = int(node.get_parameter("fan_duty_publisher.fan_count").value)
         self._duties = [0.0] * self._fan_count
         self._publish_count = 0
-        self._pub = (node.create_publisher(Float64MultiArray, DUTY_TOPIC, qos_profile)
+        self._pub = (node.create_publisher(Float64MultiArray, self._topic, qos_profile)
                      if active else None)
         node.get_logger().info(
             "[FanDutyPublisher] initialized (kj=%.6f, fans=%d), %s %s"
             % (self._kj, self._fan_count,
-               "publishing to" if active else "NOT publishing to", DUTY_TOPIC)
+               "publishing to" if active else "NOT publishing to", self._topic)
         )
 
     @staticmethod
@@ -133,6 +134,12 @@ class FanDutyPublisher:
         return self._kj * math.sqrt(max(0.0, f))
 
     def _clamp(self, duty: float, fan_id=None) -> float:
+        if not math.isfinite(duty):
+            target = f" for fan {fan_id}" if fan_id is not None else ""
+            self._node.get_logger().warn(
+                f"[FanDutyPublisher] non-finite duty {duty} clamped to 0.0{target}"
+            )
+            return 0.0
         clamped = max(0.0, min(1.0, duty))
         if clamped != duty:
             target = f" for fan {fan_id}" if fan_id is not None else ""
