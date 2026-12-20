@@ -93,6 +93,39 @@ class ObstacleSpec:
         return self.tf_frame if self.tf_frame else self.slot
 
 
+@dataclass(frozen=True)
+class PatternDefinition:
+    """Obstacle list plus optional pattern-level ``start`` / ``goal`` endpoints."""
+
+    name: str
+    obstacles: list[ObstacleSpec]
+    start: tuple[float, float, float] | None = None
+    goal: tuple[float, float, float] | None = None
+
+
+def resolve_pattern_file_path(
+    pattern_file: Path | str | None,
+    *,
+    base_dir: Path | None = None,
+) -> Path | None:
+    """Resolve a pattern YAML path relative to ``base_dir``, CWD, or ``configs/``."""
+    if pattern_file is None:
+        return None
+    p = Path(pattern_file)
+    if p.is_absolute():
+        return p
+    candidates: list[Path] = []
+    if base_dir is not None:
+        candidates.append(Path(base_dir) / p)
+    candidates.append(p)
+    candidates.append(DEFAULT_PATTERNS_PATH.parent / p)
+    candidates.append(DEFAULT_PATTERNS_PATH.parents[3] / p)
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return (Path(base_dir) / p) if base_dir is not None else p
+
+
 def load_iss_location_frames(
     iss_location_yaml: Path | str | None = None,
 ) -> set[str]:
@@ -151,9 +184,84 @@ def _parse_vec3(
     return (float(raw[0]), float(raw[1]), float(raw[2]))
 
 
-def load_patterns(pattern_file: Path | str | None = None) -> dict[str, list[ObstacleSpec]]:
-    """Load obstacle patterns from YAML, normalizing pattern names to lowercase."""
-    path = Path(pattern_file) if pattern_file is not None else DEFAULT_PATTERNS_PATH
+def _parse_obstacle_entries(
+    raw_name: Any, entries: list[Any], path: Path
+) -> list[ObstacleSpec]:
+    specs: list[ObstacleSpec] = []
+    for idx, item in enumerate(entries, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Obstacle #{idx} in pattern {raw_name!r} must be a mapping")
+        obs_type = str(item.get("type", "mesh")).strip().lower()
+        slot = str(item.get("slot") or item.get("name") or f"{obs_type}_{idx}")
+        pos = _parse_vec3(item.get("position"), "position")
+        rpy = _parse_vec3(item.get("rotation_rpy"), "rotation_rpy", default=(0.0, 0.0, 0.0))
+        publish_tf = bool(item.get("publish_tf", False))
+        raw_tf_frame = item.get("tf_frame")
+        tf_frame = str(raw_tf_frame).strip() if raw_tf_frame is not None else None
+        motion = parse_motion_spec(item.get("motion"))
+
+        if obs_type == "mesh":
+            mesh_name = str(item.get("mesh", "")).strip()
+            specs.append(
+                ObstacleSpec(
+                    slot=slot,
+                    type="mesh",
+                    position=pos,
+                    rotation_rpy=rpy,
+                    mesh=mesh_name,
+                    publish_tf=publish_tf,
+                    tf_frame=tf_frame,
+                    motion=motion,
+                )
+            )
+        elif obs_type == "box":
+            size = _parse_vec3(item.get("size"), "size")
+            mass = float(item.get("mass", 1.0))
+            specs.append(
+                ObstacleSpec(
+                    slot=slot,
+                    type="box",
+                    position=pos,
+                    rotation_rpy=rpy,
+                    size=size,
+                    mass=mass,
+                    publish_tf=publish_tf,
+                    tf_frame=tf_frame,
+                    motion=motion,
+                )
+            )
+        elif obs_type == "object":
+            specs.append(
+                ObstacleSpec(
+                    slot=slot,
+                    type="object",
+                    position=pos,
+                    rotation_rpy=rpy,
+                    model=str(item.get("model", "")).strip(),
+                    size=_parse_vec3(item.get("size"), "size"),
+                    collision=bool(item.get("collision", False)),
+                    publish_tf=publish_tf,
+                    tf_frame=tf_frame,
+                    motion=motion,
+                )
+            )
+        else:
+            raise ValueError(
+                f"Unsupported obstacle type {obs_type!r} in pattern {raw_name!r} ({path})"
+            )
+    return specs
+
+
+def load_pattern_definitions(
+    pattern_file: Path | str | None = None,
+) -> dict[str, PatternDefinition]:
+    """Load pattern definitions from YAML, supporting list entries or mappings with ``start``/``goal``."""
+    path = (
+        resolve_pattern_file_path(pattern_file)
+        if pattern_file is not None
+        else DEFAULT_PATTERNS_PATH
+    )
+    assert path is not None
     with path.open("r", encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
 
@@ -167,77 +275,63 @@ def load_patterns(pattern_file: Path | str | None = None) -> dict[str, list[Obst
     if not isinstance(raw_patterns, dict):
         raise ValueError(f"'patterns' in {path} must be a mapping")
 
-    patterns: dict[str, list[ObstacleSpec]] = {}
-    for raw_name, entries in raw_patterns.items():
+    definitions: dict[str, PatternDefinition] = {}
+    for raw_name, entry in raw_patterns.items():
         key = str(raw_name).strip().lower()
-        if entries is None:
-            entries = []
-        if not isinstance(entries, list):
-            raise ValueError(f"Pattern {raw_name!r} in {path} must map to a list of obstacles")
-        specs: list[ObstacleSpec] = []
-        for idx, item in enumerate(entries, start=1):
-            if not isinstance(item, dict):
-                raise ValueError(f"Obstacle #{idx} in pattern {raw_name!r} must be a mapping")
-            obs_type = str(item.get("type", "mesh")).strip().lower()
-            slot = str(item.get("slot") or item.get("name") or f"{obs_type}_{idx}")
-            pos = _parse_vec3(item.get("position"), "position")
-            rpy = _parse_vec3(item.get("rotation_rpy"), "rotation_rpy", default=(0.0, 0.0, 0.0))
-            publish_tf = bool(item.get("publish_tf", False))
-            raw_tf_frame = item.get("tf_frame")
-            tf_frame = str(raw_tf_frame).strip() if raw_tf_frame is not None else None
-            motion = parse_motion_spec(item.get("motion"))
-
-            if obs_type == "mesh":
-                mesh_name = str(item.get("mesh", "")).strip()
-                specs.append(
-                    ObstacleSpec(
-                        slot=slot,
-                        type="mesh",
-                        position=pos,
-                        rotation_rpy=rpy,
-                        mesh=mesh_name,
-                        publish_tf=publish_tf,
-                        tf_frame=tf_frame,
-                        motion=motion,
-                    )
-                )
-            elif obs_type == "box":
-                size = _parse_vec3(item.get("size"), "size")
-                mass = float(item.get("mass", 1.0))
-                specs.append(
-                    ObstacleSpec(
-                        slot=slot,
-                        type="box",
-                        position=pos,
-                        rotation_rpy=rpy,
-                        size=size,
-                        mass=mass,
-                        publish_tf=publish_tf,
-                        tf_frame=tf_frame,
-                        motion=motion,
-                    )
-                )
-            elif obs_type == "object":
-                specs.append(
-                    ObstacleSpec(
-                        slot=slot,
-                        type="object",
-                        position=pos,
-                        rotation_rpy=rpy,
-                        model=str(item.get("model", "")).strip(),
-                        size=_parse_vec3(item.get("size"), "size"),
-                        collision=bool(item.get("collision", False)),
-                        publish_tf=publish_tf,
-                        tf_frame=tf_frame,
-                        motion=motion,
-                    )
-                )
+        pat_start: tuple[float, float, float] | None = None
+        pat_goal: tuple[float, float, float] | None = None
+        if entry is None:
+            entries: list[Any] = []
+        elif isinstance(entry, list):
+            entries = entry
+        elif isinstance(entry, dict):
+            raw_obs = entry.get("obstacles")
+            if raw_obs is None:
+                entries = []
+            elif isinstance(raw_obs, list):
+                entries = raw_obs
             else:
                 raise ValueError(
-                    f"Unsupported obstacle type {obs_type!r} in pattern {raw_name!r} ({path})"
+                    f"Pattern {raw_name!r} in {path} field 'obstacles' must be a list"
                 )
-        patterns[key] = specs
-    return patterns
+            if entry.get("start") is not None:
+                pat_start = _parse_vec3(entry.get("start"), f"patterns.{raw_name}.start")
+            if entry.get("goal") is not None:
+                pat_goal = _parse_vec3(entry.get("goal"), f"patterns.{raw_name}.goal")
+        else:
+            raise ValueError(
+                f"Pattern {raw_name!r} in {path} must map to a list of obstacles or a pattern mapping"
+            )
+        specs = _parse_obstacle_entries(raw_name, entries, path)
+        definitions[key] = PatternDefinition(
+            name=key,
+            obstacles=specs,
+            start=pat_start,
+            goal=pat_goal,
+        )
+    return definitions
+
+
+def load_patterns(pattern_file: Path | str | None = None) -> dict[str, list[ObstacleSpec]]:
+    """Load obstacle patterns from YAML, normalizing pattern names to lowercase."""
+    return {
+        key: defn.obstacles
+        for key, defn in load_pattern_definitions(pattern_file).items()
+    }
+
+
+def resolve_pattern_definition(
+    pattern: str,
+    pattern_file: Path | str | None = None,
+) -> PatternDefinition:
+    """Look up a pattern name case-insensitively and return its ``PatternDefinition``."""
+    definitions = load_pattern_definitions(pattern_file)
+    key = str(pattern).strip().lower()
+    if key not in definitions:
+        raise ValueError(
+            f"Unsupported pattern {pattern!r}; expected one of {sorted(definitions)}"
+        )
+    return definitions[key]
 
 
 def resolve_pattern(
@@ -245,13 +339,8 @@ def resolve_pattern(
     pattern_file: Path | str | None = None,
 ) -> tuple[str, list[ObstacleSpec]]:
     """Look up a pattern name case-insensitively and return ``(canonical_name, specs)``."""
-    patterns = load_patterns(pattern_file)
-    key = str(pattern).strip().lower()
-    if key not in patterns:
-        raise ValueError(
-            f"Unsupported pattern {pattern!r}; expected one of {sorted(patterns)}"
-        )
-    return key, patterns[key]
+    defn = resolve_pattern_definition(pattern, pattern_file=pattern_file)
+    return defn.name, defn.obstacles
 
 
 # Loaded default SSOT patterns (lowercase keys)
@@ -357,21 +446,27 @@ def build_scenario(
     if level not in LEVEL_SPECS:
         raise ValueError(f"Unsupported level {level!r}; expected one of {sorted(LEVEL_SPECS)}")
 
-    canonical_pattern, obstacle_specs = resolve_pattern(pattern, pattern_file=pattern_file)
+    pattern_def = resolve_pattern_definition(pattern, pattern_file=pattern_file)
+    canonical_pattern = pattern_def.name
+    obstacle_specs = pattern_def.obstacles
 
     spec = LEVEL_SPECS[level]
     if enable_compute_latency is not None:
         spec = replace(spec, enable_compute_latency=bool(enable_compute_latency))
-    p_start = (
-        JAXA_PAPER_START.copy()
-        if start is None
-        else np.asarray(start, dtype=np.float64).reshape(3)
-    )
-    p_goal = (
-        JAXA_PAPER_GOAL.copy()
-        if goal is None
-        else np.asarray(goal, dtype=np.float64).reshape(3)
-    )
+    if start is not None:
+        p_start = np.asarray(start, dtype=np.float64).reshape(3)
+    elif pattern_def.start is not None:
+        p_start = np.asarray(pattern_def.start, dtype=np.float64).reshape(3)
+    else:
+        p_start = JAXA_PAPER_START.copy()
+
+    if goal is not None:
+        p_goal = np.asarray(goal, dtype=np.float64).reshape(3)
+    elif pattern_def.goal is not None:
+        p_goal = np.asarray(pattern_def.goal, dtype=np.float64).reshape(3)
+    else:
+        p_goal = JAXA_PAPER_GOAL.copy()
+
     cleaned_frame = str(look_at_frame).strip() if look_at_frame is not None else None
     if cleaned_frame == "":
         cleaned_frame = None

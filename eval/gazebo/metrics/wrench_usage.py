@@ -15,7 +15,7 @@ def physical_envelope():
     """(F, g) of achievable wrenches for the default fan geometry (mirrors gnc_params.yaml)."""
     global _envelope
     if _envelope is None:
-        from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+        from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
         from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
             wrench_envelope_halfspaces,
         )

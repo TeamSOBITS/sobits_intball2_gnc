@@ -50,6 +50,9 @@ GLOBAL_ROUTE_COLUMNS = ["x", "y", "z"]
 # guidance's `replanning:` INFO lines (the node log keeps WARN and above only).
 REPLAN_LOG = "replan.log"
 
+# Structured JSONL telemetry emitted alongside legacy text logs (PR-7b dual-write).
+EVENTS_JSONL = "events.jsonl"
+
 # Recording format version written to trial.json and summary.json:
 # 2: rosout.log captures WARN/ERROR, global_route.csv preserved, all fallbacks logged.
 # 3: fixed ISS oscillation phase spawning (iss_phase.py).

@@ -16,16 +16,34 @@ import numpy as np
 import yaml
 
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
+    _parse_allocator_params,
+    project_force_to_wrench_envelope_with_alpha,
+    project_wrench_for_allocator,
     wrench_envelope_halfspaces,
 )
-from sobits_intball2_gnc.control.utils.jaxa_control_params import (
+from sobits_intball2_gnc.control.controllers.jaxa_control_params import (
+    extract_thrust_allocator_params,
     load_jaxa_control,
     make_attitude_controller,
     make_position_controller,
     make_thrust_allocator,
 )
+from sobits_intball2_gnc.control.allocators.optimal_thrust_allocator import (
+    OptimalThrustAllocator,
+)
+from sobits_intball2_gnc.control.controllers.delay_predictor import (
+    DEFAULT_DELAY_COMPENSATION_S,
+    StateDelayPredictor,
+    validate_delay_compensation_s,
+)
+from sobits_intball2_gnc.control.controllers.so3_attitude_controller import (
+    DEFAULT_SO3_ATTITUDE_ENABLED,
+    DEFAULT_SO3_MAX_TORQUE,
+    SO3AttitudeController,
+    validate_so3_max_torque,
+)
 from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 
 
 def resolve_repo_root() -> Path:
@@ -88,6 +106,19 @@ class DepthMapSpec:
     p_occ: float
     resolution_m: float
     inflation_m: float
+    separate_inflation: bool = True
+    static_inflation_m: float = 0.18
+    depth_inflation_m: float = 0.25
+    sphere_inflation: bool = True
+    ttl_s: float = 4.5
+    max_range_m: float = 2.5
+    init_unknown: bool = True
+    near_out_of_fov_keep_radius_m: float = 2.5
+    near_out_of_fov_max_ttl_s: float = 30.0
+    wall_gate_enabled: bool = True
+    wall_gate_tol_hard_m: float = 0.12
+    wall_gate_tol_soft_m: float = 0.20
+    wall_gate_anchor_radius_m: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -233,6 +264,19 @@ def load_defaults(repo_root: Path | None = None) -> GncDefaults:
         p_occ=float(depth_cfg.get("p_occ", 0.80)),
         resolution_m=float(guid_cfg.get("obstacle_grid_resolution", 0.05)),
         inflation_m=float(guid_cfg.get("obstacle_grid_inflation", 0.20)),
+        separate_inflation=bool(guid_cfg.get("obstacle_grid_separate_inflation", True)),
+        static_inflation_m=float(guid_cfg.get("obstacle_grid_static_inflation", 0.18)),
+        depth_inflation_m=float(guid_cfg.get("obstacle_grid_depth_inflation", 0.25)),
+        sphere_inflation=bool(guid_cfg.get("obstacle_grid_sphere_inflation", True)),
+        ttl_s=float(depth_cfg.get("ttl_s", 4.5)),
+        max_range_m=float(depth_cfg.get("max_range", 2.5)),
+        init_unknown=bool(depth_cfg.get("init_unknown", True)),
+        near_out_of_fov_keep_radius_m=float(depth_cfg.get("near_out_of_fov_keep_radius_m", 2.5)),
+        near_out_of_fov_max_ttl_s=float(depth_cfg.get("near_out_of_fov_max_ttl_s", 30.0)),
+        wall_gate_enabled=bool(depth_cfg.get("wall_gate_enabled", True)),
+        wall_gate_tol_hard_m=float(depth_cfg.get("wall_gate_tol_hard", 0.12)),
+        wall_gate_tol_soft_m=float(depth_cfg.get("wall_gate_tol_soft", 0.20)),
+        wall_gate_anchor_radius_m=float(depth_cfg.get("wall_gate_anchor_radius", 0.15)),
     )
 
     # Human obstacle mesh URIs, rpy, and scale from virtual_camera.yaml (mesh: section)
@@ -297,16 +341,96 @@ def load_defaults(repo_root: Path | None = None) -> GncDefaults:
 class JaxaControlChain:
     """Thin wrapper around the upstream C++ JAXA position/attitude/allocator chain."""
 
-    def __init__(self, ssot: GncDefaults, dt: float | None = None) -> None:
+    def __init__(
+        self,
+        ssot: GncDefaults,
+        dt: float | None = None,
+        *,
+        trajectory_envelope_projection: bool = False,
+        trajectory_envelope_rho: float = 0.98,
+        trajectory_envelope_torque_rho: float = 0.0,
+        trajectory_envelope_allocator_aware: bool = False,
+        optimal_thrust_allocation: bool = False,
+        so3_attitude_enabled: bool = DEFAULT_SO3_ATTITUDE_ENABLED,
+        so3_max_torque: float = DEFAULT_SO3_MAX_TORQUE,
+        delay_compensation_s: float = DEFAULT_DELAY_COMPENSATION_S,
+    ) -> None:
+        rho = float(trajectory_envelope_rho)
+        if not np.isfinite(rho) or not (0.0 < rho <= 1.0):
+            raise ValueError(f"trajectory_envelope_rho must be in (0, 1], got {trajectory_envelope_rho!r}")
+        torque_rho = float(trajectory_envelope_torque_rho)
+        if not np.isfinite(torque_rho) or not (0.0 <= torque_rho <= 1.0):
+            raise ValueError(
+                f"trajectory_envelope_torque_rho must be in [0, 1], got {trajectory_envelope_torque_rho!r}"
+            )
+        if torque_rho > 0.0 and torque_rho > rho:
+            raise ValueError(
+                f"trajectory_envelope_torque_rho ({torque_rho!r}) must be <= trajectory_envelope_rho ({rho!r})"
+            )
+        alloc_aware = bool(trajectory_envelope_allocator_aware)
+        try:
+            raw_alloc = (
+                extract_thrust_allocator_params(ssot.raw_jaxa_control)
+                if "fan" in ssot.raw_jaxa_control
+                else None
+            )
+        except (KeyError, ValueError):
+            if alloc_aware:
+                raise
+            raw_alloc = None
+        parsed_alloc = (
+            _parse_allocator_params(raw_alloc) if raw_alloc is not None else None
+        )
+        if raw_alloc is not None and parsed_alloc is None:
+            if alloc_aware:
+                raise ValueError(
+                    "trajectory_envelope_allocator_aware=True requires valid non-negative jaxa_control.fan parameters"
+                )
+        if alloc_aware and parsed_alloc is None:
+            raise ValueError(
+                "trajectory_envelope_allocator_aware=True requires valid jaxa_control.fan parameters"
+            )
         self.ssot = ssot
         self.dt = float(dt if dt is not None else 1.0 / ssot.control_rate_hz)
+        self.trajectory_envelope_projection = bool(trajectory_envelope_projection)
+        self.trajectory_envelope_rho = rho
+        self.trajectory_envelope_torque_rho = torque_rho
+        self.trajectory_envelope_allocator_aware = alloc_aware
+        self.allocator_params = parsed_alloc
+        self.optimal_thrust_allocation = bool(optimal_thrust_allocation)
+        so3_tau_max = validate_so3_max_torque(so3_max_torque)
+        delay_s = validate_delay_compensation_s(delay_compensation_s)
+        self.so3_attitude_enabled = bool(so3_attitude_enabled)
+        self.so3_max_torque = so3_tau_max
+        self.delay_compensation_s = delay_s
+        self.delay_predictor = (
+            StateDelayPredictor(delay_s=delay_s) if delay_s > 0.0 else None
+        )
+        self._prev_applied_accel_world = np.zeros(3, dtype=np.float64)
         self.pos_ctl = make_position_controller(ssot.raw_jaxa_control)
-        self.att_ctl = make_attitude_controller(ssot.raw_jaxa_control)
+        self.att_ctl = (
+            SO3AttitudeController.from_jaxa_config(
+                ssot.raw_jaxa_control, max_torque_norm=so3_tau_max
+            )
+            if self.so3_attitude_enabled
+            else make_attitude_controller(ssot.raw_jaxa_control)
+        )
         self.thrust_alloc = make_thrust_allocator(ssot.raw_jaxa_control)
+        self.optimal_alloc = (
+            OptimalThrustAllocator.from_thrust_allocator(ssot.allocator)
+            if self.optimal_thrust_allocation
+            else None
+        )
         self.reset()
 
     def reset(self) -> None:
         self.pos_ctl.reset()
+        set_freeze = getattr(self.pos_ctl, "set_freeze_integral", None)
+        if callable(set_freeze):
+            set_freeze(False)
+        if self.delay_predictor is not None:
+            self.delay_predictor.reset()
+        self._prev_applied_accel_world = np.zeros(3, dtype=np.float64)
 
     def step(
         self,
@@ -327,50 +451,129 @@ class JaxaControlChain:
         if direct_force_world is not None:
             f_world_cmd = np.asarray(direct_force_world, dtype=np.float64)
             f_body_cmd = quat_rotate(_q_conj(quat), f_world_cmd)
+            tau_body_cmd = np.asarray(
+                self.att_ctl.torque_command(
+                    np.asarray(quat, dtype=np.float64).tolist(),
+                    np.asarray(omega, dtype=np.float64).tolist(),
+                    np.asarray(q_des, dtype=np.float64).tolist(),
+                    [0.0, 0.0, 0.0],
+                ),
+                dtype=np.float64,
+            )
         else:
             a_ref = (
                 np.zeros(3, dtype=np.float64)
                 if acc_des_world is None
                 else np.asarray(acc_des_world, dtype=np.float64)
             )
+            pos_des_arr = np.asarray(pos_des, dtype=np.float64)
+            vel_des_arr = np.asarray(vel_des, dtype=np.float64)
+            if self.delay_predictor is not None and self.delay_compensation_s > 0.0:
+                pos_ctrl, vel_ctrl = self.delay_predictor.predict(float(t), pos, vel)
+                tau = self.delay_compensation_s
+                pos_des_eff = pos_des_arr + vel_des_arr * tau + 0.5 * a_ref * (tau ** 2)
+                vel_des_eff = vel_des_arr + a_ref * tau
+            else:
+                pos_ctrl = np.asarray(pos, dtype=np.float64)
+                vel_ctrl = np.asarray(vel, dtype=np.float64)
+                pos_des_eff = pos_des_arr
+                vel_des_eff = vel_des_arr
             f_body_cmd = np.asarray(
                 self.pos_ctl.force_command(
                     float(t),
-                    np.asarray(pos, dtype=np.float64).tolist(),
-                    np.asarray(vel, dtype=np.float64).tolist(),
+                    pos_ctrl.tolist(),
+                    vel_ctrl.tolist(),
                     np.asarray(quat, dtype=np.float64).tolist(),
-                    np.asarray(pos_des, dtype=np.float64).tolist(),
-                    np.asarray(vel_des, dtype=np.float64).tolist(),
+                    pos_des_eff.tolist(),
+                    vel_des_eff.tolist(),
                     a_ref.tolist(),
                 ),
                 dtype=np.float64,
             )
-
-        tau_body_cmd = np.asarray(
-            self.att_ctl.torque_command(
-                np.asarray(quat, dtype=np.float64).tolist(),
-                np.asarray(omega, dtype=np.float64).tolist(),
-                np.asarray(q_des, dtype=np.float64).tolist(),
-                [0.0, 0.0, 0.0],
-            ),
-            dtype=np.float64,
-        )
-        duties = np.asarray(
-            self.thrust_alloc.duty(f_body_cmd.tolist(), tau_body_cmd.tolist()),
-            dtype=np.float64,
-        )
-        f_ach, tau_ach = self.ssot.allocator.achieved_wrench(duties)
-        f_body_act = np.asarray(f_ach, dtype=np.float64) * float(force_scale)
-        tau_body_act = np.asarray(tau_ach, dtype=np.float64) * float(force_scale)
+            tau_body_cmd = np.asarray(
+                self.att_ctl.torque_command(
+                    np.asarray(quat, dtype=np.float64).tolist(),
+                    np.asarray(omega, dtype=np.float64).tolist(),
+                    np.asarray(q_des, dtype=np.float64).tolist(),
+                    [0.0, 0.0, 0.0],
+                ),
+                dtype=np.float64,
+            )
+        proj_alpha = 1.0
+        proj_beta = 1.0
+        proj_triggered = False
+        if self.trajectory_envelope_projection and direct_force_world is None:
+            if (
+                self.trajectory_envelope_torque_rho > 0.0
+                or self.trajectory_envelope_allocator_aware
+            ):
+                f_body_cmd, tau_body_cmd, proj_alpha, proj_beta = (
+                    project_wrench_for_allocator(
+                        f_body_cmd,
+                        tau_body_cmd,
+                        self.ssot.wrench_H,
+                        self.ssot.wrench_g,
+                        rho_ctl=self.trajectory_envelope_rho,
+                        torque_rho=self.trajectory_envelope_torque_rho,
+                        allocator_aware=self.trajectory_envelope_allocator_aware,
+                        allocator_params=self.allocator_params,
+                    )
+                )
+            else:
+                f_body_cmd, proj_alpha = project_force_to_wrench_envelope_with_alpha(
+                    f_body_cmd,
+                    tau_body_cmd,
+                    self.ssot.wrench_H,
+                    self.ssot.wrench_g * self.trajectory_envelope_rho,
+                )
+            proj_triggered = bool(proj_alpha < 1.0 - 1e-6)
+            set_freeze = getattr(self.pos_ctl, "set_freeze_integral", None)
+            if callable(set_freeze):
+                set_freeze(proj_triggered)
+        if self.optimal_alloc is not None:
+            alloc_res = self.optimal_alloc.allocate(f_body_cmd, tau_body_cmd)
+            duties = np.asarray(alloc_res.duty, dtype=np.float64)
+            u_thrust = np.asarray(alloc_res.u_thrust, dtype=np.float64)
+            f_ach = np.asarray(alloc_res.wrench_achieved[:3], dtype=np.float64)
+            tau_ach = np.asarray(alloc_res.wrench_achieved[3:6], dtype=np.float64)
+            alloc_saturated = bool(alloc_res.saturated)
+            alloc_power_l2 = float(alloc_res.power_l2)
+        else:
+            duties = np.asarray(
+                self.thrust_alloc.duty(f_body_cmd.tolist(), tau_body_cmd.tolist()),
+                dtype=np.float64,
+            )
+            f_ach, tau_ach = self.ssot.allocator.achieved_wrench(duties)
+            u_thrust = None
+            alloc_saturated = None
+            alloc_power_l2 = None
+        f_ach_arr = np.asarray(f_ach, dtype=np.float64)
+        tau_ach_arr = np.asarray(tau_ach, dtype=np.float64)
+        f_body_act = f_ach_arr * float(force_scale)
+        tau_body_act = tau_ach_arr * float(force_scale)
         f_world_act = quat_rotate(quat, f_body_act)
-        return {
+        if self.delay_predictor is not None:
+            # Feed strictly nominal (unscaled) achieved acceleration to the
+            # delay predictor so hidden physics disturbance force_scale never leaks.
+            a_nom_world = quat_rotate(quat, f_ach_arr) / self.ssot.mass_kg
+            self._prev_applied_accel_world = a_nom_world
+            self.delay_predictor.record(float(t), a_nom_world)
+        out: dict[str, Any] = {
             "force_body_cmd": f_body_cmd,
             "torque_body_cmd": tau_body_cmd,
             "duties": duties,
             "force_body_act": f_body_act,
             "torque_body_act": tau_body_act,
             "force_world_act": f_world_act,
+            "proj_alpha": float(proj_alpha),
+            "proj_beta": float(proj_beta),
+            "proj_triggered": proj_triggered,
         }
+        if self.optimal_alloc is not None:
+            out["u_thrust"] = u_thrust
+            out["alloc_saturated"] = alloc_saturated
+            out["alloc_power_l2"] = alloc_power_l2
+        return out
 
 
 def _q_conj(q: np.ndarray) -> np.ndarray:

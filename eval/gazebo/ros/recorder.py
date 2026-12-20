@@ -15,6 +15,7 @@ from rcl_interfaces.msg import Log
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rosgraph_msgs.msg import Clock
 from std_msgs.msg import Float64MultiArray
 from trajectory_msgs.msg import MultiDOFJointTrajectory
 from visualization_msgs.msg import Marker
@@ -79,6 +80,7 @@ class TrialRecorder:
         self._df_cmd = None  # (sim_t, [fx, fy, fz], valid_flag)
         self._control_mode = ""
         self._last_t = None
+        self._latest_sim_time_s = None
         self._global_route = None
         self._occupied = []
         self.occupied_cell_size = None
@@ -113,9 +115,14 @@ class TrialRecorder:
         self._world = CsvWriter(os.path.join(out_dir, schema.WORLD_CSV), schema.WORLD_COLUMNS)
         self._humans = CsvWriter(os.path.join(out_dir, schema.HUMANS_CSV), schema.HUMANS_COLUMNS)
         self.log_path = os.path.join(out_dir, "rosout.log")
-        self._log = open(self.log_path, "w", encoding="utf-8")
-        self._replan_log = open(os.path.join(out_dir, schema.REPLAN_LOG), "w", encoding="utf-8")
+        self._log = open(self.log_path, "w", encoding="utf-8", buffering=1)
+        self._replan_log = open(
+            os.path.join(out_dir, schema.REPLAN_LOG), "w", encoding="utf-8", buffering=1
+        )
         self._subs = [
+            node.create_subscription(
+                Clock, "/clock", self._on_clock, qos_profile_sensor_data
+            ),
             node.create_subscription(
                 ModelStates, "/gazebo/model_states", self._on_states, qos_profile_sensor_data
             ),
@@ -213,16 +220,44 @@ class TrialRecorder:
                 tr.rotation.w,
             ]
 
+    def _on_clock(self, msg):
+        clock = getattr(msg, "clock", None)
+        if clock is None:
+            return
+        sec = getattr(clock, "sec", 0)
+        nanosec = getattr(clock, "nanosec", 0)
+        val = float(sec) + float(nanosec) * 1e-9
+        if math.isfinite(val) and val > 0.0:
+            self._latest_sim_time_s = val
+
+    def _msg_sim_time_s(self, msg) -> float:
+        latest = getattr(self, "_latest_sim_time_s", None)
+        if latest is not None and math.isfinite(latest) and latest > 0.0:
+            return latest
+        stamp = getattr(msg, "stamp", None)
+        if stamp is not None:
+            sec = getattr(stamp, "sec", 0)
+            nanosec = getattr(stamp, "nanosec", 0)
+            val = float(sec) + float(nanosec) * 1e-9
+            if math.isfinite(val) and val > 0.0:
+                return val
+        return float(self._node.get_clock().now().nanoseconds) * 1e-9
+
     def _on_log(self, msg):
+        sim_prefix = f"[sim={self._msg_sim_time_s(msg):.3f}] "
         if msg.name == "guidance_node":
             route = parse_reference_route(msg.msg)
             if route is not None:
                 self.reference_route = route
-            if "replanning:" in msg.msg or "latched options:" in msg.msg:
-                self._replan_log.write(msg.msg + "\n")
+            if (
+                "replanning:" in msg.msg
+                or "latched options:" in msg.msg
+                or "gatekeeper:" in msg.msg
+            ):
+                self._replan_log.write(f"{sim_prefix}{msg.msg}\n")
         level = LOG_LEVELS.get(msg.level)
         if level and msg.name.startswith(("guidance", "jaxa_control", "control", "virtual_camera")):
-            self._log.write(f"[{level}] [{msg.name}] {msg.msg}\n")
+            self._log.write(f"{sim_prefix}[{level}] [{msg.name}] {msg.msg}\n")
 
     def _on_timer(self):
         t = self._node.get_clock().now().nanoseconds * 1e-9

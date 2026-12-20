@@ -1,10 +1,13 @@
-"""Trial conditions: YAML SSOT obstacle patterns, 9 GNC methods, attitude modes, and parameter mapping."""
+"""Trial conditions: YAML SSOT obstacle patterns, GNC methods, attitude modes, and parameter mapping."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import yaml
 
 from eval.headless.core.scenarios import (
     DEFAULT_PATTERNS_PATH,
@@ -13,12 +16,44 @@ from eval.headless.core.scenarios import (
     resolve_pattern,
 )
 
-# All 9 supported Gazebo evaluation methods
+_GNC_CONFIG_DIR = Path(__file__).resolve().parents[3] / "gnc_py" / "config"
+_STATIC_OVERRIDE_SKIP_KEYS = frozenset({
+    "motion_profile",
+    "trajectory_tracking_mode",
+    "global_planner",
+    "attitude_reference_mode",
+    "esdf_startup_load",
+    "obstacle_grid_separate_inflation",
+    "obstacle_grid_sphere_inflation",
+    "obstacle_grid_static_inflation",
+    "obstacle_grid_depth_inflation",
+})
+
+
+@lru_cache(maxsize=4)
+def _load_override_guidance_params(filename: str) -> Dict[str, Any]:
+    """Load dynamic ``guidance.*`` parameters from a ``gnc_py/config/*.yaml`` override."""
+    path = _GNC_CONFIG_DIR / filename
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    guidance = data.get("/**", {}).get("ros__parameters", {}).get("guidance", {}) or {}
+    out: Dict[str, Any] = {}
+    for key, value in guidance.items():
+        if key == "depth" or key in _STATIC_OVERRIDE_SKIP_KEYS:
+            continue
+        out[f"guidance.{key}"] = value
+    return out
+
+# All supported Gazebo evaluation methods
 METHODS: Tuple[str, ...] = (
     "replan_rrt_star",
     "replan_minco",
     "replan_gcopter",
+    "replan_space_gcopter",
+    "replan_space_gcopter_wls",
+    "replan_space_gcopter_wls_so3",
+    "replan_space_gcopter_wls_delay",
     "replan_gusto",
+    "replan_gusto_x_wls",
     "replan_scvx",
     "direct_dial_mpc",
     "direct_ipc",
@@ -29,13 +64,31 @@ METHODS: Tuple[str, ...] = (
 STATIC_METHODS = frozenset({"static_minco", "static_min_snap"})
 DIRECT_FORCE_METHODS = frozenset({"direct_dial_mpc", "direct_ipc"})
 REPLAN_METHODS = frozenset(m for m in METHODS if m.startswith("replan_"))
+REPLAN_SPACE_GCOPTER_WLS_METHODS = frozenset({
+    "replan_space_gcopter_wls",
+    "replan_space_gcopter_wls_so3",
+    "replan_space_gcopter_wls_delay",
+})
+WLS_METHODS = frozenset(REPLAN_SPACE_GCOPTER_WLS_METHODS | {"replan_gusto_x_wls"})
+REPLAN_SPACE_GCOPTER_FAMILY_METHODS = frozenset(REPLAN_SPACE_GCOPTER_WLS_METHODS | {"replan_space_gcopter"})
 
 # Matches tracker_builder.py: only replan_rrt_star supports attitude_reference_mode='look_at'.
 LOOK_AT_COMPATIBLE_METHODS = frozenset({"replan_rrt_star"})
 
-DEPTH_SOURCES: Tuple[str, ...] = ("virtual", "stereo")
+DEPTH_SOURCES: Tuple[str, ...] = ("virtual", "stereo", "da3", "da3_stereo", "stereo_da3")
+AUX_STEREO_MAX_DEPTH_M: float = 2.0
+AUX_DA3_MAX_DEPTH_M: float = 2.5
+DEFAULT_MAX_DEPTH_BY_SOURCE: Dict[str, float] = {
+    "virtual": 2.5,
+    "stereo": 2.0,
+    "da3": 2.5,
+    "da3_stereo": 2.5,
+    "stereo_da3": 2.0,
+}
 LOOK_AT_CAMERAS: Tuple[str, ...] = ("main", "stereo")
 ATTITUDE_MODES: Tuple[str, ...] = ("face_travel", "look_at")
+UNREACHABLE_PATTERNS = frozenset({"dead_end_blocked", "gz_blocked_corridor"})
+EXPECTED_OUTCOMES: Tuple[str, ...] = ("reach", "abort")
 
 START_LOCATION = "jaxa_paper_start"
 GOAL_LOCATION = "jaxa_paper_goal"
@@ -43,11 +96,19 @@ GOAL_LOCATION = "jaxa_paper_goal"
 # rrt_star_lookahead_m = v * kd / kp (~1.8 * v with JAXA gains: 0.11 m <-> 0.06 m/s, 0.27 m <-> 0.15 m/s)
 LOOKAHEAD_PER_SPEED_S = 1.8
 
+# Default delay compensation [s] for replan_space_gcopter_wls_delay (Gazebo ROS 2 / bridge latency ablation)
+DELAY_ABLATION_S = 0.05
+
 # Per-method speed parameter in gnc_py/config/gnc_params.yaml
 _SPEED_PARAM_BY_METHOD: Dict[str, str] = {
     "replan_minco": "guidance.minco_local_max_vel",
     "replan_gcopter": "guidance.gcopter_local_max_vel",
+    "replan_space_gcopter": "guidance.gcopter_local_max_vel",
+    "replan_space_gcopter_wls": "guidance.gcopter_local_max_vel",
+    "replan_space_gcopter_wls_so3": "guidance.gcopter_local_max_vel",
+    "replan_space_gcopter_wls_delay": "guidance.gcopter_local_max_vel",
     "replan_gusto": "guidance.gusto_local_max_vel",
+    "replan_gusto_x_wls": "guidance.gusto_local_max_vel",
     "replan_scvx": "guidance.scvx_local_max_vel",
     "direct_dial_mpc": "guidance.dial_mpc_local_max_vel",
     "direct_ipc": "guidance.ipc_local_max_vel",
@@ -56,8 +117,21 @@ _SPEED_PARAM_BY_METHOD: Dict[str, str] = {
 }
 
 
+def requires_direct_duty(method: str, *, v1_baseline: bool = False) -> bool:
+    """True if ``method`` requires ``control.optimal_thrust_allocation_enabled: true``.
+
+    Under the default GNC config (``gnc_params.yaml``), WLS optimal thrust allocation
+    is enabled for every non-direct-force method except ``replan_space_gcopter`` (the explicit
+    non-WLS ablation preset paired with ``replan_space_gcopter_wls``). Pass ``v1_baseline=True``
+    to reproduce legacy v1.0 runs where only ``WLS_METHODS`` enabled WLS.
+    """
+    if v1_baseline:
+        return method in WLS_METHODS
+    return method not in DIRECT_FORCE_METHODS and method != "replan_space_gcopter"
+
+
 def expand_methods(methods: Sequence[str]) -> List[str]:
-    """Expand ``['all']`` to all 9 methods, preserving order and deduplicating."""
+    """Expand ``['all']`` to all supported methods, preserving order and deduplicating."""
     out: List[str] = []
     for raw in methods:
         token = str(raw).strip()
@@ -142,28 +216,44 @@ def build_box_sdf(name: str, size: Sequence[float], mass: float = 1.0) -> str:
 """
 
 
+def default_look_at_camera(depth_source: str) -> str:
+    """Return the default camera axis for ``depth_source`` when not explicitly specified."""
+    return "stereo" if depth_source in ("stereo", "stereo_da3") else "main"
+
+
 @dataclass(frozen=True)
 class Scenario:
     pattern: str
     method: str
     speed_mps: float
-    max_depth_m: float = 3.0
+    max_depth_m: float = 2.5
     start: str = START_LOCATION
     goal: str = GOAL_LOCATION
     # MINCO's wrench envelope on/off (applies to replan_minco only; None for others).
     envelope: Optional[bool] = None
     depth_source: str = "virtual"
-    look_at_camera: str = "main"
+    look_at_camera: Optional[str] = None
     attitude_mode: str = "face_travel"
     look_at_frame: str = ""
     look_at_pos: Optional[Tuple[float, float, float]] = None
     pattern_file: Optional[str] = None
+    expected_outcome: Optional[str] = None
     obstacles: Tuple[ObstacleSpec, ...] = field(init=False)
 
     def __post_init__(self) -> None:
         canonical_pat, specs = resolve_pattern(self.pattern, pattern_file=self.pattern_file)
         object.__setattr__(self, "pattern", canonical_pat)
         object.__setattr__(self, "obstacles", tuple(specs))
+        if self.expected_outcome is None:
+            object.__setattr__(
+                self,
+                "expected_outcome",
+                "abort" if canonical_pat in UNREACHABLE_PATTERNS else "reach",
+            )
+        if self.expected_outcome not in EXPECTED_OUTCOMES:
+            raise ValueError(
+                f"unknown expected_outcome: {self.expected_outcome!r}; expected one of {EXPECTED_OUTCOMES}"
+            )
 
         if self.method not in METHODS:
             raise ValueError(f"unknown method: {self.method!r}; expected one of {METHODS}")
@@ -171,6 +261,8 @@ class Scenario:
             raise ValueError("speed_mps and max_depth_m must be positive")
         if self.depth_source not in DEPTH_SOURCES:
             raise ValueError(f"unknown depth source: {self.depth_source!r}")
+        if self.look_at_camera is None:
+            object.__setattr__(self, "look_at_camera", default_look_at_camera(self.depth_source))
         if self.look_at_camera not in LOOK_AT_CAMERAS:
             raise ValueError(f"unknown look_at_camera: {self.look_at_camera!r}")
 
@@ -200,7 +292,7 @@ class Scenario:
     @property
     def label(self) -> str:
         envelope = "_envoff" if self.envelope is False else ""
-        source = "_dstereo" if self.depth_source != "virtual" else ""
+        source = f"_d{self.depth_source}" if self.depth_source != "virtual" else ""
         camera = "_cstereo" if self.look_at_camera != "main" else ""
         att = "_lookat" if self.attitude_mode == "look_at" else ""
         return (
@@ -216,6 +308,15 @@ class Scenario:
         return d
 
 
+def _guidance_tracking_mode(method: str) -> str:
+    """Map evaluation method presets to ``/guidance_node`` trajectory_tracking_mode."""
+    if method in REPLAN_SPACE_GCOPTER_WLS_METHODS:
+        return "replan_space_gcopter"
+    if method == "replan_gusto_x_wls":
+        return "replan_gusto"
+    return method
+
+
 def method_parameters(scenario: Scenario) -> List[Dict[str, Any]]:
     """Return ordered parameter batches for ``/guidance_node`` (profile first, then overrides).
 
@@ -223,7 +324,7 @@ def method_parameters(scenario: Scenario) -> List[Dict[str, Any]]:
     """
     global_planner = "straight" if scenario.method in STATIC_METHODS else "astar"
     overrides: Dict[str, Any] = {
-        "guidance.trajectory_tracking_mode": scenario.method,
+        "guidance.trajectory_tracking_mode": _guidance_tracking_mode(scenario.method),
         "guidance.global_planner": global_planner,
         "guidance.attitude_reference_mode": scenario.attitude_mode,
         "guidance.look_at_camera": scenario.look_at_camera,
@@ -231,6 +332,10 @@ def method_parameters(scenario: Scenario) -> List[Dict[str, Any]]:
         "guidance.align_at_arrival": (
             scenario.method != "static_min_snap" and scenario.attitude_mode != "look_at"
         ),
+        "guidance.smooth_low_speed_heading": False,
+        "guidance.fov_alignment_enabled": False,
+        "guidance.braking_cap_enabled": False,
+        "guidance.safety_gatekeeper_enabled": False,
     }
 
     if scenario.attitude_mode == "look_at":
@@ -256,15 +361,89 @@ def method_parameters(scenario: Scenario) -> List[Dict[str, Any]]:
     else:
         speed_key = _SPEED_PARAM_BY_METHOD[scenario.method]
         overrides[speed_key] = float(scenario.speed_mps)
+        if scenario.method in REPLAN_SPACE_GCOPTER_FAMILY_METHODS:
+            overrides.update(_load_override_guidance_params("replan_space_gcopter_override.yaml"))
+        elif scenario.method == "replan_gusto_x_wls":
+            replan_space_gcopter_shared = {
+                k: v
+                for k, v in _load_override_guidance_params("replan_space_gcopter_override.yaml").items()
+                if not k.startswith("guidance.gcopter_")
+            }
+            overrides.update(replan_space_gcopter_shared)
+            overrides["guidance.gusto_clearance_aware_astar"] = True
+            overrides["guidance.gusto_clearance_preserving_shortcut"] = True
+        elif scenario.method == "replan_gcopter":
+            overrides.update(_load_override_guidance_params("v1_baseline_override.yaml"))
+        elif scenario.method == "replan_gusto":
+            v1_shared = {
+                k: v
+                for k, v in _load_override_guidance_params("v1_baseline_override.yaml").items()
+                if not k.startswith("guidance.gcopter_")
+            }
+            overrides.update(v1_shared)
+            overrides["guidance.gusto_clearance_aware_astar"] = False
+            overrides["guidance.gusto_clearance_preserving_shortcut"] = False
+        elif scenario.method == "replan_scvx":
+            v1_shared = {
+                k: v
+                for k, v in _load_override_guidance_params("v1_baseline_override.yaml").items()
+                if not k.startswith("guidance.gcopter_")
+            }
+            overrides.update(v1_shared)
+            overrides["guidance.scvx_clearance_aware_astar"] = False
+            overrides["guidance.scvx_clearance_preserving_shortcut"] = False
 
     return [{"guidance.motion_profile": "custom"}, overrides]
 
 
+def control_parameters(scenario: Scenario) -> Dict[str, Any]:
+    """Return ``/jaxa_control_node`` parameters for ``scenario`` (matches ``gnc_params.yaml``).
+
+    Explicitly sets all Step 3 controller flags on every preset so switching
+    presets on a live ``/jaxa_control_node`` never leaks a previous trial's flag.
+    """
+    step3: Dict[str, Any] = {
+        "trajectory_controller.so3_attitude_enabled": False,
+        "trajectory_controller.delay_compensation_s": 0.0,
+    }
+    if scenario.method == "replan_space_gcopter":
+        return {
+            "trajectory_controller.trajectory_envelope_projection": True,
+            "trajectory_controller.trajectory_envelope_rho": 0.98,
+            "trajectory_controller.trajectory_envelope_torque_rho": 0.72,
+            "trajectory_controller.trajectory_envelope_allocator_aware": True,
+            **step3,
+        }
+    if scenario.method in WLS_METHODS:
+        if scenario.method == "replan_space_gcopter_wls_so3":
+            step3["trajectory_controller.so3_attitude_enabled"] = True
+        elif scenario.method == "replan_space_gcopter_wls_delay":
+            step3["trajectory_controller.delay_compensation_s"] = float(DELAY_ABLATION_S)
+        return {
+            "trajectory_controller.trajectory_envelope_projection": True,
+            "trajectory_controller.trajectory_envelope_rho": 0.98,
+            "trajectory_controller.trajectory_envelope_torque_rho": 0.72,
+            "trajectory_controller.trajectory_envelope_allocator_aware": False,
+            **step3,
+        }
+    return {
+        "trajectory_controller.trajectory_envelope_projection": False,
+        "trajectory_controller.trajectory_envelope_torque_rho": 0.0,
+        "trajectory_controller.trajectory_envelope_allocator_aware": False,
+        **step3,
+    }
+
+
 __all__ = [
     "ATTITUDE_MODES",
+    "AUX_DA3_MAX_DEPTH_M",
+    "AUX_STEREO_MAX_DEPTH_M",
+    "DEFAULT_MAX_DEPTH_BY_SOURCE",
     "DEFAULT_PATTERNS_PATH",
+    "DELAY_ABLATION_S",
     "DEPTH_SOURCES",
     "DIRECT_FORCE_METHODS",
+    "EXPECTED_OUTCOMES",
     "GOAL_LOCATION",
     "LOOKAHEAD_PER_SPEED_S",
     "LOOK_AT_CAMERAS",
@@ -272,13 +451,20 @@ __all__ = [
     "METHODS",
     "ObstacleSpec",
     "REPLAN_METHODS",
+    "REPLAN_SPACE_GCOPTER_FAMILY_METHODS",
+    "REPLAN_SPACE_GCOPTER_WLS_METHODS",
     "START_LOCATION",
     "STATIC_METHODS",
+    "UNREACHABLE_PATTERNS",
+    "WLS_METHODS",
     "Scenario",
     "build_box_sdf",
+    "control_parameters",
+    "default_look_at_camera",
     "expand_methods",
     "load_patterns",
     "method_parameters",
+    "requires_direct_duty",
     "resolve_pattern",
     "validate_attitude_compatibility",
 ]

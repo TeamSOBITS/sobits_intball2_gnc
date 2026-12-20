@@ -6,6 +6,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 HEADING_SPEED_THRESHOLD_MPS = 0.02
+FOV_MAX_ANGLE_DEG = 35.0
+RETREAT_MAX_SPEED_MPS = 0.05
 
 
 def attitude_error_deg(quat_actual, quat_ref):
@@ -65,8 +67,9 @@ def heading_tracking_errors(
     mask=None,
     forward_axis=(1.0, 0.0, 0.0),
     speed_threshold_mps=HEADING_SPEED_THRESHOLD_MPS,
+    max_angle_deg=FOV_MAX_ANGLE_DEG,
 ):
-    """Compute RMS and max heading error (deg) over moving segments within ``mask``."""
+    """Compute RMS, max, median, p95 heading error (deg) and FOV compliance over moving segments."""
     t = np.asarray(control["sim_time"], dtype=float)
     pos = np.column_stack([control["x"], control["y"], control["z"]])
     q = np.column_stack([control["qx"], control["qy"], control["qz"], control["qw"]])
@@ -82,11 +85,112 @@ def heading_tracking_errors(
         speed_threshold_mps=speed_threshold_mps,
     )
     if errs.size == 0:
-        return {"heading_err_rms_deg": None, "heading_err_max_deg": None}
+        return {
+            "heading_err_rms_deg": None,
+            "heading_err_max_deg": None,
+            "heading_err_median_deg": None,
+            "heading_err_p95_deg": None,
+            "fov_aligned_fraction": None,
+        }
     return {
         "heading_err_rms_deg": float(np.sqrt(np.mean(errs**2))),
         "heading_err_max_deg": float(np.max(errs)),
+        "heading_err_median_deg": float(np.median(errs)),
+        "heading_err_p95_deg": float(np.percentile(errs, 95)),
+        "fov_aligned_fraction": float(np.mean(errs <= float(max_angle_deg))),
     }
+
+
+def build_retreat_mask(sim_times, retreat_intervals):
+    """Build a boolean mask over ``sim_times`` for Gatekeeper ``retreat_intervals``."""
+    t = np.asarray(sim_times, dtype=float)
+    mask = np.zeros(len(t), dtype=bool)
+    if not retreat_intervals or len(t) == 0:
+        return mask
+    for item in retreat_intervals:
+        if isinstance(item, dict):
+            t0 = item.get("t_start", item.get("start"))
+            t1 = item.get("t_end", item.get("end"))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            t0, t1 = item[0], item[1]
+        else:
+            continue
+        if t0 is None or t1 is None:
+            continue
+        try:
+            t0_f = float(t0)
+            t1_f = float(t1)
+        except (TypeError, ValueError):
+            continue
+        if not (np.isfinite(t0_f) and np.isfinite(t1_f)) or t1_f < t0_f:
+            continue
+        mask |= (t >= t0_f) & (t <= t1_f)
+    return mask
+
+
+def fov_alignment_metrics(
+    control,
+    mask=None,
+    retreat_mask=None,
+    forward_axis=(1.0, 0.0, 0.0),
+    speed_threshold_mps=HEADING_SPEED_THRESHOLD_MPS,
+    max_angle_deg=FOV_MAX_ANGLE_DEG,
+    retreat_max_speed_mps=RETREAT_MAX_SPEED_MPS,
+):
+    """Compute Pillar 2 FOV-alignment compliance and separate retreat exception metrics."""
+    t = np.asarray(control["sim_time"], dtype=float)
+    pos = np.column_stack([control["x"], control["y"], control["z"]])
+    q = np.column_stack([control["qx"], control["qy"], control["qz"], control["qw"]])
+    vel = _estimate_velocity(t, pos)
+    n = len(t)
+    valid = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    retreat = np.zeros(n, dtype=bool) if retreat_mask is None else np.asarray(retreat_mask, dtype=bool)
+
+    normal_mask = valid & (~retreat)
+    errs = heading_error_deg(
+        q[normal_mask],
+        vel[normal_mask],
+        forward_axis=forward_axis,
+        speed_threshold_mps=speed_threshold_mps,
+    )
+    if errs.size == 0:
+        normal_stats = {
+            "fov_aligned_fraction": None,
+            "fov_aligned_count": 0,
+            "fov_moving_count": 0,
+            "heading_err_median_deg": None,
+            "heading_err_p95_deg": None,
+            "heading_err_rms_deg": None,
+            "heading_err_max_deg": None,
+        }
+    else:
+        aligned = errs <= float(max_angle_deg)
+        normal_stats = {
+            "fov_aligned_fraction": float(np.mean(aligned)),
+            "fov_aligned_count": int(np.sum(aligned)),
+            "fov_moving_count": int(errs.size),
+            "heading_err_median_deg": float(np.median(errs)),
+            "heading_err_p95_deg": float(np.percentile(errs, 95)),
+            "heading_err_rms_deg": float(np.sqrt(np.mean(errs**2))),
+            "heading_err_max_deg": float(np.max(errs)),
+        }
+
+    retreat_valid = valid & retreat
+    if not np.any(retreat_valid):
+        retreat_stats = {
+            "retreat_sample_count": 0,
+            "retreat_speed_max_mps": None,
+            "retreat_speed_violations": 0,
+        }
+    else:
+        retreat_speeds = np.linalg.norm(vel[retreat_valid], axis=1)
+        retreat_stats = {
+            "retreat_sample_count": int(np.sum(retreat_valid)),
+            "retreat_speed_max_mps": float(np.max(retreat_speeds)),
+            "retreat_speed_violations": int(np.sum(retreat_speeds > float(retreat_max_speed_mps))),
+        }
+
+    return {**normal_stats, **retreat_stats}
 
 
 def reference_attitude_step_max_deg(control, mask):

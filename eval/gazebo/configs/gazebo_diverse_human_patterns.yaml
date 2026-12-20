@@ -1,0 +1,209 @@
+# Diverse multi-human dynamic, 3D vertical, head-on, wall-pinch & 4-human Gazebo
+# verification patterns anchored to:
+#   jaxa_paper_start [10.936, -3.030, 5.000] -> jaxa_paper_goal [10.936, -8.330, 5.000].
+#
+# All obstacles stay within the JEM standard corridor
+# (x in [9.75, 12.10], y in [-9.0, -2.5], z in [3.85, 6.00]) at all times.
+#
+# Verified with:
+#   python3 eval/gazebo/check_patterns.py \
+#     --pattern-file eval/gazebo/configs/gazebo_diverse_human_patterns.yaml \
+#     --strict-fcl --min-wall-clearance 0.10 --min-obstacle-clearance 0.10
+patterns:
+  # 1. Two independent dynamic humans: different triggers (immediate vs distance),
+  #    different orientations (diagonal yaw & tilted reverse), L-shape & diagonal 3D loops.
+  gz_dual_indep_cross:
+    - slot: dyn_cross_a
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.48, -4.45, 5.02]
+      rotation_rpy: [0.0, 0.0, 0.65]
+      motion:
+        mode: kinematic
+        trigger: {type: immediate}
+        profile: waypoints
+        points:
+          - [10.82, -4.45, 5.12]
+          - [10.82, -4.85, 4.92]
+        speed_mps: 0.08
+        loop: true
+    - slot: dyn_cross_b
+      type: mesh
+      mesh: float_blue.dae
+      position: [11.22, -6.55, 5.05]
+      rotation_rpy: [0.15, -0.10, -2.20]
+      motion:
+        mode: kinematic
+        trigger: {type: distance, within_m: 1.5}
+        profile: waypoints
+        points:
+          - [10.82, -6.85, 4.90]
+          - [10.82, -6.45, 5.10]
+        speed_mps: 0.06
+        loop: true
+
+  # 2. Two independent 3D dynamic humans: diagonal X/Z sine oscillation with roll/pitch tilt
+  #    + time-triggered 3D vertical zigzag waypoints loop with distinct tilted orientation.
+  gz_dual_3d_weave:
+    - slot: dyn_weave_sine
+      type: mesh
+      mesh: float_purple.dae
+      position: [10.85, -4.75, 4.98]
+      rotation_rpy: [0.22, -0.20, 1.15]
+      motion:
+        mode: kinematic
+        trigger: {type: immediate}
+        profile: sine
+        amplitude: [0.20, 0.0, 0.16]
+        period_s: 14.0
+    - slot: dyn_weave_zig
+      type: mesh
+      mesh: float_blue.dae
+      position: [10.92, -6.55, 5.04]
+      rotation_rpy: [-0.18, 0.22, -1.25]
+      motion:
+        mode: kinematic
+        trigger: {type: time, after_departure_s: 3.0}
+        profile: waypoints
+        points:
+          - [11.12, -6.72, 5.14]
+          - [10.85, -6.92, 4.96]
+          - [11.10, -6.72, 5.12]
+        speed_mps: 0.075
+        loop: true
+
+  # 3. Four static humans: float_* (compact) + float2_* staggered in X/Z with four distinct
+  #    orientations (longitudinal, reverse-angled, transverse-tilted, diagonal-tilted).
+  gz_crowd_4h_static:
+    - slot: human_s1
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.75, -4.32, 5.02]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: human_s2
+      type: mesh
+      mesh: float2_blue.dae
+      position: [11.24, -5.52, 4.96]
+      rotation_rpy: [0.0, 0.0, -1.35]
+    - slot: human_s3
+      type: mesh
+      mesh: float_purple.dae
+      position: [10.40, -6.50, 5.12]
+      rotation_rpy: [0.22, -0.16, 0.10]
+    - slot: human_s4
+      type: mesh
+      mesh: float2_green.dae
+      position: [11.20, -7.50, 4.95]
+      rotation_rpy: [-0.10, 0.10, 1.62]
+
+  # 4. Four humans mixed: two static (distinct orientations) + two independent dynamic
+  #    (immediate sine vs distance-triggered 3D waypoints loop).
+  gz_crowd_4h_mixed:
+    - slot: human_m_s1
+      type: mesh
+      mesh: float_blue.dae
+      position: [10.62, -4.02, 5.02]
+      rotation_rpy: [0.0, 0.0, 0.45]
+    - slot: dyn_m_sine
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.85, -5.60, 4.98]
+      rotation_rpy: [0.15, 0.0, 1.40]
+      motion:
+        mode: kinematic
+        trigger: {type: immediate}
+        profile: sine
+        amplitude: [0.16, 0.0, 0.12]
+        period_s: 15.0
+    - slot: human_m_s2
+      type: mesh
+      mesh: float2_purple.dae
+      position: [11.12, -6.54, 4.92]
+      rotation_rpy: [-0.08, 0.10, 1.57]
+    - slot: dyn_m_wp
+      type: mesh
+      mesh: float_purple.dae
+      position: [10.55, -7.62, 5.04]
+      rotation_rpy: [0.0, -0.18, -0.75]
+      motion:
+        mode: kinematic
+        trigger: {type: distance, within_m: 1.4}
+        profile: waypoints
+        points:
+          - [10.68, -7.72, 4.90]
+        speed_mps: 0.07
+        loop: true
+
+  # 5. Vertical 3D Z-axis avoidance gate: low transverse barrier followed by high
+  #    transverse barrier, forcing climb-over (+Z) then dive-under (-Z) maneuver.
+  gz_vertical_z_gate:
+    - slot: human_z_low
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.52, -4.85, 4.92]
+      rotation_rpy: [0.0, 0.10, 0.05]
+    - slot: human_z_high
+      type: mesh
+      mesh: float_blue.dae
+      position: [11.30, -6.55, 5.42]
+      rotation_rpy: [0.0, -0.15, 3.05]
+
+  # 6. Head-on longitudinal passing with speed differential: two dynamic humans moving
+  #    along the corridor Y-axis in opposite directions and staggered X/Z lanes
+  #    (distance-triggered fast head-on +Y vs immediate slow -Y).
+  gz_headon_corridor_pass:
+    - slot: dyn_headon_fast
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.50, -6.50, 4.80]
+      rotation_rpy: [0.08, 0.0, 1.57]
+      motion:
+        mode: kinematic
+        trigger: {type: distance, within_m: 2.2}
+        profile: waypoints
+        points:
+          - [10.50, -4.45, 4.80]
+        speed_mps: 0.11
+        loop: true
+    - slot: dyn_overtake_slow
+      type: mesh
+      mesh: float_purple.dae
+      position: [11.42, -4.55, 5.32]
+      rotation_rpy: [-0.08, 0.10, -1.57]
+      motion:
+        mode: kinematic
+        trigger: {type: immediate}
+        profile: waypoints
+        points:
+          - [11.42, -6.65, 5.32]
+        speed_mps: 0.05
+        loop: true
+
+  # 7. Wall-pinch + dynamic disturbance composite: two opposite wall-hugging static humans
+  #    forming a tight S-pinch combined with a distance-triggered dynamic human sweeping
+  #    the central transition zone in X/Z.
+  gz_wall_pinch_dynamic:
+    - slot: human_pinch_right
+      type: mesh
+      mesh: float2_blue.dae
+      position: [11.26, -4.16, 4.95]
+      rotation_rpy: [0.0, 0.0, 1.57]
+    - slot: dyn_pinch_mid
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.62, -6.02, 4.90]
+      rotation_rpy: [0.18, -0.12, 0.85]
+      motion:
+        mode: kinematic
+        trigger: {type: distance, within_m: 1.8}
+        profile: waypoints
+        points:
+          - [10.88, -6.02, 5.12]
+          - [10.62, -6.08, 5.04]
+        speed_mps: 0.085
+        loop: true
+    - slot: human_pinch_left
+      type: mesh
+      mesh: float2_green.dae
+      position: [10.62, -7.42, 4.98]
+      rotation_rpy: [0.0, 0.0, -1.57]

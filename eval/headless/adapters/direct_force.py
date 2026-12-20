@@ -381,3 +381,137 @@ class DirectIpcAdapter(_DirectForceAdapter):
             config=cfg,
             require_guide=True,
         )
+
+
+@register_adapter("direct_dial_mpc_x_wls")
+class DirectDialMpcXWlsAdapter(DirectDialMpcAdapter):
+    """DIAL-MPC on the shared v2.0 common perception/ESDF platform + WLS-QP thrust allocator."""
+
+    optimal_thrust_allocation: bool = True
+    eager_esdf: bool = True
+    static_inflation: float = 0.15
+    depth_inflation: float = 0.22
+    depth_ttl_s: float = 4.5
+    depth_max_range_m: float = 2.5
+    depth_init_unknown: bool = True
+    wall_gate_config: dict[str, Any] = {
+        "enabled": True,
+        "tol_hard_m": 0.12,
+        "tol_soft_m": 0.20,
+        "keep_cell_m": 0.15,
+    }
+
+    def __init__(
+        self,
+        ssot: GncDefaults,
+        esdf: JemEsdf,
+        scenario: Scenario,
+        *,
+        eager_esdf: bool = True,
+        static_inflation: float = 0.15,
+        depth_inflation: float = 0.22,
+        depth_ttl_s: float = 4.5,
+        depth_max_range_m: float = 2.5,
+        depth_init_unknown: bool = True,
+        wall_gate_config: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.eager_esdf = bool(eager_esdf)
+        self.static_inflation = float(static_inflation)
+        self.depth_inflation = float(depth_inflation)
+        self.depth_ttl_s = float(depth_ttl_s)
+        self.depth_max_range_m = float(depth_max_range_m)
+        self.depth_init_unknown = bool(depth_init_unknown)
+        self.wall_gate_config = (
+            dict(wall_gate_config)
+            if wall_gate_config is not None
+            else dict(self.__class__.wall_gate_config)
+        )
+        super().__init__(ssot, esdf, scenario, **kwargs)
+        self.name = "direct_dial_mpc_x_wls"
+
+
+@register_adapter("direct_ipc_x_wls")
+class DirectIpcXWlsAdapter(DirectIpcAdapter):
+    """IPC-MPC on the shared v2.0 common perception/guide/SFC platform + WLS-QP thrust allocator."""
+
+    optimal_thrust_allocation: bool = True
+    eager_esdf: bool = True
+    static_inflation: float = 0.15
+    depth_inflation: float = 0.22
+    depth_ttl_s: float = 4.5
+    depth_max_range_m: float = 2.5
+    wall_gate_config: dict[str, Any] = {
+        "enabled": True,
+        "tol_hard_m": 0.12,
+        "tol_soft_m": 0.20,
+        "keep_cell_m": 0.15,
+    }
+
+    def __init__(
+        self,
+        ssot: GncDefaults,
+        esdf: JemEsdf,
+        scenario: Scenario,
+        *,
+        sfc_backend: str | None = None,
+        human_hard_floor_m: float = 0.22,
+        clearance_aware_astar: bool = True,
+        clearance_preserving_shortcut: bool = True,
+        eager_esdf: bool = True,
+        static_inflation: float = 0.15,
+        depth_inflation: float = 0.22,
+        depth_ttl_s: float = 4.5,
+        depth_max_range_m: float = 2.5,
+        depth_init_unknown: bool = True,
+        wall_gate_config: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.human_hard_floor_m = float(human_hard_floor_m)
+        self.clearance_aware_astar = bool(clearance_aware_astar)
+        self.clearance_preserving_shortcut = bool(clearance_preserving_shortcut)
+        self.eager_esdf = bool(eager_esdf)
+        self.static_inflation = float(static_inflation)
+        self.depth_inflation = float(depth_inflation)
+        self.depth_ttl_s = float(depth_ttl_s)
+        self.depth_max_range_m = float(depth_max_range_m)
+        self.depth_init_unknown = bool(depth_init_unknown)
+        self.wall_gate_config = (
+            dict(wall_gate_config)
+            if wall_gate_config is not None
+            else dict(self.__class__.wall_gate_config)
+        )
+        super().__init__(ssot, esdf, scenario, sfc_backend=sfc_backend, **kwargs)
+        self.name = "direct_ipc_x_wls"
+
+    def _make_planner(self, snapshot: OccupancySnapshot | None = None) -> IpcMpcLocalPlanner:
+        if snapshot is None or snapshot.grid is None or snapshot.bounds is None:
+            raise ValueError(
+                "DirectIpcXWlsAdapter requires non-None snapshot.grid and snapshot.bounds "
+                "so IpcMpcLocalPlanner initializes LocalGuide (Fail-Fast)."
+            )
+        route = np.asarray(self.global_route, dtype=np.float64).reshape(-1, 3)
+        if len(route) >= 2:
+            route = np.asarray(densify(route, 0.25), dtype=np.float64)
+        cfg_kwargs: dict[str, Any] = {
+            "v_max": self.ssot.max_vel_mps,
+            "static_inflation_m": self.static_inflation,
+            "depth_inflation_m": self.depth_inflation,
+            "human_hard_floor_m": self.human_hard_floor_m,
+            "clearance_aware_astar": self.clearance_aware_astar,
+            "clearance_preserving_shortcut": self.clearance_preserving_shortcut,
+        }
+        if self.sfc_backend is not None:
+            cfg_kwargs["sfc_backend"] = self.sfc_backend
+        cfg = IpcMpcConfig(**cfg_kwargs)
+        return IpcMpcLocalPlanner(
+            route_points=route,
+            goal=self.scenario.goal,
+            wrench_envelope=(self.ssot.wrench_H_safe, self.ssot.wrench_g_safe),
+            mass=self.ssot.mass_kg,
+            grid=snapshot.grid,
+            bounds=snapshot.bounds,
+            config=cfg,
+            require_guide=True,
+            static_esdf=self.esdf,
+        )

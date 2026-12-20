@@ -1,0 +1,13 @@
+# Fixed Level 4 unseen-configuration generalization cross-planner comparison suite.
+# All 5 SOTA methods run on the shared v2.0 common platform + WLS-QP thrust allocator.
+patterns_file: generalization_patterns.yaml
+levels: [4]
+patterns: [gen_s01_long_1h, gen_s02_diag_2h, gen_s03_narrow_2h, gen_s04_slalom_3h,
+  gen_s05_diag_3h, gen_s06_reverse_3h, gen_s07_dense_4h, gen_s08_zshift_4h, gen_d01_patrol_sine,
+  gen_d02_patrol_loop, gen_d03_cross_trigger, gen_d04_cross_diag]
+seeds: [0]
+latency_override_ms: 50.0
+max_time_s: 140.0
+attitude_mode: face_travel
+save_trajectory: true
+methods: [replan_space_gcopter_wls, direct_ipc_x_wls, replan_gusto_x_wls, replan_scvx_x_wls, direct_dial_mpc_x_wls]

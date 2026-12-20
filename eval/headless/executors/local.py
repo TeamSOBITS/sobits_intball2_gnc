@@ -1,16 +1,34 @@
-"""Local executor supporting in-process or subprocess-isolated trial execution."""
+"""Local executor supporting subprocess-isolated trial execution with graceful stop."""
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, as_completed
-import json
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
 from typing import Any
 
+from eval.common.batch_control import (
+    GracefulStopController,
+    atomic_write_json,
+    load_json_dict,
+)
 from eval.headless.executors.common import TrialSpec
+
+
+@dataclass
+class LocalBatchResult:
+    """Outcome of a local batch execution."""
+
+    results: list[dict[str, Any]] = field(default_factory=list)
+    stopped_early: bool = False
+    stop_reason: str | None = None
+    interrupted: bool = False
 
 
 def _make_error_metrics(
@@ -59,16 +77,37 @@ def _make_error_metrics(
     return err
 
 
-def _run_one_subprocess(
+def _terminate_process_group(proc: subprocess.Popen[str], grace_s: float = 2.0) -> None:
+    """Terminate a child process group with SIGTERM, escalating to SIGKILL after grace_s."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    try:
+        proc.wait(timeout=grace_s)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    try:
+        proc.wait(timeout=2.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _build_trial_cmd(
     spec: TrialSpec,
-    run_dir: Path,
-    timeout_s: float,
+    out_dir: Path,
+    *,
     mesh_dir: str | None = None,
     pattern_file: str | None = None,
     eval_workers: int | None = None,
-) -> dict[str, Any]:
-    out_dir = spec.output_dir(run_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+) -> list[str]:
     cmd = [
         sys.executable,
         "-m",
@@ -118,34 +157,97 @@ def _run_one_subprocess(
         cmd += ["--max-vel", str(spec.max_vel_mps)]
     if eval_workers is not None:
         cmd += ["--workers", str(int(eval_workers))]
+    return cmd
 
+
+def _run_one_subprocess(
+    spec: TrialSpec,
+    run_dir: Path,
+    timeout_s: float,
+    mesh_dir: str | None = None,
+    pattern_file: str | None = None,
+    eval_workers: int | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    active_procs: set[subprocess.Popen[str]] | None = None,
+    procs_lock: threading.Lock | None = None,
+) -> dict[str, Any] | None:
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    out_dir = spec.output_dir(run_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / "metrics.json"
+    cmd = _build_trial_cmd(
+        spec,
+        out_dir,
+        mesh_dir=mesh_dir,
+        pattern_file=pattern_file,
+        eval_workers=eval_workers,
+    )
+
+    proc: subprocess.Popen[str] | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
-            check=False,
+            start_new_session=True,
         )
-        metrics_path = out_dir / "metrics.json"
+        if active_procs is not None and procs_lock is not None:
+            with procs_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process_group(proc)
+                    return None
+                active_procs.add(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(proc)
+            try:
+                proc.communicate(timeout=1.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            err = _make_error_metrics(
+                spec,
+                f"timeout_after_{timeout_s:.1f}s",
+                eval_workers=eval_workers,
+            )
+            atomic_write_json(metrics_path, err, indent=2)
+            return err
+
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+
         if proc.returncode == 0 and metrics_path.is_file():
-            with metrics_path.open("r", encoding="utf-8") as f:
-                return json.load(f)
-        err = _make_error_metrics(
-            spec,
-            (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()[-500:],
-            eval_workers=eval_workers,
-        )
-        with metrics_path.open("w", encoding="utf-8") as f:
-            json.dump(err, f, indent=2)
+            data, load_err = load_json_dict(metrics_path)
+            if data is not None:
+                return data
+            reason = f"corrupt_metrics: {load_err}"
+        else:
+            reason = (stderr or stdout or f"exit_code={proc.returncode}").strip()[-500:]
+
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        err = _make_error_metrics(spec, reason, eval_workers=eval_workers)
+        atomic_write_json(metrics_path, err, indent=2)
         return err
-    except subprocess.TimeoutExpired:
-        err = _make_error_metrics(
-            spec, f"timeout_after_{timeout_s:.1f}s", eval_workers=eval_workers
-        )
-        with (out_dir / "metrics.json").open("w", encoding="utf-8") as f:
-            json.dump(err, f, indent=2)
-        return err
+    except KeyboardInterrupt:
+        if cancel_event is not None:
+            cancel_event.set()
+        if proc is not None:
+            _terminate_process_group(proc)
+        raise
+    finally:
+        if proc is not None and active_procs is not None and procs_lock is not None:
+            with procs_lock:
+                active_procs.discard(proc)
+
+
+def _format_status(m: dict[str, Any]) -> str:
+    return "OK" if m.get("success") else ("ARRIVED" if m.get("arrived") else "FAIL")
 
 
 def run_trials_local(
@@ -156,50 +258,172 @@ def run_trials_local(
     timeout_s: float = 300.0,
     mesh_dir: str | None = None,
     pattern_file: str | None = None,
-) -> list[dict[str, Any]]:
-    """Run trials locally with optional parallel subprocess isolation."""
+    stop_file: str | Path | None = None,
+    controller: GracefulStopController | None = None,
+) -> LocalBatchResult:
+    """Run trials locally with bounded sliding-window subprocess isolation."""
     run_dir.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
+    workers_n = max(1, int(workers))
+    cancel_event = threading.Event()
+    active_procs: set[subprocess.Popen[str]] = set()
+    procs_lock = threading.Lock()
 
-    if workers <= 1:
-        for idx, spec in enumerate(trials, start=1):
-            m = _run_one_subprocess(
-                spec,
-                run_dir,
-                timeout_s=timeout_s,
-                mesh_dir=mesh_dir,
-                pattern_file=pattern_file,
-                eval_workers=max(1, int(workers)),
+    own_ctrl = controller is None
+    active_ctrl = controller if controller is not None else GracefulStopController(stop_file=stop_file)
+    ctx = active_ctrl if own_ctrl else nullcontext(active_ctrl)
+
+    def _terminate_all_active() -> None:
+        cancel_event.set()
+        with procs_lock:
+            snapshot = list(active_procs)
+        for p in snapshot:
+            _terminate_process_group(p)
+
+    with ctx:
+        stopped_early = False
+        stop_reason: str | None = None
+        interrupted = False
+
+        if workers_n <= 1:
+            try:
+                for idx, spec in enumerate(trials, start=1):
+                    reason = active_ctrl.check()
+                    if reason is not None:
+                        stopped_early = True
+                        stop_reason = reason
+                        print(
+                            f"[graceful-stop] {reason}; stopping before trial #{idx - 1} "
+                            f"({len(results)} completed)",
+                            flush=True,
+                        )
+                        break
+                    m = _run_one_subprocess(
+                        spec,
+                        run_dir,
+                        timeout_s=timeout_s,
+                        mesh_dir=mesh_dir,
+                        pattern_file=pattern_file,
+                        eval_workers=workers_n,
+                        cancel_event=cancel_event,
+                        active_procs=active_procs,
+                        procs_lock=procs_lock,
+                    )
+                    if m is None:
+                        continue
+                    print(
+                        f"[{idx}/{len(trials)}] {spec.trial_id}: {_format_status(m)} "
+                        f"(t={m.get('flight_time_s', 0.0):.1f}s, "
+                        f"dist={m.get('final_dist_m', float('nan')):.3f}m)",
+                        flush=True,
+                    )
+                    results.append(m)
+            except KeyboardInterrupt:
+                interrupted = True
+                active_ctrl.interrupted = True
+                stopped_early = True
+                stop_reason = "KeyboardInterrupt"
+                _terminate_all_active()
+                print(
+                    f"[graceful-stop] KeyboardInterrupt received; "
+                    f"preserving {len(results)} completed trial(s)",
+                    flush=True,
+                )
+            return LocalBatchResult(
+                results=results,
+                stopped_early=stopped_early,
+                stop_reason=stop_reason,
+                interrupted=interrupted,
             )
-            status = "OK" if m.get("success") else ("ARRIVED" if m.get("arrived") else "FAIL")
+
+        # Parallel execution with ThreadPoolExecutor + bounded sliding-window submission.
+        trial_iter = iter(trials)
+        pending: dict[Future[dict[str, Any] | None], TrialSpec] = {}
+        done_count = 0
+        exhausted = False
+        pool = ThreadPoolExecutor(max_workers=workers_n)
+        try:
+            def _fill_window() -> None:
+                nonlocal exhausted, stopped_early, stop_reason
+                while not exhausted and len(pending) < workers_n:
+                    reason = active_ctrl.check()
+                    if reason is not None:
+                        if not stopped_early:
+                            stopped_early = True
+                            stop_reason = reason
+                            print(
+                                f"[graceful-stop] {reason}; stopping new submissions "
+                                f"({len(pending)} in-flight, {len(results)} completed)",
+                                flush=True,
+                            )
+                        return
+                    if cancel_event.is_set():
+                        return
+                    try:
+                        next_spec = next(trial_iter)
+                    except StopIteration:
+                        exhausted = True
+                        return
+                    fut = pool.submit(
+                        _run_one_subprocess,
+                        next_spec,
+                        run_dir,
+                        timeout_s,
+                        mesh_dir,
+                        pattern_file,
+                        workers_n,
+                        cancel_event=cancel_event,
+                        active_procs=active_procs,
+                        procs_lock=procs_lock,
+                    )
+                    pending[fut] = next_spec
+
+            _fill_window()
+            while pending:
+                completed, _ = wait(
+                    list(pending.keys()),
+                    timeout=0.2,
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in completed:
+                    spec = pending.pop(fut)
+                    m = fut.result()
+                    if m is None:
+                        continue
+                    done_count += 1
+                    print(
+                        f"[{done_count}/{len(trials)}] {spec.trial_id}: {_format_status(m)}",
+                        flush=True,
+                    )
+                    results.append(m)
+                if not stopped_early:
+                    _fill_window()
+        except KeyboardInterrupt:
+            interrupted = True
+            active_ctrl.interrupted = True
+            stopped_early = True
+            stop_reason = "KeyboardInterrupt"
+            _terminate_all_active()
+            for fut in list(pending.keys()):
+                fut.cancel()
+            pool.shutdown(wait=True, cancel_futures=True)
             print(
-                f"[{idx}/{len(trials)}] {spec.trial_id}: {status} "
-                f"(t={m.get('flight_time_s', 0.0):.1f}s, "
-                f"dist={m.get('final_dist_m', float('nan')):.3f}m)",
+                f"[graceful-stop] KeyboardInterrupt received; "
+                f"preserving {len(results)} completed trial(s)",
                 flush=True,
             )
-            results.append(m)
-        return results
+            return LocalBatchResult(
+                results=results,
+                stopped_early=stopped_early,
+                stop_reason=stop_reason,
+                interrupted=interrupted,
+            )
+        else:
+            pool.shutdown(wait=True)
 
-    with ProcessPoolExecutor(max_workers=int(workers)) as pool:
-        futs = {
-            pool.submit(
-                _run_one_subprocess,
-                spec,
-                run_dir,
-                timeout_s,
-                mesh_dir,
-                pattern_file,
-                int(workers),
-            ): spec
-            for spec in trials
-        }
-        done = 0
-        for fut in as_completed(futs):
-            done += 1
-            spec = futs[fut]
-            m = fut.result()
-            status = "OK" if m.get("success") else ("ARRIVED" if m.get("arrived") else "FAIL")
-            print(f"[{done}/{len(trials)}] {spec.trial_id}: {status}", flush=True)
-            results.append(m)
-    return results
+        return LocalBatchResult(
+            results=results,
+            stopped_early=stopped_early,
+            stop_reason=stop_reason,
+            interrupted=interrupted,
+        )

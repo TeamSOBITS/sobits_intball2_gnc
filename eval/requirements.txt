@@ -1,0 +1,8 @@
+# Evaluation tool dependencies (eval/).
+# Note: numpy, scipy, and PyYAML are intentionally omitted here so they do not
+# conflict with the ROS 2 Humble system packages managed via rosdep.
+trimesh
+python-fcl
+matplotlib
+Pillow
+pytest

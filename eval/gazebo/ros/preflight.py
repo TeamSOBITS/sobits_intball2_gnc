@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 import time
 
+import numpy as np
 import rclpy
 from gazebo_msgs.msg import ModelStates
 from rclpy.action import ActionClient
 from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image
 
 from ib2_msgs.action import CtlCommand
 from eval.gazebo.core.scenario import Scenario
@@ -20,10 +22,107 @@ from sobits_intball2_gnc.common.ros.control_authority_probe import ControlAuthor
 from sobits_intball2_gnc.common.utils.control_authority import GNC, GNC_CONTROL_NODE
 
 GUIDANCE_NODE_NAME = "guidance_node"
-DEPTH_NODE_NAMES = {"virtual": "virtual_camera_node", "stereo": "stereo_node"}
+DEPTH_NODE_NAMES = {
+    "virtual": "virtual_camera_node",
+    "stereo": "stereo_node",
+    "da3": "depth_node",
+    "da3_stereo": ("depth_node", "stereo_node"),
+    "stereo_da3": ("stereo_node", "depth_node"),
+}
+
+
+def required_depth_nodes(depth_source: str) -> tuple[str, ...]:
+    """Return required ROS depth node names for ``depth_source``."""
+    entry = DEPTH_NODE_NAMES[depth_source]
+    if isinstance(entry, str):
+        return (entry,)
+    return tuple(entry)
 AUTHORITY_WINDOW_SEC = 3.0
 PREFLIGHT_ATTEMPTS = 3
+OPTIMAL_ALLOC_PARAM = "control.optimal_thrust_allocation_enabled"
+# Verified in docs/archive/overnight_verification_plan_20261219.md §1.1:
+# /camera_main/image_raw Rec.601 luma mean is 25.70 (lights OFF) vs 78.84 (lights ON).
+LIGHTING_CAMERA_TOPIC = "/camera_main/image_raw"
+MIN_MEAN_LUMA = 40.0
+LIGHTING_TIMEOUT_SEC = 5.0
 LEFTOVER = re.compile(r"^(?:float2?_[a-z]+|vbox_[0-9.x]+|obj_[a-z0-9_]+?)_(?:t|chk)\d+(?:_\d+)?$")
+
+
+def image_mean_luminance(msg) -> float:
+    """Compute Rec.601 mean luminance for ``rgb8``, ``bgr8``, or ``mono8`` image messages."""
+    encoding = str(getattr(msg, "encoding", "") or "").lower()
+    height = int(msg.height)
+    width = int(msg.width)
+    step = int(msg.step)
+    if height <= 0 or width <= 0:
+        raise ValueError(f"invalid image dimensions: {width}x{height}")
+
+    if encoding == "mono8":
+        channels = 1
+    elif encoding in ("rgb8", "bgr8"):
+        channels = 3
+    else:
+        raise ValueError(f"unsupported image encoding for lighting check: {encoding!r}")
+
+    row_bytes = width * channels
+    if step < row_bytes:
+        raise ValueError(f"invalid image step {step} for width={width} encoding={encoding!r}")
+
+    needed = height * step
+    buf = np.frombuffer(msg.data, dtype=np.uint8)
+    if buf.size < needed:
+        raise ValueError(f"truncated image buffer: got {buf.size} bytes, expected >= {needed}")
+
+    rows = buf[:needed].reshape(height, step)[:, :row_bytes]
+    if encoding == "mono8":
+        return float(rows.mean())
+
+    img = rows.reshape(height, width, 3).astype(np.float64, copy=False)
+    if encoding == "rgb8":
+        luma = 0.299 * img[:, :, 0] + 0.587 * img[:, :, 1] + 0.114 * img[:, :, 2]
+    else:  # bgr8
+        luma = 0.114 * img[:, :, 0] + 0.587 * img[:, :, 1] + 0.299 * img[:, :, 2]
+    return float(luma.mean())
+
+
+def check_camera_lighting(
+    node,
+    depth_source: str,
+    *,
+    topic: str = LIGHTING_CAMERA_TOPIC,
+    min_mean_luma: float = MIN_MEAN_LUMA,
+    timeout_sec: float = LIGHTING_TIMEOUT_SEC,
+) -> tuple[bool, str]:
+    """Verify interior lighting is ON for non-virtual depth sources by sampling one camera frame."""
+    if depth_source == "virtual":
+        return True, "skipped (virtual depth)"
+
+    frames = []
+    sub = node.create_subscription(
+        Image, topic, lambda m: frames.append(m), qos_profile_sensor_data
+    )
+    try:
+        spin_until(node, timeout_sec, lambda: bool(frames))
+    finally:
+        node.destroy_subscription(sub)
+
+    if not frames:
+        return (
+            False,
+            f"no image received on {topic} within {timeout_sec:.1f}s "
+            f"(depth_source={depth_source}; ensure Gazebo camera is running and turn on lights: "
+            "ros2 run intball2_programs spawn_lights)",
+        )
+
+    mean_luma = image_mean_luminance(frames[-1])
+    if mean_luma < min_mean_luma:
+        return (
+            False,
+            f"mean luminance {mean_luma:.2f} < {min_mean_luma:.2f} on {topic} "
+            f"(depth_source={depth_source}; interior lights appear OFF — run: "
+            "ros2 run intball2_programs spawn_lights)",
+        )
+    return True, f"mean luminance {mean_luma:.2f} >= {min_mean_luma:.2f} on {topic}"
 
 
 def leftover_models(names):
@@ -43,11 +142,22 @@ def control_authority_row(verdict):
     return verdict.authority == GNC, f"{verdict.authority}: {verdict.detail}"
 
 
+def _query_expect_direct_duty(node) -> bool:
+    """Read ``control.optimal_thrust_allocation_enabled`` from ``/jaxa_control_node`` (default False)."""
+    try:
+        return bool(trial_setup.get_parameter(node, trial_setup.CONTROL_NODE, OPTIMAL_ALLOC_PARAM))
+    except Exception:
+        return False
+
+
 def _check_control_authority(node, present):
+    expect_direct_duty = _query_expect_direct_duty(node)
     probe = ControlAuthorityProbe(node)
     try:
         window = probe.observe(AUTHORITY_WINDOW_SEC)
-        return control_authority_row(probe.judge(present, window))
+        return control_authority_row(
+            probe.judge(present, window, expect_direct_duty=expect_direct_duty)
+        )
     finally:
         probe.destroy()
 
@@ -108,7 +218,7 @@ def run_preflight(
 
 def _run_checks(node, scenario, spawner, all_scenarios=None):
     rows = []
-    required_nodes = (GUIDANCE_NODE_NAME, DEPTH_NODE_NAMES[scenario.depth_source])
+    required_nodes = (GUIDANCE_NODE_NAME, *required_depth_nodes(scenario.depth_source))
 
     def check(name, fn):
         try:
@@ -164,6 +274,19 @@ def _run_checks(node, scenario, spawner, all_scenarios=None):
     check("TF iss_body <- body", lambda: (current_pose(node, "body") is not None, "available"))
     check("guidance depth topic", lambda: (True, trial_setup.check_guidance_depth_topic(node, scenario)))
     check("max depth", lambda: (True, str(trial_setup.check_depth(node, scenario))))
+    if scenario.depth_source in ("da3_stereo", "stereo_da3"):
+        check(
+            "da3 pointcloud disabled",
+            lambda: (
+                bool(trial_setup.check_da3_pointcloud_disabled(node, scenario)),
+                "publish_cloud_input=false",
+            ),
+        )
+    if scenario.depth_source != "virtual":
+        check(
+            "camera lighting",
+            lambda: check_camera_lighting(node, scenario.depth_source),
+        )
 
     def _check_tf_frames():
         targets = list(all_scenarios) if all_scenarios is not None else [scenario]

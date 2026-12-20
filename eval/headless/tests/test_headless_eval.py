@@ -75,10 +75,17 @@ def test_registered_adapters_complete():
     methods = set(list_methods())
     expected = {
         "direct_dial_mpc",
+        "direct_dial_mpc_x_wls",
         "direct_ipc",
+        "direct_ipc_x_wls",
         "replan_gcopter",
+        "replan_space_gcopter",
+        "replan_space_gcopter_wls",
+        "replan_space_gcopter_wls_so3",
         "replan_gusto",
+        "replan_gusto_x_wls",
         "replan_scvx",
+        "replan_scvx_x_wls",
         "replan_rrt_star",
         "static_minco",
         "static_min_snap",
@@ -912,3 +919,81 @@ def test_look_at_entry_guard_rejects_unsupported_methods(shared_ssot_esdf):
     for cfg_name in ("smoke.yaml", "level3_holdout.yaml"):
         cfg = yaml.safe_load((configs_dir / cfg_name).read_text(encoding="utf-8"))
         assert cfg["attitude_mode"] == "face_travel"
+
+
+def test_pillar4a_headless_init_unknown_and_backup_require_known_free(shared_ssot_esdf, monkeypatch):
+    from eval.headless.core import runner as runner_mod
+    from eval.headless.core.occupancy import MeshPerceptionState
+
+    ssot, esdf = shared_ssot_esdf
+    sc = build_scenario(ssot, pattern="none", level=3, max_time_s=0.5, seed=0)
+
+    # MeshPerceptionState defaults to init_unknown=False for backward compatibility,
+    # and enables UNKNOWN initialization when init_unknown=True.
+    p_default = MeshPerceptionState(
+        ssot=ssot,
+        esdf=esdf,
+        obstacles=sc.obstacles,
+        perception_mode=sc.level_spec.perception_mode,
+        depth_noise_std_m=0.0,
+        seed=0,
+    )
+    assert p_default.init_unknown is False
+    assert p_default.grid.depth_state(sc.start.tolist()) == 0
+
+    p_unk = MeshPerceptionState(
+        ssot=ssot,
+        esdf=esdf,
+        obstacles=sc.obstacles,
+        perception_mode=sc.level_spec.perception_mode,
+        depth_noise_std_m=0.0,
+        seed=0,
+        init_unknown=True,
+    )
+    assert p_unk.init_unknown is True
+    assert p_unk.grid.depth_state(sc.start.tolist()) == 1
+
+    snap0 = p_unk.update(0.0, sc.start, np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64))
+
+    # replan_space_gcopter & *_x_wls adapters default to depth_init_unknown=True and backup_require_known_free=False,
+    # and both can be overridden via kwargs.
+    for method in ("replan_space_gcopter", "replan_gusto_x_wls", "replan_scvx_x_wls"):
+        adapter = create_adapter(method, ssot, esdf, sc)
+        assert adapter.depth_init_unknown is True
+        assert adapter.safety_backup_require_known_free is False
+        adapter.initialize(snap0)
+        assert adapter._gatekeeper is not None
+        assert adapter._gatekeeper.config.backup_require_known_free is False
+
+        adapter_override = create_adapter(
+            method,
+            ssot,
+            esdf,
+            sc,
+            depth_init_unknown=False,
+            safety_backup_require_known_free=True,
+        )
+        assert adapter_override.depth_init_unknown is False
+        assert adapter_override.safety_backup_require_known_free is True
+        adapter_override.initialize(snap0)
+        assert adapter_override._gatekeeper is not None
+        assert adapter_override._gatekeeper.config.backup_require_known_free is True
+
+    for method in ("direct_dial_mpc_x_wls", "direct_ipc_x_wls"):
+        adapter = create_adapter(method, ssot, esdf, sc)
+        assert adapter.depth_init_unknown is True
+
+    # Verify runner.run_trial wires init_unknown=True for replan_space_gcopter and False for v1 baseline.
+    captured_init_unknown: list[bool] = []
+    orig_mps = runner_mod.MeshPerceptionState
+
+    class _SpyPerception(orig_mps):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            captured_init_unknown.append(self.init_unknown)
+
+    monkeypatch.setattr(runner_mod, "MeshPerceptionState", _SpyPerception)
+    sc_short = build_scenario(ssot, pattern="none", level=3, max_time_s=0.05, seed=0)
+    runner_mod.run_trial("replan_space_gcopter", sc_short, ssot, esdf, save_trajectory=False)
+    runner_mod.run_trial("replan_gcopter", sc_short, ssot, esdf, save_trajectory=False)
+    assert captured_init_unknown == [True, False]

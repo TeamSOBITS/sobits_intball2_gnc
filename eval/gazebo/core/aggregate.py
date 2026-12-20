@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import warnings
 
 import numpy as np
+
+from eval.common.batch_control import atomic_write_json, atomic_write_text
 
 
 def _get(summary: Dict[str, Any], *keys: str) -> Any:
@@ -23,6 +26,13 @@ def _get(summary: Dict[str, Any], *keys: str) -> Any:
 
 def _minco_only(summary: Dict[str, Any], value: Any) -> Any:
     return value if summary["scenario"].get("method") == "replan_minco" else None
+
+
+def _gatekeeper_metric(summary: Dict[str, Any], key: str) -> Any:
+    val = _get(summary, "gatekeeper", key)
+    if val is not None:
+        return val
+    return summary.get(key)
 
 
 def _is_avoidance_success(summary: Dict[str, Any]) -> bool:
@@ -47,6 +57,19 @@ def _failure_reason(summary: Dict[str, Any]) -> Optional[str]:
     return "below the margin"
 
 
+def _human_closest_m(summary: Dict[str, Any]) -> Optional[float]:
+    dists = [
+        d
+        for k, v in (summary.get("closest_approach") or {}).items()
+        if k != "wall"
+        and isinstance(v, dict)
+        and isinstance((d := v.get("distance_m")), (int, float))
+        and not isinstance(d, bool)
+        and math.isfinite(d)
+    ]
+    return min(dists, default=None)
+
+
 METRICS = {
     "final_goal_error_m": lambda s: s.get("final_goal_error_m"),
     "total_time_s": lambda s: _get(s, "motion", "total_time_s"),
@@ -56,10 +79,7 @@ METRICS = {
     "speed_max_mps": lambda s: _get(s, "motion", "speed_max_mps"),
     "speed_mean_mps": lambda s: _get(s, "motion", "speed_mean_mps"),
     "wall_closest_m": lambda s: _get(s, "closest_approach", "wall", "distance_m"),
-    "human_closest_m": lambda s: min(
-        (v["distance_m"] for k, v in (s.get("closest_approach") or {}).items() if k != "wall"),
-        default=None,
-    ),
+    "human_closest_m": _human_closest_m,
     "cross_track_rms_m": lambda s: _get(s, "tracking", "position_cross_track_m", "rms"),
     "cross_track_max_m": lambda s: _get(s, "tracking", "position_cross_track_m", "max"),
     "tracking_attitude_rms_deg": lambda s: _get(s, "tracking", "attitude_deg", "rms"),
@@ -117,6 +137,13 @@ METRICS = {
     "look_at_theta_p95_deg": lambda s: _get(s, "look_at", "theta_err_p95_deg"),
     "look_at_fov_ratio": lambda s: _get(s, "look_at", "fov_ratio"),
     "look_at_fov_drop_count": lambda s: _get(s, "look_at", "fov_drop_count"),
+    # Gatekeeper (Phase 3B / replan_space_gcopter)
+    "yield_dwell_s": lambda s: _gatekeeper_metric(s, "yield_dwell_s"),
+    "backup_stop_dwell_s": lambda s: _gatekeeper_metric(s, "backup_stop_dwell_s"),
+    "gatekeeper_emergency_brake_dwell_s": lambda s: _gatekeeper_metric(
+        s, "gatekeeper_emergency_brake_dwell_s"
+    ),
+    "gatekeeper_transitions": lambda s: _gatekeeper_metric(s, "transition_count"),
     "log_warn": lambda s: (s.get("log") or {}).get("warn"),
     "log_warn_other": lambda s: (s.get("log") or {}).get("warn_other"),
     "log_error": lambda s: (s.get("log") or {}).get("error"),
@@ -148,8 +175,34 @@ SUCCESS_ONLY_METRICS = frozenset(
 )
 
 
+CONTROL_LAYER_PARAMS: Tuple[str, ...] = (
+    "optimal_thrust_allocation_enabled",
+    "so3_attitude_enabled",
+    "delay_compensation_s",
+)
+
+
+def _extract_control_layer_value(
+    record: Dict[str, Any],
+    param: str,
+) -> Any:
+    """Return control-layer param from scenario/provenance/applied_params/top-level if present."""
+    if param in record:
+        return record.get(param)
+    prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+    if param in prov:
+        return prov.get(param)
+    applied = record.get("applied_params") if isinstance(record.get("applied_params"), dict) else {}
+    if param in applied:
+        return applied.get(param)
+    for k, v in applied.items():
+        if k.endswith("." + param):
+            return v
+    return None
+
+
 def _key(scenario: Dict[str, Any]):
-    return (
+    base = (
         str(scenario["pattern"]).lower(),
         scenario["method"],
         scenario.get("envelope"),
@@ -159,6 +212,10 @@ def _key(scenario: Dict[str, Any]):
         scenario.get("look_at_camera", scenario.get("face_travel_camera", "main")),
         scenario.get("attitude_mode", "face_travel"),
     )
+    ctrl = tuple(scenario.get(p) for p in CONTROL_LAYER_PARAMS)
+    if any(v is not None for v in ctrl):
+        return base + ctrl
+    return base
 
 
 def _base_condition_key(scenario: Dict[str, Any]) -> Tuple[str, Any, float, str, str]:
@@ -171,7 +228,7 @@ def _base_condition_key(scenario: Dict[str, Any]) -> Tuple[str, Any, float, str,
     )
 
 
-def _provenance_tuple(record: Dict[str, Any]) -> Tuple[Any, Any, Any, Any]:
+def _provenance_tuple(record: Dict[str, Any]) -> Tuple[Any, ...]:
     prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
     applied = record.get("applied_params") if isinstance(record.get("applied_params"), dict) else {}
     gcopter_sfc = prov.get("gcopter_sfc_backend")
@@ -182,7 +239,11 @@ def _provenance_tuple(record: Dict[str, Any]) -> Tuple[Any, Any, Any, Any]:
         ipc_sfc = applied.get("guidance.ipc_mpc_sfc_backend")
     code_commit = prov.get("code_commit")
     timeout_sim_s = prov.get("timeout_sim_s")
-    return (gcopter_sfc, ipc_sfc, code_commit, timeout_sim_s)
+    ctrl = tuple(_extract_control_layer_value(record, p) for p in CONTROL_LAYER_PARAMS)
+    base = (gcopter_sfc, ipc_sfc, code_commit, timeout_sim_s)
+    if any(v is not None for v in ctrl):
+        return base + ctrl
+    return base
 
 
 def _stats(values: Sequence[Any]) -> Dict[str, Any]:
@@ -385,12 +446,17 @@ def aggregate(
         if dir_k is not None:
             row["run_dir"] = dir_k
         if any(x is not None for x in prov_t):
-            row["provenance"] = {
+            prov_dict: Dict[str, Any] = {
                 "gcopter_sfc_backend": prov_t[0],
                 "ipc_mpc_sfc_backend": prov_t[1],
                 "code_commit": prov_t[2],
                 "timeout_sim_s": prov_t[3],
             }
+            if len(prov_t) > 4:
+                for p_name, p_val in zip(CONTROL_LAYER_PARAMS, prov_t[4:]):
+                    if p_val is not None:
+                        prov_dict[p_name] = p_val
+            row["provenance"] = prov_dict
         result.append(row)
     return result
 
@@ -416,7 +482,7 @@ def _variant_tag(g: Dict[str, Any]) -> str:
 
 def condition_label(g: Dict[str, Any]) -> str:
     envelope = "" if g["envelope"] is None else (" env-on" if g["envelope"] else " env-off")
-    source = " depth=stereo" if g["depth_source"] != "virtual" else ""
+    source = f" depth={g['depth_source']}" if g["depth_source"] != "virtual" else ""
     camera = " cam=stereo" if g.get("look_at_camera", "main") != "main" else ""
     att = " look_at" if g.get("attitude_mode", "face_travel") == "look_at" else ""
     variant = ""
@@ -452,6 +518,12 @@ def summary_markdown_table(result: Sequence[Dict[str, Any]]) -> str:
     has_la = any(
         g["metrics"].get("look_at_theta_mean_deg", {}).get("n", 0) > 0 for g in result
     )
+    has_gk = any(
+        g["metrics"].get("yield_dwell_s", {}).get("n", 0) > 0
+        or g["metrics"].get("backup_stop_dwell_s", {}).get("n", 0) > 0
+        or g["metrics"].get("gatekeeper_emergency_brake_dwell_s", {}).get("n", 0) > 0
+        for g in result
+    )
     row_base_keys = [
         (g["pattern"], g["method"], g["speed_mps"], g.get("attitude_mode", "face_travel"))
         for g in result
@@ -482,6 +554,8 @@ def summary_markdown_table(result: Sequence[Dict[str, Any]]) -> str:
         cols += ["DF Mode", "DF Fallback", "DF Force Max (N)"]
     if has_la:
         cols += ["LookAt Err (deg)", "LookAt FOV (%)"]
+    if has_gk:
+        cols += ["Yield (s)", "BackupStop (s)", "GK E-Brake (s)"]
 
     lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
     for g in result:
@@ -515,6 +589,12 @@ def summary_markdown_table(result: Sequence[Dict[str, Any]]) -> str:
                 _fmt_mean(m["look_at_theta_mean_deg"], ".2f"),
                 _fmt_mean(m["look_at_fov_ratio"], ".1f"),
             ]
+        if has_gk:
+            row += [
+                _fmt_mean(m.get("yield_dwell_s"), ".2f"),
+                _fmt_mean(m.get("backup_stop_dwell_s"), ".2f"),
+                _fmt_mean(m.get("gatekeeper_emergency_brake_dwell_s"), ".2f"),
+            ]
         lines.append("| " + " | ".join(row) + " |")
     return "\n".join(lines) + "\n"
 
@@ -542,10 +622,8 @@ def write_aggregate_outputs(
         if out_md
         else os.path.join(os.path.dirname(json_path) or dirs[0], "summary_table.md")
     )
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2)
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(summary_markdown_table(result))
+    atomic_write_json(json_path, result, indent=2)
+    atomic_write_text(md_path, summary_markdown_table(result), encoding="utf-8")
     return result, json_path, md_path
 
 

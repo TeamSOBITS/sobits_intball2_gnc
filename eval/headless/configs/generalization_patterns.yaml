@@ -1,0 +1,239 @@
+# Auto-generated unseen holdout obstacle patterns for generalization evaluation.
+# Generator: eval/headless/tools/gen_holdout_scenarios.py (seed=42, mesh_source=dae)
+# Verified against static JEM ESDF wall clearance, pairwise human separation,
+# endpoint clearance, 3D A* reachability, and dynamic trajectory sweeps.
+patterns:
+  gen_s01_long_1h:
+    start: [11.575, -4.275, 5.425]
+    goal: [11.325, -9.425, 4.425]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float_purple.dae
+      position: [11.637, -6.203, 5.361]
+      rotation_rpy: [0.0, 0.0, 2.989]
+  gen_s02_diag_2h:
+    start: [11.125, -4.625, 4.225]
+    goal: [10.375, -8.675, 5.075]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.952, -6.637, 4.971]
+      rotation_rpy: [0.0, 0.0, 3.5]
+    - slot: human_2
+      type: mesh
+      mesh: float_orange.dae
+      position: [11.102, -7.688, 5.286]
+      rotation_rpy: [0.0, 0.0, 3.07]
+  gen_s03_narrow_2h:
+    start: [10.625, -9.425, 3.975]
+    goal: [11.425, -4.825, 5.525]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float2_green.dae
+      position: [10.993, -7.477, 4.617]
+      rotation_rpy: [0.0, 0.0, 1.462]
+    - slot: human_2
+      type: mesh
+      mesh: float2_purple.dae
+      position: [10.911, -6.127, 4.877]
+      rotation_rpy: [0.0, 0.0, 0.418]
+  gen_s04_slalom_3h:
+    start: [11.125, -2.875, 4.725]
+    goal: [11.725, -9.775, 5.325]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float_blue.dae
+      position: [11.6, -4.925, 5.264]
+      rotation_rpy: [0.0, 0.0, 3.64]
+    - slot: human_2
+      type: mesh
+      mesh: float_orange.dae
+      position: [11.392, -6.932, 4.993]
+      rotation_rpy: [0.0, 0.0, 4.568]
+    - slot: human_3
+      type: mesh
+      mesh: float_orange.dae
+      position: [11.224, -8.405, 4.795]
+      rotation_rpy: [0.0, 0.0, 5.035]
+  gen_s05_diag_3h:
+    start: [10.275, -9.525, 4.725]
+    goal: [11.125, -2.675, 5.275]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float2_orange.dae
+      position: [10.962, -6.808, 4.565]
+      rotation_rpy: [0.0, 0.0, 2.576]
+    - slot: human_2
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.816, -5.31, 4.734]
+      rotation_rpy: [0.0, 0.0, 0.606]
+    - slot: human_3
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.506, -4.382, 5.459]
+      rotation_rpy: [0.0, 0.0, 1.9]
+  gen_s06_reverse_3h:
+    start: [10.275, -9.475, 4.675]
+    goal: [11.325, -3.575, 5.275]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float2_blue.dae
+      position: [10.561, -7.658, 4.949]
+      rotation_rpy: [0.0, 0.0, 3.901]
+    - slot: human_2
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.822, -6.281, 4.783]
+      rotation_rpy: [0.0, 0.0, 4.184]
+    - slot: human_3
+      type: mesh
+      mesh: float_blue.dae
+      position: [10.777, -5.265, 5.235]
+      rotation_rpy: [0.0, 0.0, 0.432]
+  gen_s07_dense_4h:
+    start: [11.075, -2.875, 5.125]
+    goal: [10.325, -8.975, 5.125]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float_orange.dae
+      position: [11.01, -4.673, 4.744]
+      rotation_rpy: [0.0, 0.0, 1.333]
+    - slot: human_2
+      type: mesh
+      mesh: float_orange.dae
+      position: [11.24, -5.37, 5.297]
+      rotation_rpy: [0.0, 0.0, 3.498]
+    - slot: human_3
+      type: mesh
+      mesh: float_orange.dae
+      position: [10.683, -6.767, 5.372]
+      rotation_rpy: [0.0, 0.0, 4.569]
+    - slot: human_4
+      type: mesh
+      mesh: float2_blue.dae
+      position: [10.773, -7.952, 4.523]
+      rotation_rpy: [0.0, 0.0, 3.022]
+  gen_s08_zshift_4h:
+    start: [10.225, -3.725, 4.925]
+    goal: [11.925, -9.575, 5.525]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float_purple.dae
+      position: [11.316, -6.022, 4.992]
+      rotation_rpy: [0.0, 0.0, 3.876]
+    - slot: human_2
+      type: mesh
+      mesh: float_purple.dae
+      position: [11.385, -5.217, 4.741]
+      rotation_rpy: [0.0, 0.0, 2.298]
+    - slot: human_3
+      type: mesh
+      mesh: float_purple.dae
+      position: [10.597, -7.346, 4.787]
+      rotation_rpy: [0.0, 0.0, 4.406]
+    - slot: human_4
+      type: mesh
+      mesh: float_orange.dae
+      position: [11.462, -8.132, 4.785]
+      rotation_rpy: [0.0, 0.0, 4.565]
+  gen_d01_patrol_sine:
+    start: [10.575, -3.025, 4.875]
+    goal: [11.175, -9.275, 4.675]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float2_green.dae
+      position: [10.985, -5.246, 4.72]
+      rotation_rpy: [0.0, 0.0, 2.552]
+    - slot: dyn_human_1
+      type: mesh
+      mesh: float2_green.dae
+      position: [10.8, -7.521, 5.135]
+      rotation_rpy: [0.0, 0.0, 4.895]
+      motion:
+        mode: kinematic
+        trigger: {type: immediate}
+        profile: sine
+        amplitude: [0.299, 0.029, 0.013]
+        period_s: 19.4
+  gen_d02_patrol_loop:
+    start: [11.625, -8.725, 4.925]
+    goal: [10.325, -3.925, 4.375]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float_blue.dae
+      position: [11.28, -7.7, 5.175]
+      rotation_rpy: [0.0, 0.0, 2.327]
+    - slot: dyn_human_1
+      type: mesh
+      mesh: float_blue.dae
+      position: [11.232, -6.726, 5.039]
+      rotation_rpy: [0.0, 0.0, 1.267]
+      motion:
+        mode: kinematic
+        trigger: {type: immediate}
+        profile: waypoints
+        points:
+        - [10.755, -6.518, 4.868]
+        speed_mps: 0.097
+        loop: true
+  gen_d03_cross_trigger:
+    start: [10.975, -2.725, 5.125]
+    goal: [10.675, -7.075, 4.325]
+    obstacles:
+    - slot: human_1
+      type: mesh
+      mesh: float2_purple.dae
+      position: [11.144, -4.364, 4.805]
+      rotation_rpy: [0.0, 0.0, 5.631]
+    - slot: dyn_human_1
+      type: mesh
+      mesh: float_purple.dae
+      position: [10.855, -5.804, 4.783]
+      rotation_rpy: [0.0, 0.0, 2.198]
+      motion:
+        mode: kinematic
+        trigger: {type: distance, within_m: 2.59}
+        profile: waypoints
+        points:
+        - [11.324, -5.836, 4.823]
+        speed_mps: 0.107
+        loop: false
+  gen_d04_cross_diag:
+    start: [11.325, -3.575, 4.725]
+    goal: [10.075, -9.675, 5.075]
+    obstacles:
+    - slot: dyn_human_1
+      type: mesh
+      mesh: float2_blue.dae
+      position: [10.617, -6.682, 4.925]
+      rotation_rpy: [0.0, 0.0, 4.956]
+      motion:
+        mode: kinematic
+        trigger: {type: distance, within_m: 2.71}
+        profile: waypoints
+        points:
+        - [11.068, -6.775, 4.982]
+        speed_mps: 0.154
+        loop: false
+    - slot: dyn_human_2
+      type: mesh
+      mesh: float_purple.dae
+      position: [11.077, -5.057, 5.148]
+      rotation_rpy: [0.0, 0.0, 2.219]
+      motion:
+        mode: kinematic
+        trigger: {type: immediate}
+        profile: sine
+        amplitude: [-0.323, 0.066, -0.175]
+        period_s: 21.9

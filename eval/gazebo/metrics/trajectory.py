@@ -7,7 +7,7 @@ from scipy.spatial.transform import Rotation
 
 DEPART_DISTANCE_M = 0.02
 SPEED_WINDOW_S = 0.5
-DUTY_SATURATION = 0.99
+DUTY_SATURATION = 0.989
 SPEED_LIMIT_TOLERANCE = 1.05
 
 

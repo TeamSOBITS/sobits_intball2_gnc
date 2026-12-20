@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -51,6 +51,13 @@ class MeshPerceptionState:
         perception_mode: str = "camera",
         depth_noise_std_m: float = 0.0,
         seed: int = 0,
+        eager_esdf: bool = False,
+        static_inflation: float | None = None,
+        depth_inflation: float | None = None,
+        wall_gate_config: dict[str, Any] | None = None,
+        depth_ttl_s: float = 0.0,
+        depth_max_range_m: float | None = None,
+        init_unknown: bool = False,
     ) -> None:
         self.ssot = ssot
         self.esdf = esdf
@@ -64,7 +71,11 @@ class MeshPerceptionState:
         self.rate_hz = cam.rate_hz
         self.period_s = 1.0 / max(self.rate_hz, 1e-6)
         self.min_range_m = cam.min_range_m
-        self.max_range_m = cam.max_range_m
+        self.max_range_m = (
+            float(depth_max_range_m) if depth_max_range_m is not None else cam.max_range_m
+        )
+        self.depth_ttl_s = float(depth_ttl_s)
+        self.init_unknown = bool(init_unknown)
         self.width = cam.ds_width
         self.height = cam.ds_height
         self.fx = 0.5 * self.width / float(np.tan(0.5 * cam.horizontal_fov_rad))
@@ -78,7 +89,20 @@ class MeshPerceptionState:
         self.static_points = esdf.surface_points(max_dist_m=0.05, stride=2)
         self.bounds = (esdf.bounds_min.copy(), esdf.bounds_max.copy())
 
-        self.grid = cpp.OccupancyGrid(dm.resolution_m, dm.inflation_m)
+        self.eager_esdf = bool(eager_esdf)
+        self.static_inflation = float(static_inflation) if static_inflation is not None else None
+        self.depth_inflation = float(depth_inflation) if depth_inflation is not None else None
+        self.wall_gate_config = dict(wall_gate_config) if wall_gate_config is not None else None
+
+        if self.static_inflation is None and self.depth_inflation is None:
+            self.grid = cpp.OccupancyGrid(dm.resolution_m, dm.inflation_m)
+        else:
+            self.grid = cpp.OccupancyGrid(
+                dm.resolution_m,
+                dm.inflation_m,
+                static_inflation=self.static_inflation,
+                depth_inflation=self.depth_inflation,
+            )
         if self.static_points.shape[0] > 0:
             self.grid.add_points(self.static_points.reshape(-1).tolist())
         self.grid.enable_depth_layer(
@@ -92,7 +116,32 @@ class MeshPerceptionState:
             self.min_range_m,
             self.max_range_m,
             1,
+            init_unknown=self.init_unknown,
+            depth_ttl_s=self.depth_ttl_s,
+            depth_max_range_m=self.max_range_m,
         )
+        if self.wall_gate_config is not None and bool(self.wall_gate_config.get("enabled", False)):
+            interior_mask = None
+            if hasattr(cpp, "build_interior_mask"):
+                from sobits_intball2_gnc.guidance.search.static_esdf_map import DEFAULT_JEM_INTERIOR_SEED
+                interior_mask = cpp.build_interior_mask(
+                    esdf.grid,
+                    esdf.origin.tolist(),
+                    esdf.res,
+                    list(DEFAULT_JEM_INTERIOR_SEED),
+                )
+            self.grid.set_wall_gate_esdf(
+                esdf.grid,
+                esdf.origin.tolist(),
+                esdf.res,
+                interior_mask,
+            )
+            self.grid.set_wall_gate_config(
+                enabled=True,
+                tol_hard_m=float(self.wall_gate_config.get("tol_hard_m", 0.12)),
+                tol_soft_m=float(self.wall_gate_config.get("tol_soft_m", 0.20)),
+                keep_cell_m=float(self.wall_gate_config.get("keep_cell_m", 0.15)),
+            )
 
         self._renderer = cpp.DepthRenderer()
         if self.static_points.shape[0] > 0:
@@ -163,15 +212,27 @@ class MeshPerceptionState:
                     self.min_range_m,
                     self.max_range_m,
                 )
-        self.grid.integrate_depth(
-            depth,
-            self.fx,
-            self.fy,
-            self.cx,
-            self.cy,
-            r_wc,
-            np.asarray(pos, dtype=np.float64).tolist(),
-        )
+        try:
+            self.grid.integrate_depth(
+                depth,
+                self.fx,
+                self.fy,
+                self.cx,
+                self.cy,
+                r_wc,
+                np.asarray(pos, dtype=np.float64).tolist(),
+                stamp_s=float(t),
+            )
+        except TypeError:
+            self.grid.integrate_depth(
+                depth,
+                self.fx,
+                self.fy,
+                self.cx,
+                self.cy,
+                r_wc,
+                np.asarray(pos, dtype=np.float64).tolist(),
+            )
         occ = np.asarray(self.grid.depth_occupied_cells(), dtype=np.float64)
         return occ.reshape(-1, 3) if occ.size > 0 else np.zeros((0, 3), dtype=np.float64)
 

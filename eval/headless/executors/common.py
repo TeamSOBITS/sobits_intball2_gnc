@@ -6,6 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from eval.headless.core.scenarios import (
+    PatternDefinition,
+    load_pattern_definitions,
+    resolve_pattern_file_path,
+)
+
 
 @dataclass(frozen=True)
 class TrialSpec:
@@ -51,8 +57,19 @@ class TrialSpec:
         return run_dir / self.trial_id
 
 
-def expand_trials(cfg: dict[str, Any]) -> list[TrialSpec]:
-    """Expand a benchmark YAML config dictionary into concrete TrialSpec entries."""
+def expand_trials(
+    cfg: dict[str, Any],
+    *,
+    config_dir: Path | None = None,
+) -> list[TrialSpec]:
+    """Expand a benchmark YAML config dictionary into concrete TrialSpec entries.
+
+    Start/goal precedence:
+        1. Per-pattern ``start`` / ``goal`` defined in the resolved pattern YAML.
+        2. Top-level ``start`` / ``goal`` in the benchmark YAML ``cfg`` (fallback).
+        3. Downstream ``build_scenario()`` defaults (``JAXA_PAPER_START`` / ``GOAL``)
+           when both are omitted.
+    """
     methods = list(cfg.get("methods", []))
     patterns = list(cfg.get("patterns", ["a"]))
     levels = [int(x) for x in cfg.get("levels", [3])]
@@ -60,8 +77,23 @@ def expand_trials(cfg: dict[str, Any]) -> list[TrialSpec]:
     attitude_mode = str(cfg.get("attitude_mode", "face_travel"))
     max_time_s = float(cfg.get("max_time_s", 120.0))
     save_traj = bool(cfg.get("save_trajectory", True))
-    pattern_file = cfg.get("pattern_file")
-    pattern_file_str = str(pattern_file) if pattern_file is not None else None
+
+    raw_pattern_file = cfg.get("pattern_file")
+    if raw_pattern_file is None:
+        raw_pattern_file = cfg.get("patterns_file")
+    resolved_pattern_path = resolve_pattern_file_path(raw_pattern_file, base_dir=config_dir)
+    pattern_file_str = str(resolved_pattern_path) if resolved_pattern_path is not None else None
+
+    pattern_defs: dict[str, PatternDefinition] = {}
+    if raw_pattern_file is not None:
+        # Explicitly specified pattern_file must surface missing/corrupt file errors.
+        pattern_defs = load_pattern_definitions(resolved_pattern_path)
+    else:
+        try:
+            pattern_defs = load_pattern_definitions(None)
+        except Exception:
+            pattern_defs = {}
+
     profile = str(cfg.get("profile", "default"))
     raw_sfc = cfg.get("sfc_backend")
     sfc_backend = str(raw_sfc).strip() if raw_sfc is not None else None
@@ -75,9 +107,9 @@ def expand_trials(cfg: dict[str, Any]) -> list[TrialSpec]:
     max_vel_mps = None if raw_mv is None else float(raw_mv)
 
     raw_start = cfg.get("start")
-    start = tuple(float(v) for v in raw_start) if raw_start is not None else None
+    cfg_start = tuple(float(v) for v in raw_start) if raw_start is not None else None
     raw_goal = cfg.get("goal")
-    goal = tuple(float(v) for v in raw_goal) if raw_goal is not None else None
+    cfg_goal = tuple(float(v) for v in raw_goal) if raw_goal is not None else None
     raw_target = cfg.get("look_at_target")
     look_at_target = (
         tuple(float(v) for v in raw_target) if raw_target is not None else None
@@ -91,6 +123,18 @@ def expand_trials(cfg: dict[str, Any]) -> list[TrialSpec]:
     for method in methods:
         for level in levels:
             for pattern in patterns:
+                pat_key = str(pattern).strip().lower()
+                defn = pattern_defs.get(pat_key)
+                eff_start = (
+                    defn.start
+                    if (defn is not None and defn.start is not None)
+                    else cfg_start
+                )
+                eff_goal = (
+                    defn.goal
+                    if (defn is not None and defn.goal is not None)
+                    else cfg_goal
+                )
                 for seed in seeds:
                     trials.append(
                         TrialSpec(
@@ -99,8 +143,8 @@ def expand_trials(cfg: dict[str, Any]) -> list[TrialSpec]:
                             level=level,
                             seed=seed,
                             attitude_mode=attitude_mode,
-                            start=start,  # type: ignore[arg-type]
-                            goal=goal,  # type: ignore[arg-type]
+                            start=eff_start,  # type: ignore[arg-type]
+                            goal=eff_goal,  # type: ignore[arg-type]
                             look_at_target=look_at_target,  # type: ignore[arg-type]
                             look_at_frame=look_at_frame,
                             max_time_s=max_time_s,

@@ -7,6 +7,11 @@ from typing import Any
 import numpy as np
 
 from sobits_intball2_gnc.guidance.planners.common.local_plan import LocalPlanError
+from sobits_intball2_gnc.guidance.safety import (
+    GatekeeperState,
+    SafetyGatekeeper,
+    SafetyGatekeeperConfig,
+)
 from sobits_intball2_gnc.guidance.planners.scvx.scvx_local_planner import (
     ScvxConfig,
     ScvxLocalPlanner,
@@ -67,7 +72,19 @@ class _LocalPlanReplanAdapter(PlannerAdapter):
     ) -> None:
         super().__init__(ssot, esdf, scenario, profile=profile)
         self.name = name
+        # Explicit legacy vs v2 runtime parity:
+        #   - "runtime_faithful": matches ROS 2 v2 (replan_period_s=1.0, route_mode="shortcut_arch", use_v_ref=True)
+        #   - "default": legacy headless preset (replan_period_s=0.5, route_mode="astar", use_v_ref=False)
         faithful = profile == "runtime_faithful"
+        if not faithful and not getattr(_LocalPlanReplanAdapter, "_warned_legacy_profile", False):
+            import logging
+
+            _LocalPlanReplanAdapter._warned_legacy_profile = True
+            logging.getLogger(__name__).warning(
+                "eval.headless adapter using legacy profile=%r (replan_period_s=0.5, route_mode='astar', "
+                "use_v_ref=False); pass profile='runtime_faithful' for ROS 2 v2 parity.",
+                profile,
+            )
         self.replan_period_s = float(
             replan_period_s if replan_period_s is not None else (1.0 if faithful else 0.5)
         )
@@ -106,6 +123,11 @@ class _LocalPlanReplanAdapter(PlannerAdapter):
         self._last_replan_t = -1e9
         self._pending = None
         self._hover_pos = None
+
+    def _replan_velocity(self, t_now: float, t_active: float, fallback_vel: np.ndarray) -> np.ndarray:
+        if self.use_v_ref:
+            return self._active_reference_velocity(t_active, fallback_vel)
+        return np.asarray(fallback_vel, dtype=np.float64)
 
     def _active_reference_velocity(self, t_active: float, fallback_vel: np.ndarray) -> np.ndarray:
         """Sample reference velocity ``v_ref`` from active trajectory (ROS 2 faithful mode)."""
@@ -184,11 +206,7 @@ class _LocalPlanReplanAdapter(PlannerAdapter):
         can_dispatch = (self._pending is None) if self.enable_compute_latency else True
         if can_dispatch and need_replan:
             t_active = max(0.0, float(t_now - self._plan_start_t))
-            plan_vel = (
-                self._active_reference_velocity(t_active, vel)
-                if self.use_v_ref
-                else vel
-            )
+            plan_vel = self._replan_velocity(t_now, t_active, vel)
             candidate_plan = None
             candidate_failed_exc = False
             t0 = time.perf_counter()
@@ -289,6 +307,32 @@ class _LocalPlanReplanAdapter(PlannerAdapter):
             v_des = np.asarray(sample[1], dtype=np.float64)
             a_des = np.asarray(sample[2], dtype=np.float64)
 
+        plan_info: dict[str, Any] = {}
+        active = self._active_plan
+        if active is not None:
+            active_info = getattr(active, "info", None)
+            if not isinstance(active_info, dict):
+                active_info = {}
+            n_rel = active_info.get("n_relaxed", getattr(active, "n_relaxed", None))
+            if n_rel is not None:
+                plan_info["n_relaxed"] = int(n_rel)
+            n_rel_layer = active_info.get(
+                "n_relaxed_by_layer", getattr(active, "n_relaxed_by_layer", None)
+            )
+            if isinstance(n_rel_layer, dict):
+                plan_info["n_relaxed_by_layer"] = {
+                    str(k): int(v) for k, v in n_rel_layer.items()
+                }
+            mode_str = str(
+                active_info.get("mode", getattr(active, "mode", "")) or ""
+            ).strip().lower()
+            is_brake = bool(
+                active_info.get("emergency_brake", getattr(active, "emergency_brake", False))
+                or active_info.get("is_hold", getattr(active, "is_hold", False))
+                or mode_str in ("hold", "emergency_brake")
+                or bool(getattr(active, "replan_failure", False))
+            )
+            plan_info["emergency_brake"] = is_brake
         return PlannerCommand(
             pos_des=p_des,
             vel_des=v_des,
@@ -299,11 +343,18 @@ class _LocalPlanReplanAdapter(PlannerAdapter):
             solve_time_ms=solve_ms,
             adopted_solve_time_ms=adopted_solve_ms,
             plan_lag_ms=plan_lag_ms,
+            info=plan_info,
         )
 
 
 @register_adapter("replan_gcopter")
 class ReplanGcopterAdapter(_LocalPlanReplanAdapter):
+    control_envelope_projection: bool = False
+    control_envelope_rho: float = 0.98
+    control_envelope_torque_rho: float = 0.0
+    control_envelope_allocator_aware: bool = False
+    smooth_low_speed_heading: bool = False
+
     def __init__(
         self,
         ssot: GncDefaults,
@@ -334,6 +385,357 @@ class ReplanGcopterAdapter(_LocalPlanReplanAdapter):
             depth_inflation=self.ssot.depth_map.inflation_m,
             config=cfg,
         )
+
+
+@register_adapter("replan_space_gcopter")
+class ReplanXAdapter(ReplanGcopterAdapter):
+    """v2.0 Phase 1+2+3 preset backed by GcopterLocalPlanner with full v2.0 wiring.
+
+    Note (eval/headless scope):
+        ``eval/headless`` samples trajectories directly via ``_LocalPlanReplanAdapter``
+        and does NOT use ``ReplanTrajectoryTracker``. The ``fov_alignment_*`` and
+        ``braking_*`` attributes below are retained solely for ROS 2 preset parity
+        checks and are NOT enforced during headless evaluation.
+    """
+
+    control_envelope_projection: bool = True
+    control_envelope_rho: float = 0.98
+    control_envelope_torque_rho: float = 0.72
+    control_envelope_allocator_aware: bool = True
+    optimal_thrust_allocation: bool = False
+    so3_attitude_enabled: bool = False
+    so3_max_torque: float = 0.0
+    delay_compensation_s: float = 0.0
+    smooth_low_speed_heading: bool = True
+    # Preset parity metadata only: eval/headless does not run ReplanTrajectoryTracker,
+    # so fov_alignment_* and braking_* are not enforced in headless runs.
+    fov_alignment_enabled: bool = True
+    fov_alignment_max_angle_deg: float = 35.0
+    fov_alignment_min_speed_mps: float = 0.02
+    fov_alignment_retreat_max_speed_mps: float = 0.05
+    braking_cap_enabled: bool = True
+    braking_tau_gk_s: float = 0.50
+    braking_c_poly: float = 1.875
+    braking_margin_m: float = 0.120
+    braking_rho_stop: float = 0.88
+    eager_esdf: bool = True
+    static_inflation: float = 0.15
+    depth_inflation: float = 0.22
+    depth_ttl_s: float = 4.5
+    depth_max_range_m: float = 2.5
+    depth_init_unknown: bool = True
+    wall_gate_config: dict[str, Any] = {
+        "enabled": True,
+        "tol_hard_m": 0.12,
+        "tol_soft_m": 0.20,
+        "keep_cell_m": 0.15,
+    }
+
+    def __init__(
+        self,
+        ssot: GncDefaults,
+        esdf: JemEsdf,
+        scenario: Scenario,
+        *,
+        sfc_backend: str | None = None,
+        sfc_fallback_to_box: bool = True,
+        human_hard_floor_m: float = 0.22,
+        clearance_aware_astar: bool = True,
+        clearance_preserving_shortcut: bool = True,
+        truncate_fix_stub: bool = True,
+        low_speed_stretch_guard: bool = True,
+        smooth_low_speed_heading: bool = True,
+        fov_alignment_enabled: bool = True,
+        fov_alignment_max_angle_deg: float = 35.0,
+        fov_alignment_min_speed_mps: float = 0.02,
+        fov_alignment_retreat_max_speed_mps: float = 0.05,
+        braking_cap_enabled: bool = True,
+        braking_tau_gk_s: float = 0.50,
+        braking_c_poly: float = 1.875,
+        braking_margin_m: float = 0.120,
+        braking_rho_stop: float = 0.88,
+        safety_gatekeeper_enabled: bool = True,
+        safety_monitor_rate_hz: float = 10.0,
+        safety_lookahead_s: float = 2.0,
+        safety_safe_hold_resume_m: float = 0.38,
+        safety_static_hard_floor_m: float = 0.09,
+        safety_backup_stop_resume_s: float = 0.5,
+        safety_backup_require_known_free: bool = False,
+        depth_ttl_s: float = 4.5,
+        depth_max_range_m: float = 2.5,
+        depth_init_unknown: bool = True,
+        rho_stop: float = 0.88,
+        strict_hold_clearance: bool = True,
+        eager_esdf: bool = True,
+        static_inflation: float = 0.15,
+        depth_inflation: float = 0.22,
+        wall_gate_config: dict[str, Any] | None = None,
+        so3_attitude_enabled: bool | None = None,
+        so3_max_torque: float | None = None,
+        delay_compensation_s: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.sfc_fallback_to_box = bool(sfc_fallback_to_box)
+        self.human_hard_floor_m = float(human_hard_floor_m)
+        self.clearance_aware_astar = bool(clearance_aware_astar)
+        self.clearance_preserving_shortcut = bool(clearance_preserving_shortcut)
+        self.truncate_fix_stub = bool(truncate_fix_stub)
+        self.low_speed_stretch_guard = bool(low_speed_stretch_guard)
+        self.smooth_low_speed_heading = bool(smooth_low_speed_heading)
+        self.fov_alignment_enabled = bool(fov_alignment_enabled)
+        self.fov_alignment_max_angle_deg = float(fov_alignment_max_angle_deg)
+        self.fov_alignment_min_speed_mps = float(fov_alignment_min_speed_mps)
+        self.fov_alignment_retreat_max_speed_mps = float(fov_alignment_retreat_max_speed_mps)
+        self.braking_cap_enabled = bool(braking_cap_enabled)
+        self.braking_tau_gk_s = float(braking_tau_gk_s)
+        self.braking_c_poly = float(braking_c_poly)
+        self.braking_margin_m = float(braking_margin_m)
+        self.braking_rho_stop = float(braking_rho_stop)
+        self.safety_gatekeeper_enabled = bool(safety_gatekeeper_enabled)
+        self.safety_monitor_rate_hz = float(safety_monitor_rate_hz)
+        self.safety_lookahead_s = float(safety_lookahead_s)
+        self.safety_safe_hold_resume_m = float(safety_safe_hold_resume_m)
+        self.safety_static_hard_floor_m = float(safety_static_hard_floor_m)
+        self.safety_backup_stop_resume_s = float(safety_backup_stop_resume_s)
+        self.safety_backup_require_known_free = bool(safety_backup_require_known_free)
+        self.depth_ttl_s = float(depth_ttl_s)
+        self.depth_max_range_m = float(depth_max_range_m)
+        self.depth_init_unknown = bool(depth_init_unknown)
+        self.rho_stop = float(rho_stop)
+        self.strict_hold_clearance = bool(strict_hold_clearance)
+        self.eager_esdf = bool(eager_esdf)
+        self.static_inflation = float(static_inflation)
+        self.depth_inflation = float(depth_inflation)
+        self.wall_gate_config = (
+            dict(wall_gate_config)
+            if wall_gate_config is not None
+            else dict(self.__class__.wall_gate_config)
+        )
+        self.so3_attitude_enabled = (
+            bool(self.__class__.so3_attitude_enabled)
+            if so3_attitude_enabled is None
+            else bool(so3_attitude_enabled)
+        )
+        self.so3_max_torque = (
+            float(self.__class__.so3_max_torque) if so3_max_torque is None else float(so3_max_torque)
+        )
+        self.delay_compensation_s = (
+            float(self.__class__.delay_compensation_s)
+            if delay_compensation_s is None
+            else float(delay_compensation_s)
+        )
+        self._gatekeeper: SafetyGatekeeper | None = None
+        self._cpp_esdf_view: Any = None
+        self._last_gk_t: float | None = None
+        effective_sfc = "box" if sfc_backend is None else sfc_backend
+        super().__init__(ssot, esdf, scenario, sfc_backend=effective_sfc, **kwargs)
+        self.name = "replan_space_gcopter"
+
+    def initialize(self, snapshot: OccupancySnapshot) -> None:
+        super().initialize(snapshot)
+        self._last_gk_t = None
+        self._cpp_esdf_view = None
+        if self.esdf is not None:
+            try:
+                import sobits_intball2_gnc_cpp as _cpp
+
+                esdf_cls = getattr(_cpp, "EsdfView", None)
+                if callable(esdf_cls):
+                    self._cpp_esdf_view = esdf_cls(
+                        self.esdf.grid,
+                        self.esdf.origin.tolist(),
+                        float(self.esdf.res),
+                    )
+            except Exception:
+                self._cpp_esdf_view = None
+        if self.safety_gatekeeper_enabled:
+            gk_cfg = SafetyGatekeeperConfig(
+                enabled=True,
+                monitor_rate_hz=self.safety_monitor_rate_hz,
+                lookahead_s=self.safety_lookahead_s,
+                human_hard_floor_m=self.human_hard_floor_m if self.human_hard_floor_m > 0.0 else 0.22,
+                safe_hold_resume_m=self.safety_safe_hold_resume_m,
+                static_hard_floor_m=self.safety_static_hard_floor_m,
+                backup_stop_resume_s=self.safety_backup_stop_resume_s,
+                backup_require_known_free=self.safety_backup_require_known_free,
+                rho_stop=self.rho_stop,
+                voxel_half_res_m=0.5 * float(getattr(snapshot.grid, "resolution", 0.0)),
+            )
+            self._gatekeeper = SafetyGatekeeper(
+                gk_cfg,
+                mass=self.ssot.mass_kg,
+                wrench_envelope=(self.ssot.wrench_H_safe, self.ssot.wrench_g_safe),
+                physical_wrench_envelope=(self.ssot.wrench_H, self.ssot.wrench_g),
+            )
+        else:
+            self._gatekeeper = None
+
+    def _make_planner(self, snapshot: OccupancySnapshot) -> GcopterLocalPlanner:
+        cfg_kwargs: dict[str, Any] = {
+            "a_max_axis": self.ssot.a_max_axis,
+            "use_physical_stop_envelope": True,
+            "rho_stop": self.rho_stop,
+            "strict_hold_clearance": self.strict_hold_clearance,
+            "sfc_fallback_to_box": self.sfc_fallback_to_box,
+            "human_hard_floor_m": self.human_hard_floor_m,
+            "clearance_aware_astar": self.clearance_aware_astar,
+            "clearance_preserving_shortcut": self.clearance_preserving_shortcut,
+            "truncate_fix_stub": self.truncate_fix_stub,
+            "low_speed_stretch_guard": self.low_speed_stretch_guard,
+        }
+        if self.sfc_backend is not None:
+            cfg_kwargs["sfc_backend"] = self.sfc_backend
+        cfg = GcopterConfig(**cfg_kwargs)
+        return GcopterLocalPlanner(
+            route=self.global_route,
+            grid=snapshot.grid,
+            bounds=snapshot.bounds,
+            wrench_envelope=(self.ssot.wrench_H_safe, self.ssot.wrench_g_safe),
+            mass=self.ssot.mass_kg,
+            inertia=self.ssot.inertia_scalar,
+            v_max=self.ssot.max_vel_mps,
+            depth_inflation=self.depth_inflation,
+            config=cfg,
+            physical_wrench_envelope=(self.ssot.wrench_H, self.ssot.wrench_g),
+            static_esdf=self.esdf,
+        )
+
+    def _sample_active_aux(self, t_now: float) -> tuple[np.ndarray, np.ndarray] | None:
+        if self._gatekeeper is None or not self._gatekeeper.config.enabled:
+            return None
+        st = self._gatekeeper.state
+        if st == GatekeeperState.EMERGENCY_BRAKE:
+            return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+        if st == GatekeeperState.BACKUP_STOP and self._gatekeeper.active_aux_trajectory is not None:
+            aux_traj = self._gatekeeper.active_aux_trajectory
+            aux_tau = max(0.0, float(t_now) - self._gatekeeper.aux_start_t)
+            if aux_tau >= aux_traj.duration:
+                return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+            _, v_aux, a_aux = aux_traj.sample(aux_tau)
+            return np.asarray(v_aux, dtype=np.float64), np.asarray(a_aux, dtype=np.float64)
+        return None
+
+    def _replan_velocity(self, t_now: float, t_active: float, fallback_vel: np.ndarray) -> np.ndarray:
+        aux = self._sample_active_aux(t_now)
+        if aux is not None:
+            return aux[0]
+        return super()._replan_velocity(t_now, t_active, fallback_vel)
+
+    def step(
+        self,
+        t: float,
+        pos: np.ndarray,
+        vel: np.ndarray,
+        quat: np.ndarray,
+        snapshot: OccupancySnapshot,
+    ) -> PlannerCommand:
+        t_now = float(t)
+        dt_step = 0.0 if self._last_gk_t is None else max(0.0, t_now - self._last_gk_t)
+        self._last_gk_t = t_now
+        if (
+            self._gatekeeper is not None
+            and self._gatekeeper.config.enabled
+            and self._gatekeeper.state != GatekeeperState.NOMINAL
+        ):
+            self._plan_start_t += dt_step
+
+        aux_before = self._sample_active_aux(t_now)
+        cmd = super().step(t, pos, vel, quat, snapshot)
+        if self._gatekeeper is None or not self._gatekeeper.config.enabled:
+            return cmd
+
+        if aux_before is not None:
+            v_eval, a_eval = aux_before
+        else:
+            v_eval = np.asarray(vel, dtype=np.float64)
+            a_eval = np.asarray(cmd.acc_des, dtype=np.float64)
+
+        active_traj = None if self._active_plan is None else self._active_plan.trajectory
+        t_active = max(0.0, t_now - self._plan_start_t)
+        gk_dec = self._gatekeeper.evaluate(
+            t=t_now,
+            pos=np.asarray(pos, dtype=np.float64),
+            vel=v_eval,
+            acc=a_eval,
+            active_trajectory=active_traj,
+            t_active=t_active,
+            depth_points=snapshot.depth_points,
+            static_points=snapshot.static_points,
+            static_esdf=self.esdf,
+            replan_failed=bool(cmd.replan_failed and active_traj is None),
+            quat_xyzw=np.asarray(quat, dtype=np.float64),
+            grid=snapshot.grid,
+            esdf_storage=self._cpp_esdf_view,
+        )
+        if gk_dec.transitioned and gk_dec.state == GatekeeperState.NOMINAL:
+            self._last_replan_t = -1e9
+
+        info = dict(cmd.info or {})
+        info["gatekeeper_state"] = gk_dec.state.value
+        info["yield_active"] = False
+        info["backup_stop_active"] = gk_dec.state == GatekeeperState.BACKUP_STOP
+        info["gatekeeper_emergency_brake_active"] = gk_dec.state == GatekeeperState.EMERGENCY_BRAKE
+        if gk_dec.state == GatekeeperState.EMERGENCY_BRAKE:
+            info["emergency_brake"] = False
+            return PlannerCommand(
+                pos_des=np.asarray(pos, dtype=np.float64).copy(),
+                vel_des=np.zeros(3, dtype=np.float64),
+                acc_des=np.zeros(3, dtype=np.float64),
+                plan_waypoints=cmd.plan_waypoints,
+                replanned=cmd.replanned,
+                replan_failed=cmd.replan_failed,
+                solve_time_ms=cmd.solve_time_ms,
+                adopted_solve_time_ms=cmd.adopted_solve_time_ms,
+                plan_lag_ms=cmd.plan_lag_ms,
+                info=info,
+            )
+        if (
+            gk_dec.state == GatekeeperState.BACKUP_STOP
+            and gk_dec.trajectory is not None
+        ):
+            info["emergency_brake"] = False
+            aux_tau = max(0.0, t_now - gk_dec.traj_start_t)
+            p_aux, v_aux, a_aux = gk_dec.trajectory.sample(aux_tau)
+            if aux_tau >= gk_dec.trajectory.duration:
+                v_aux = np.zeros(3, dtype=np.float64)
+                a_aux = np.zeros(3, dtype=np.float64)
+            return PlannerCommand(
+                pos_des=np.asarray(p_aux, dtype=np.float64),
+                vel_des=np.asarray(v_aux, dtype=np.float64),
+                acc_des=np.asarray(a_aux, dtype=np.float64),
+                plan_waypoints=cmd.plan_waypoints,
+                replanned=cmd.replanned,
+                replan_failed=cmd.replan_failed,
+                solve_time_ms=cmd.solve_time_ms,
+                adopted_solve_time_ms=cmd.adopted_solve_time_ms,
+                plan_lag_ms=cmd.plan_lag_ms,
+                info=info,
+            )
+        cmd.info = info
+        return cmd
+
+
+@register_adapter("replan_space_gcopter_wls")
+class ReplanXWlsAdapter(ReplanXAdapter):
+    """A/B variant of replan_space_gcopter using OptimalThrustAllocator (WLS-QP) on the physical 24-facet envelope."""
+
+    control_envelope_allocator_aware: bool = False
+    optimal_thrust_allocation: bool = True
+
+    def __init__(self, ssot: GncDefaults, esdf: JemEsdf, scenario: Scenario, **kwargs: Any) -> None:
+        super().__init__(ssot, esdf, scenario, **kwargs)
+        self.name = "replan_space_gcopter_wls"
+
+
+@register_adapter("replan_space_gcopter_wls_so3")
+class ReplanXWlsSo3Adapter(ReplanXWlsAdapter):
+    """Ablation variant of replan_space_gcopter_wls with geometric SO(3) attitude controller enabled."""
+
+    so3_attitude_enabled: bool = True
+
+    def __init__(self, ssot: GncDefaults, esdf: JemEsdf, scenario: Scenario, **kwargs: Any) -> None:
+        super().__init__(ssot, esdf, scenario, **kwargs)
+        self.name = "replan_space_gcopter_wls_so3"
 
 
 @register_adapter("replan_gusto")
@@ -373,6 +775,322 @@ class ReplanScvxAdapter(_LocalPlanReplanAdapter):
             v_max=self.ssot.max_vel_mps,
             depth_inflation=self.ssot.depth_map.inflation_m,
             config=cfg,
+        )
+
+
+class _CommonPlatformWlsReplanAdapter(_LocalPlanReplanAdapter):
+    """Shared v2.0 common platform (wall-gate, ESDF, clearance guide, SafetyGatekeeper, WLS-QP) for replan adapters."""
+
+    control_envelope_projection: bool = True
+    control_envelope_rho: float = 0.98
+    control_envelope_torque_rho: float = 0.72
+    control_envelope_allocator_aware: bool = False
+    optimal_thrust_allocation: bool = True
+    smooth_low_speed_heading: bool = True
+    # Preset parity metadata only: eval/headless does not run ReplanTrajectoryTracker,
+    # so fov_alignment_* and braking_* are not enforced in headless runs.
+    fov_alignment_enabled: bool = True
+    fov_alignment_max_angle_deg: float = 35.0
+    fov_alignment_min_speed_mps: float = 0.02
+    fov_alignment_retreat_max_speed_mps: float = 0.05
+    braking_cap_enabled: bool = True
+    braking_tau_gk_s: float = 0.50
+    braking_c_poly: float = 1.875
+    braking_margin_m: float = 0.120
+    braking_rho_stop: float = 0.88
+    eager_esdf: bool = True
+    static_inflation: float = 0.15
+    depth_inflation: float = 0.22
+    depth_ttl_s: float = 4.5
+    depth_max_range_m: float = 2.5
+    depth_init_unknown: bool = True
+    wall_gate_config: dict[str, Any] = {
+        "enabled": True,
+        "tol_hard_m": 0.12,
+        "tol_soft_m": 0.20,
+        "keep_cell_m": 0.15,
+    }
+
+    def __init__(
+        self,
+        name: str,
+        ssot: GncDefaults,
+        esdf: JemEsdf,
+        scenario: Scenario,
+        *,
+        human_hard_floor_m: float = 0.22,
+        clearance_aware_astar: bool = True,
+        clearance_preserving_shortcut: bool = True,
+        smooth_low_speed_heading: bool = True,
+        fov_alignment_enabled: bool = True,
+        fov_alignment_max_angle_deg: float = 35.0,
+        fov_alignment_min_speed_mps: float = 0.02,
+        fov_alignment_retreat_max_speed_mps: float = 0.05,
+        braking_cap_enabled: bool = True,
+        braking_tau_gk_s: float = 0.50,
+        braking_c_poly: float = 1.875,
+        braking_margin_m: float = 0.120,
+        braking_rho_stop: float = 0.88,
+        safety_gatekeeper_enabled: bool = True,
+        safety_monitor_rate_hz: float = 10.0,
+        safety_lookahead_s: float = 2.0,
+        safety_safe_hold_resume_m: float = 0.38,
+        safety_static_hard_floor_m: float = 0.09,
+        safety_backup_stop_resume_s: float = 0.5,
+        safety_backup_require_known_free: bool = False,
+        rho_stop: float = 0.88,
+        eager_esdf: bool = True,
+        static_inflation: float = 0.15,
+        depth_inflation: float = 0.22,
+        depth_ttl_s: float = 4.5,
+        depth_max_range_m: float = 2.5,
+        depth_init_unknown: bool = True,
+        wall_gate_config: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.human_hard_floor_m = float(human_hard_floor_m)
+        self.clearance_aware_astar = bool(clearance_aware_astar)
+        self.clearance_preserving_shortcut = bool(clearance_preserving_shortcut)
+        self.smooth_low_speed_heading = bool(smooth_low_speed_heading)
+        self.fov_alignment_enabled = bool(fov_alignment_enabled)
+        self.fov_alignment_max_angle_deg = float(fov_alignment_max_angle_deg)
+        self.fov_alignment_min_speed_mps = float(fov_alignment_min_speed_mps)
+        self.fov_alignment_retreat_max_speed_mps = float(fov_alignment_retreat_max_speed_mps)
+        self.braking_cap_enabled = bool(braking_cap_enabled)
+        self.braking_tau_gk_s = float(braking_tau_gk_s)
+        self.braking_c_poly = float(braking_c_poly)
+        self.braking_margin_m = float(braking_margin_m)
+        self.braking_rho_stop = float(braking_rho_stop)
+        self.safety_gatekeeper_enabled = bool(safety_gatekeeper_enabled)
+        self.safety_monitor_rate_hz = float(safety_monitor_rate_hz)
+        self.safety_lookahead_s = float(safety_lookahead_s)
+        self.safety_safe_hold_resume_m = float(safety_safe_hold_resume_m)
+        self.safety_static_hard_floor_m = float(safety_static_hard_floor_m)
+        self.safety_backup_stop_resume_s = float(safety_backup_stop_resume_s)
+        self.safety_backup_require_known_free = bool(safety_backup_require_known_free)
+        self.rho_stop = float(rho_stop)
+        self.eager_esdf = bool(eager_esdf)
+        self.static_inflation = float(static_inflation)
+        self.depth_inflation = float(depth_inflation)
+        self.depth_ttl_s = float(depth_ttl_s)
+        self.depth_max_range_m = float(depth_max_range_m)
+        self.depth_init_unknown = bool(depth_init_unknown)
+        self.wall_gate_config = (
+            dict(wall_gate_config)
+            if wall_gate_config is not None
+            else dict(self.__class__.wall_gate_config)
+        )
+        self._gatekeeper: SafetyGatekeeper | None = None
+        self._cpp_esdf_view: Any = None
+        self._last_gk_t: float | None = None
+        super().__init__(name, ssot, esdf, scenario, **kwargs)
+
+    def initialize(self, snapshot: OccupancySnapshot) -> None:
+        super().initialize(snapshot)
+        self._last_gk_t = None
+        self._cpp_esdf_view = None
+        if self.esdf is not None:
+            try:
+                import sobits_intball2_gnc_cpp as _cpp
+
+                esdf_cls = getattr(_cpp, "EsdfView", None)
+                if callable(esdf_cls):
+                    self._cpp_esdf_view = esdf_cls(
+                        self.esdf.grid,
+                        self.esdf.origin.tolist(),
+                        float(self.esdf.res),
+                    )
+            except Exception:
+                self._cpp_esdf_view = None
+        if self.safety_gatekeeper_enabled:
+            gk_cfg = SafetyGatekeeperConfig(
+                enabled=True,
+                monitor_rate_hz=self.safety_monitor_rate_hz,
+                lookahead_s=self.safety_lookahead_s,
+                human_hard_floor_m=self.human_hard_floor_m if self.human_hard_floor_m > 0.0 else 0.22,
+                safe_hold_resume_m=self.safety_safe_hold_resume_m,
+                static_hard_floor_m=self.safety_static_hard_floor_m,
+                backup_stop_resume_s=self.safety_backup_stop_resume_s,
+                backup_require_known_free=self.safety_backup_require_known_free,
+                rho_stop=self.rho_stop,
+                voxel_half_res_m=0.5 * float(getattr(snapshot.grid, "resolution", 0.0)),
+            )
+            self._gatekeeper = SafetyGatekeeper(
+                gk_cfg,
+                mass=self.ssot.mass_kg,
+                wrench_envelope=(self.ssot.wrench_H_safe, self.ssot.wrench_g_safe),
+                physical_wrench_envelope=(self.ssot.wrench_H, self.ssot.wrench_g),
+            )
+        else:
+            self._gatekeeper = None
+
+    def _sample_active_aux(self, t_now: float) -> tuple[np.ndarray, np.ndarray] | None:
+        if self._gatekeeper is None or not self._gatekeeper.config.enabled:
+            return None
+        st = self._gatekeeper.state
+        if st == GatekeeperState.EMERGENCY_BRAKE:
+            return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+        if st == GatekeeperState.BACKUP_STOP and self._gatekeeper.active_aux_trajectory is not None:
+            aux_traj = self._gatekeeper.active_aux_trajectory
+            aux_tau = max(0.0, float(t_now) - self._gatekeeper.aux_start_t)
+            if aux_tau >= aux_traj.duration:
+                return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+            _, v_aux, a_aux = aux_traj.sample(aux_tau)
+            return np.asarray(v_aux, dtype=np.float64), np.asarray(a_aux, dtype=np.float64)
+        return None
+
+    def _replan_velocity(self, t_now: float, t_active: float, fallback_vel: np.ndarray) -> np.ndarray:
+        aux = self._sample_active_aux(t_now)
+        if aux is not None:
+            return aux[0]
+        return super()._replan_velocity(t_now, t_active, fallback_vel)
+
+    def step(
+        self,
+        t: float,
+        pos: np.ndarray,
+        vel: np.ndarray,
+        quat: np.ndarray,
+        snapshot: OccupancySnapshot,
+    ) -> PlannerCommand:
+        t_now = float(t)
+        dt_step = 0.0 if self._last_gk_t is None else max(0.0, t_now - self._last_gk_t)
+        self._last_gk_t = t_now
+        if (
+            self._gatekeeper is not None
+            and self._gatekeeper.config.enabled
+            and self._gatekeeper.state != GatekeeperState.NOMINAL
+        ):
+            self._plan_start_t += dt_step
+
+        aux_before = self._sample_active_aux(t_now)
+        cmd = super().step(t, pos, vel, quat, snapshot)
+        if self._gatekeeper is None or not self._gatekeeper.config.enabled:
+            return cmd
+
+        if aux_before is not None:
+            v_eval, a_eval = aux_before
+        else:
+            v_eval = np.asarray(vel, dtype=np.float64)
+            a_eval = np.asarray(cmd.acc_des, dtype=np.float64)
+
+        active_traj = None if self._active_plan is None else self._active_plan.trajectory
+        t_active = max(0.0, t_now - self._plan_start_t)
+        gk_dec = self._gatekeeper.evaluate(
+            t=t_now,
+            pos=np.asarray(pos, dtype=np.float64),
+            vel=v_eval,
+            acc=a_eval,
+            active_trajectory=active_traj,
+            t_active=t_active,
+            depth_points=snapshot.depth_points,
+            static_points=snapshot.static_points,
+            static_esdf=self.esdf,
+            replan_failed=bool(cmd.replan_failed and active_traj is None),
+            quat_xyzw=np.asarray(quat, dtype=np.float64),
+            grid=snapshot.grid,
+            esdf_storage=self._cpp_esdf_view,
+        )
+        if gk_dec.transitioned and gk_dec.state == GatekeeperState.NOMINAL:
+            self._last_replan_t = -1e9
+
+        info = dict(cmd.info or {})
+        info["gatekeeper_state"] = gk_dec.state.value
+        info["yield_active"] = False
+        info["backup_stop_active"] = gk_dec.state == GatekeeperState.BACKUP_STOP
+        info["gatekeeper_emergency_brake_active"] = gk_dec.state == GatekeeperState.EMERGENCY_BRAKE
+        if gk_dec.state == GatekeeperState.EMERGENCY_BRAKE:
+            info["emergency_brake"] = False
+            return PlannerCommand(
+                pos_des=np.asarray(pos, dtype=np.float64).copy(),
+                vel_des=np.zeros(3, dtype=np.float64),
+                acc_des=np.zeros(3, dtype=np.float64),
+                plan_waypoints=cmd.plan_waypoints,
+                replanned=cmd.replanned,
+                replan_failed=cmd.replan_failed,
+                solve_time_ms=cmd.solve_time_ms,
+                adopted_solve_time_ms=cmd.adopted_solve_time_ms,
+                plan_lag_ms=cmd.plan_lag_ms,
+                info=info,
+            )
+        if (
+            gk_dec.state == GatekeeperState.BACKUP_STOP
+            and gk_dec.trajectory is not None
+        ):
+            info["emergency_brake"] = False
+            aux_tau = max(0.0, t_now - gk_dec.traj_start_t)
+            p_aux, v_aux, a_aux = gk_dec.trajectory.sample(aux_tau)
+            if aux_tau >= gk_dec.trajectory.duration:
+                v_aux = np.zeros(3, dtype=np.float64)
+                a_aux = np.zeros(3, dtype=np.float64)
+            return PlannerCommand(
+                pos_des=np.asarray(p_aux, dtype=np.float64),
+                vel_des=np.asarray(v_aux, dtype=np.float64),
+                acc_des=np.asarray(a_aux, dtype=np.float64),
+                plan_waypoints=cmd.plan_waypoints,
+                replanned=cmd.replanned,
+                replan_failed=cmd.replan_failed,
+                solve_time_ms=cmd.solve_time_ms,
+                adopted_solve_time_ms=cmd.adopted_solve_time_ms,
+                plan_lag_ms=cmd.plan_lag_ms,
+                info=info,
+            )
+        cmd.info = info
+        return cmd
+
+
+@register_adapter("replan_gusto_x_wls")
+class ReplanGustoXWlsAdapter(_CommonPlatformWlsReplanAdapter):
+    """GuSTO SCP on the shared v2.0 common platform + SafetyGatekeeper + WLS-QP thrust allocator."""
+
+    def __init__(self, ssot: GncDefaults, esdf: JemEsdf, scenario: Scenario, **kwargs: Any) -> None:
+        super().__init__("replan_gusto_x_wls", ssot, esdf, scenario, **kwargs)
+
+    def _make_planner(self, snapshot: OccupancySnapshot) -> GustoLocalPlanner:
+        cfg = GustoConfig(
+            a_max_axis=self.ssot.a_max_axis,
+            wall_inflation_m=self.static_inflation,
+            clearance_aware_astar=self.clearance_aware_astar,
+            clearance_preserving_shortcut=self.clearance_preserving_shortcut,
+        )
+        return GustoLocalPlanner(
+            route=self.global_route,
+            grid=snapshot.grid,
+            bounds=snapshot.bounds,
+            wrench_envelope=(self.ssot.wrench_H_safe, self.ssot.wrench_g_safe),
+            mass=self.ssot.mass_kg,
+            inertia=self.ssot.inertia_scalar,
+            v_max=self.ssot.max_vel_mps,
+            depth_inflation=self.depth_inflation,
+            config=cfg,
+            static_esdf=self.esdf,
+        )
+
+
+@register_adapter("replan_scvx_x_wls")
+class ReplanScvxXWlsAdapter(_CommonPlatformWlsReplanAdapter):
+    """FOH-SCvx on the shared v2.0 common platform + SafetyGatekeeper + WLS-QP thrust allocator."""
+
+    def __init__(self, ssot: GncDefaults, esdf: JemEsdf, scenario: Scenario, **kwargs: Any) -> None:
+        super().__init__("replan_scvx_x_wls", ssot, esdf, scenario, **kwargs)
+
+    def _make_planner(self, snapshot: OccupancySnapshot) -> ScvxLocalPlanner:
+        cfg = ScvxConfig(
+            wall_inflation_m=self.static_inflation,
+            clearance_aware_astar=self.clearance_aware_astar,
+            clearance_preserving_shortcut=self.clearance_preserving_shortcut,
+        )
+        return ScvxLocalPlanner(
+            route=self.global_route,
+            grid=snapshot.grid,
+            bounds=snapshot.bounds,
+            wrench_envelope=(self.ssot.wrench_H_safe, self.ssot.wrench_g_safe),
+            mass=self.ssot.mass_kg,
+            inertia=self.ssot.inertia_scalar,
+            v_max=self.ssot.max_vel_mps,
+            depth_inflation=self.depth_inflation,
+            config=cfg,
+            static_esdf=self.esdf,
         )
 
 

@@ -113,7 +113,7 @@ def test_custom_pattern_file_mesh_and_box_plus_sdf(tmp_path: Path):
 
 
 def test_all_methods_param_mappings_match_gnc_params_yaml():
-    assert len(METHODS) == 9
+    assert len(METHODS) == 14
     assert expand_methods(["all"]) == list(METHODS)
 
     with GNC_PARAMS_YAML.open("r", encoding="utf-8") as f:
@@ -126,7 +126,12 @@ def test_all_methods_param_mappings_match_gnc_params_yaml():
         assert len(batches) == 2
         assert batches[0] == {"guidance.motion_profile": "custom"}
         overrides = batches[1]
-        assert overrides["guidance.trajectory_tracking_mode"] == method
+        expected_mode = (
+            "replan_space_gcopter" if method.startswith("replan_space_gcopter_wls")
+            else "replan_gusto" if method == "replan_gusto_x_wls"
+            else method
+        )
+        assert overrides["guidance.trajectory_tracking_mode"] == expected_mode
         expected_gp = "straight" if method in STATIC_METHODS else "astar"
         assert overrides["guidance.global_planner"] == expected_gp
         if method == "replan_minco":
@@ -1148,3 +1153,500 @@ def test_default_out_dir_points_to_eval_gazebo_results():
     from eval.gazebo.run_trial import default_out_dir
 
     assert Path(default_out_dir()) == REPO_ROOT / "eval" / "gazebo" / "results"
+
+
+def test_trial_setup_static_phase1a_guard(monkeypatch):
+    import types
+    from unittest import mock
+
+    if "eval.gazebo.ros.params" not in sys.modules:
+        stub_params = types.ModuleType("eval.gazebo.ros.params")
+        stub_params.get_parameter = lambda *a, **kw: None
+        stub_params.set_parameters = lambda *a, **kw: None
+        monkeypatch.setitem(sys.modules, "eval.gazebo.ros.params", stub_params)
+    from eval.gazebo.ros import trial_setup
+
+    sc_x = Scenario("a", "replan_space_gcopter", 0.15)
+    sc_v1 = Scenario("a", "replan_gcopter", 0.15)
+
+    # Default node (Phase 1A OFF) accepts replan_gcopter, rejects replan_space_gcopter
+    stored_off = {
+        (trial_setup.GUIDANCE_NODE, "guidance.esdf_startup_load"): False,
+        (trial_setup.GUIDANCE_NODE, "guidance.obstacle_grid_separate_inflation"): False,
+        (trial_setup.GUIDANCE_NODE, "guidance.depth.wall_gate_enabled"): False,
+        (trial_setup.GUIDANCE_NODE, "guidance.depth.init_unknown"): False,
+        (trial_setup.GUIDANCE_NODE, "guidance.depth.ttl_s"): 0.0,
+        (trial_setup.GUIDANCE_NODE, "guidance.depth.max_range"): 3.0,
+        (trial_setup.CONTROL_NODE, trial_setup.OPTIMAL_ALLOC_PARAM): False,
+    }
+
+    def fake_set(node, target, values):
+        for k, v in values.items():
+            stored_off[(target, k)] = v
+
+    def fake_get(node, target, name):
+        return stored_off[(target, name)]
+
+    with mock.patch.object(trial_setup, "set_parameters", side_effect=fake_set), mock.patch.object(
+        trial_setup, "get_parameter", side_effect=fake_get
+    ):
+        applied = trial_setup.apply_method(object(), sc_v1, v1_baseline=True)
+        assert applied["guidance.esdf_startup_load"] is False
+        with pytest.raises(RuntimeError, match="static Phase 1A parameter mismatch"):
+            trial_setup.apply_method(object(), sc_x)
+
+
+def test_aggregate_human_closest_m_filters_none_and_non_finite():
+    fn = agg.METRICS["human_closest_m"]
+    assert fn({"closest_approach": {"wall": {"distance_m": 0.1}, "h1": {"distance_m": None}}}) is None
+    assert (
+        fn(
+            {
+                "closest_approach": {
+                    "wall": {"distance_m": 0.05},
+                    "h1": {"distance_m": None},
+                    "h2": {"distance_m": float("nan")},
+                    "h3": {"distance_m": float("inf")},
+                    "h4": {"distance_m": True},
+                    "h5": {"distance_m": 0.42},
+                    "h6": {"distance_m": 0.75},
+                }
+            }
+        )
+        == pytest.approx(0.42)
+    )
+    assert fn({"closest_approach": {"h1": {"distance_m": float("nan")}}}) is None
+    assert fn({"closest_approach": None}) is None
+
+
+def test_speed_limit_exceeded_uses_tolerance_limit():
+    from eval.gazebo.metrics import summary as summary_mod
+
+    target = 0.20
+    # 0.20 < 0.208 <= 1.05 * 0.20 (0.21): time_over_s == 0.0 -> exceeded must be False
+    truth_within = {
+        "sim_time": np.array([0.0, 1.0, 2.0]),
+        "x": np.array([0.0, 0.208, 0.208]),
+        "y": np.array([0.0, 0.0, 0.0]),
+        "z": np.array([0.0, 0.0, 0.0]),
+    }
+    res_within = summary_mod._speed_limit(truth_within, {"scenario": {"speed_mps": target}}, 0, 2)
+    assert res_within["limit_mps"] == pytest.approx(1.05 * target)
+    assert res_within["time_over_s"] == pytest.approx(0.0)
+    assert res_within["exceeded"] is False
+
+    # 0.22 > 1.05 * 0.20 (0.21): exceeded must be True and time_over_s > 0
+    truth_over = {
+        "sim_time": np.array([0.0, 1.0, 2.0]),
+        "x": np.array([0.0, 0.22, 0.22]),
+        "y": np.array([0.0, 0.0, 0.0]),
+        "z": np.array([0.0, 0.0, 0.0]),
+    }
+    res_over = summary_mod._speed_limit(truth_over, {"scenario": {"speed_mps": target}}, 0, 2)
+    assert res_over["limit_mps"] == pytest.approx(1.05 * target)
+    assert res_over["time_over_s"] > 0.0
+    assert res_over["exceeded"] is True
+
+
+def test_da3_depth_source_downstream_wiring(monkeypatch):
+    import datetime as dt
+    import types
+    from eval.gazebo import run_trial
+
+    if "eval.gazebo.ros.params" not in sys.modules:
+        stub_params = types.ModuleType("eval.gazebo.ros.params")
+        stub_params.get_parameter = lambda *a, **kw: None
+        stub_params.set_parameters = lambda *a, **kw: None
+        monkeypatch.setitem(sys.modules, "eval.gazebo.ros.params", stub_params)
+    from eval.gazebo.ros import preflight, trial_setup
+
+    assert trial_setup.DEPTH_SOURCE_NODES["da3"] == {
+        "topic": "/depth/depth_raw",
+        "node": "/depth_node",
+        "max_param": "clipping_max",
+    }
+    assert trial_setup.depth_topic("da3") == "/depth/depth_raw"
+    assert preflight.DEPTH_NODE_NAMES["da3"] == "depth_node"
+
+    sc_da3 = Scenario("a", "replan_space_gcopter", 0.15, max_depth_m=2.5, depth_source="da3")
+    assert sc_da3.label.endswith("_dda3")
+    assert "_dda3" in run_trial.run_dir_name(
+        dt.datetime(2026, 12, 18, 1, 0, 0),
+        ["a"],
+        ["replan_space_gcopter"],
+        [0.15],
+        2.5,
+        1,
+        depth_source="da3",
+    )
+    assert " depth=da3" in agg.condition_label(
+        {
+            "pattern": "a",
+            "method": "replan_space_gcopter",
+            "envelope": None,
+            "speed_mps": 0.15,
+            "max_depth_m": 2.5,
+            "depth_source": "da3",
+        }
+    )
+
+    sc_stereo = Scenario("a", "replan_space_gcopter", 0.15, max_depth_m=2.5, depth_source="stereo")
+    assert sc_stereo.look_at_camera == "stereo"
+    assert sc_stereo.label.endswith("_dstereo_cstereo")
+    sc_stereo_main = Scenario(
+        "a", "replan_space_gcopter", 0.15, max_depth_m=2.5, depth_source="stereo", look_at_camera="main"
+    )
+    assert sc_stereo_main.look_at_camera == "main"
+    assert sc_stereo_main.label.endswith("_dstereo")
+    sc_virtual = Scenario("a", "replan_space_gcopter", 0.15, max_depth_m=2.5, depth_source="virtual")
+    assert "_dvirtual" not in sc_virtual.label and "_dstereo" not in sc_virtual.label
+
+
+def test_da3_stereo_depth_source_wiring_and_stereo_max_range(monkeypatch, tmp_path):
+    import datetime as dt
+    import json
+    import types
+    from eval.gazebo import run_trial
+    from eval.gazebo.core import scenario as scenario_mod
+
+    assert scenario_mod.DEPTH_SOURCES == ("virtual", "stereo", "da3", "da3_stereo", "stereo_da3")
+    assert scenario_mod.AUX_STEREO_MAX_DEPTH_M == pytest.approx(2.0)
+    assert scenario_mod.AUX_DA3_MAX_DEPTH_M == pytest.approx(2.5)
+    assert scenario_mod.DEFAULT_MAX_DEPTH_BY_SOURCE == {
+        "virtual": 2.5,
+        "stereo": 2.0,
+        "da3": 2.5,
+        "da3_stereo": 2.5,
+        "stereo_da3": 2.0,
+    }
+
+    if "eval.gazebo.ros.params" not in sys.modules:
+        stub_params = types.ModuleType("eval.gazebo.ros.params")
+        stub_params.get_parameter = lambda *a, **kw: None
+        stub_params.set_parameters = lambda *a, **kw: None
+        monkeypatch.setitem(sys.modules, "eval.gazebo.ros.params", stub_params)
+    from eval.gazebo.ros import preflight, trial_setup
+
+    assert trial_setup.DEPTH_SOURCE_NODES["da3_stereo"]["topic"] == "/depth/depth_raw"
+    assert trial_setup.DEPTH_SOURCE_NODES["da3_stereo"]["aux_topic"] == "/stereo/depth"
+    assert trial_setup.DEPTH_SOURCE_NODES["da3_stereo"]["aux_node"] == "/stereo_node"
+    assert trial_setup.DEPTH_SOURCE_NODES["da3_stereo"]["aux_max_param"] == "depth.max_depth_m"
+    assert trial_setup.depth_topic("da3_stereo") == "/depth/depth_raw"
+    assert trial_setup.depth_topics("da3_stereo") == ("/depth/depth_raw", "/stereo/depth")
+    assert trial_setup.depth_topics("da3") == ("/depth/depth_raw",)
+    assert trial_setup.depth_topics("stereo") == ("/stereo/depth",)
+
+    assert preflight.DEPTH_NODE_NAMES["da3_stereo"] == ("depth_node", "stereo_node")
+    assert preflight.required_depth_nodes("da3_stereo") == ("depth_node", "stereo_node")
+    assert preflight.required_depth_nodes("da3") == ("depth_node",)
+
+    sc_dual = Scenario("a", "replan_space_gcopter", 0.15, max_depth_m=2.5, depth_source="da3_stereo")
+    assert sc_dual.label.endswith("_dda3_stereo")
+    assert "_dda3_stereo" in run_trial.run_dir_name(
+        dt.datetime(2026, 12, 18, 1, 0, 0),
+        ["a"],
+        ["replan_space_gcopter"],
+        [0.15],
+        2.5,
+        1,
+        depth_source="da3_stereo",
+    )
+    assert " depth=da3_stereo" in agg.condition_label(
+        {
+            "pattern": "a",
+            "method": "replan_space_gcopter",
+            "envelope": None,
+            "speed_mps": 0.15,
+            "max_depth_m": 2.5,
+            "depth_source": "da3_stereo",
+        }
+    )
+
+    # Stereo single-sensor static Phase 1A check expects 2.0 m and rejects 2.5 m
+    sc_stereo = Scenario("a", "replan_space_gcopter", 0.15, max_depth_m=2.0, depth_source="stereo")
+    stereo_params_ok = {
+        "guidance.esdf_startup_load": True,
+        "guidance.obstacle_grid_separate_inflation": True,
+        "guidance.depth.wall_gate_enabled": True,
+        "guidance.depth.init_unknown": True,
+        "guidance.depth.ttl_s": 4.5,
+        "guidance.depth.max_range": 2.0,
+    }
+    monkeypatch.setattr(trial_setup, "get_parameter", lambda _n, _t, k: stereo_params_ok[k])
+    rb = trial_setup.check_static_phase1a_params(object(), sc_stereo)
+    assert rb["guidance.depth.max_range"] == pytest.approx(2.0)
+
+    stereo_params_bad = dict(stereo_params_ok, **{"guidance.depth.max_range": 2.5})
+    monkeypatch.setattr(trial_setup, "get_parameter", lambda _n, _t, k: stereo_params_bad[k])
+    with pytest.raises(RuntimeError, match="guidance.depth.max_range"):
+        trial_setup.check_static_phase1a_params(object(), sc_stereo)
+
+    # Dual-sensor live_depth_ranges, check_depth, check_guidance_depth_topic, check_da3_pointcloud_disabled
+    extra_ok = json.dumps([
+        {
+            "name": "stereo_aux",
+            "topic": "/stereo/depth",
+            "profile": "stereo",
+            "role": "auxiliary",
+            "max_range": 2.0,
+        }
+    ])
+    dual_params = {
+        ("/depth_node", "clipping_max"): 2.5,
+        ("/depth_node", "publish_cloud_input"): False,
+        ("/stereo_node", "depth.max_depth_m"): 2.0,
+        ("/guidance_node", "guidance.depth.max_range"): 2.5,
+        ("/guidance_node", "guidance.depth.topic"): "/depth/depth_raw",
+        ("/guidance_node", "guidance.depth.extra_sources"): extra_ok,
+    }
+    monkeypatch.setattr(trial_setup, "get_parameter", lambda _n, node_name, k: dual_params[(node_name, k)])
+
+    assert trial_setup.live_depth_ranges(object(), "da3_stereo") == {
+        "da3": pytest.approx(2.5),
+        "stereo": pytest.approx(2.0),
+        "guidance": pytest.approx(2.5),
+    }
+    assert trial_setup.check_depth(object(), sc_dual)["stereo"] == pytest.approx(2.0)
+    assert trial_setup.check_guidance_depth_topic(object(), sc_dual) == "/depth/depth_raw"
+    assert trial_setup.check_da3_pointcloud_disabled(object(), sc_dual) is True
+
+    # Mismatched auxiliary stereo max_depth_m fails check_depth
+    dual_params[("/stereo_node", "depth.max_depth_m")] = 2.5
+    with pytest.raises(RuntimeError, match="stereo"):
+        trial_setup.check_depth(object(), sc_dual)
+    dual_params[("/stereo_node", "depth.max_depth_m")] = 2.0
+
+    # Missing or wrong extra_sources fails check_guidance_depth_topic with publish_cloud_input:=false hint
+    dual_params[("/guidance_node", "guidance.depth.extra_sources")] = ""
+    with pytest.raises(RuntimeError, match="publish_cloud_input:=false"):
+        trial_setup.check_guidance_depth_topic(object(), sc_dual)
+
+    # publish_cloud_input=True fails check_da3_pointcloud_disabled
+    dual_params[("/depth_node", "publish_cloud_input")] = True
+    with pytest.raises(RuntimeError, match="publish_cloud_input:=false"):
+        trial_setup.check_da3_pointcloud_disabled(object(), sc_dual)
+
+    # run_trial.run_one waits on both topics for da3_stereo
+    waited_topics = []
+
+    class _FakeMotionDriver:
+        def __init__(self, *_a):
+            pass
+
+        def mark_departure(self, _t):
+            pass
+
+        def stop(self):
+            pass
+
+    class _FakeRecorder:
+        def __init__(self, *_a, **_kw):
+            self.reference_route = []
+            self.log_path = None
+
+        def stop(self):
+            pass
+
+    class _FakeSpawner:
+        def spawn(self, *_a, **_kw):
+            return []
+
+        def delete(self, *_a):
+            pass
+
+    class _FakeNode:
+        def get_clock(self):
+            return types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=1_000_000_000))
+
+    fake_goal_client = types.ModuleType("eval.gazebo.ros.goal_client")
+    fake_goal_client.location_xyz = lambda _n, _g: ([2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+    fake_trial_setup_mod = types.ModuleType("eval.gazebo.ros.trial_setup")
+    fake_trial_setup_mod.apply_method = lambda _n, _s: {}
+    fake_trial_setup_mod.check_depth = lambda _n, _s: {"da3": 2.5, "stereo": 2.0, "guidance": 2.5}
+    fake_trial_setup_mod.depth_topic = trial_setup.depth_topic
+    fake_trial_setup_mod.depth_topics = trial_setup.depth_topics
+    fake_motion_driver_mod = types.ModuleType("eval.gazebo.ros.motion_driver")
+    fake_motion_driver_mod.ObstacleMotionDriver = _FakeMotionDriver
+    fake_recorder_mod = types.ModuleType("eval.gazebo.ros.recorder")
+    fake_recorder_mod.TrialRecorder = _FakeRecorder
+    fake_spawner_mod = types.ModuleType("eval.gazebo.ros.spawner")
+    fake_spawner_mod.spin_until = lambda _n, _s, _fn: True
+    fake_ros_pkg = types.ModuleType("eval.gazebo.ros")
+    fake_ros_pkg.goal_client = fake_goal_client
+    fake_ros_pkg.trial_setup = fake_trial_setup_mod
+
+    monkeypatch.setitem(sys.modules, "eval.gazebo.ros", fake_ros_pkg)
+    monkeypatch.setitem(sys.modules, "eval.gazebo.ros.goal_client", fake_goal_client)
+    monkeypatch.setitem(sys.modules, "eval.gazebo.ros.trial_setup", fake_trial_setup_mod)
+    monkeypatch.setitem(sys.modules, "eval.gazebo.ros.motion_driver", fake_motion_driver_mod)
+    monkeypatch.setitem(sys.modules, "eval.gazebo.ros.recorder", fake_recorder_mod)
+    monkeypatch.setitem(sys.modules, "eval.gazebo.ros.spawner", fake_spawner_mod)
+    monkeypatch.setattr(
+        run_trial,
+        "_return_to_start",
+        lambda _n, _s: (np.zeros(3), {"position_m": 0.0, "attitude_deg": 0.0}),
+    )
+    monkeypatch.setattr(run_trial, "_wait_for_depth", lambda _n, topic: waited_topics.append(topic))
+    monkeypatch.setattr(run_trial, "_send_goal_with_reason", lambda *_a, **_kw: (True, 1, None))
+    monkeypatch.setattr(run_trial, "summarize_trial", lambda _d: {"goal_reached": True})
+    monkeypatch.setattr(run_trial, "plot_trial", lambda *_a: None)
+
+    run_trial.run_one(
+        _FakeNode(),
+        _FakeSpawner(),
+        sc_dual,
+        str(tmp_path / "trial_000"),
+        300.0,
+        0.0,
+        None,
+    )
+    assert waited_topics == ["/depth/depth_raw", "/stereo/depth"]
+
+
+def test_look_at_camera_auto_resolution_by_depth_source():
+    """--look-at-camera defaults to 'stereo' for depth_source=='stereo' and 'main' otherwise."""
+    import datetime as dt
+    from eval.gazebo import run_trial
+    from eval.gazebo.core.scenario import default_look_at_camera
+
+    assert default_look_at_camera("stereo") == "stereo"
+    assert default_look_at_camera("virtual") == "main"
+    assert default_look_at_camera("da3") == "main"
+    assert default_look_at_camera("da3_stereo") == "main"
+    assert default_look_at_camera("stereo_da3") == "stereo"
+
+    assert Scenario("a", "replan_space_gcopter", 0.15, depth_source="stereo").look_at_camera == "stereo"
+    assert Scenario("a", "replan_space_gcopter", 0.15, depth_source="virtual").look_at_camera == "main"
+    assert Scenario("a", "replan_space_gcopter", 0.15, depth_source="da3").look_at_camera == "main"
+    assert Scenario("a", "replan_space_gcopter", 0.15, depth_source="da3_stereo").look_at_camera == "main"
+    assert Scenario("a", "replan_space_gcopter", 0.15, depth_source="stereo_da3").look_at_camera == "stereo"
+    assert (
+        Scenario("a", "replan_space_gcopter", 0.15, depth_source="stereo", look_at_camera="main").look_at_camera
+        == "main"
+    )
+    assert (
+        Scenario("a", "replan_space_gcopter", 0.15, depth_source="da3", look_at_camera="stereo").look_at_camera
+        == "stereo"
+    )
+
+    parser = run_trial.build_parser()
+    args_stereo = parser.parse_args(["--pattern", "a", "--method", "replan_space_gcopter", "--depth-source", "stereo"])
+    assert args_stereo.look_at_camera is None
+    args_explicit = parser.parse_args(
+        ["--pattern", "a", "--method", "replan_space_gcopter", "--depth-source", "stereo", "--look-at-camera", "main"]
+    )
+    assert args_explicit.look_at_camera == "main"
+
+    built_stereo = run_trial.build_scenarios(["a"], ["replan_space_gcopter"], [0.15], 2.0, depth_source="stereo")
+    assert len(built_stereo) == 1 and built_stereo[0].look_at_camera == "stereo"
+    built_da3 = run_trial.build_scenarios(["a"], ["replan_space_gcopter"], [0.15], 2.5, depth_source="da3")
+    assert len(built_da3) == 1 and built_da3[0].look_at_camera == "main"
+    built_dual = run_trial.build_scenarios(["a"], ["replan_space_gcopter"], [0.15], 2.5, depth_source="da3_stereo")
+    assert len(built_dual) == 1 and built_dual[0].look_at_camera == "main"
+    built_stereo_da3 = run_trial.build_scenarios(["a"], ["replan_space_gcopter"], [0.15], 2.0, depth_source="stereo_da3")
+    assert len(built_stereo_da3) == 1 and built_stereo_da3[0].look_at_camera == "stereo"
+    built_override = run_trial.build_scenarios(
+        ["a"], ["replan_space_gcopter"], [0.15], 2.0, depth_source="stereo", look_at_camera="main"
+    )
+    assert built_override[0].look_at_camera == "main"
+
+    now = dt.datetime(2026, 12, 18, 12, 0, 0)
+    assert "_dstereo_cstereo" in run_trial.run_dir_name(
+        now, ["a"], ["replan_space_gcopter"], [0.15], 2.0, 1, depth_source="stereo"
+    )
+    assert "_cstereo" not in run_trial.run_dir_name(
+        now, ["a"], ["replan_space_gcopter"], [0.15], 2.0, 1, depth_source="stereo", look_at_camera="main"
+    )
+    assert "_cstereo" not in run_trial.run_dir_name(
+        now, ["a"], ["replan_space_gcopter"], [0.15], 2.5, 1, depth_source="da3"
+    )
+    assert "_cstereo" not in run_trial.run_dir_name(
+        now, ["a"], ["replan_space_gcopter"], [0.15], 2.5, 1, depth_source="da3_stereo"
+    )
+    assert "_dstereo_da3_cstereo" in run_trial.run_dir_name(
+        now, ["a"], ["replan_space_gcopter"], [0.15], 2.0, 1, depth_source="stereo_da3"
+    )
+
+
+def test_stereo_da3_depth_source_wiring_and_aux_da3_max_range(monkeypatch):
+    import json
+    import types
+    from eval.gazebo.core import scenario as scenario_mod
+
+    assert scenario_mod.AUX_DA3_MAX_DEPTH_M == pytest.approx(2.5)
+    assert scenario_mod.DEFAULT_MAX_DEPTH_BY_SOURCE["stereo_da3"] == pytest.approx(2.0)
+    assert scenario_mod.default_look_at_camera("stereo_da3") == "stereo"
+
+    if "eval.gazebo.ros.params" not in sys.modules:
+        stub_params = types.ModuleType("eval.gazebo.ros.params")
+        stub_params.get_parameter = lambda *a, **kw: None
+        stub_params.set_parameters = lambda *a, **kw: None
+        monkeypatch.setitem(sys.modules, "eval.gazebo.ros.params", stub_params)
+    from eval.gazebo.ros import preflight, trial_setup
+
+    cfg = trial_setup.DEPTH_SOURCE_NODES["stereo_da3"]
+    assert cfg["topic"] == "/stereo/depth"
+    assert cfg["node"] == "/stereo_node"
+    assert cfg["max_param"] == "depth.max_depth_m"
+    assert cfg["publish_cloud_input"] is False
+    assert cfg["aux_topic"] == "/depth/depth_raw"
+    assert cfg["aux_node"] == "/depth_node"
+    assert cfg["aux_max_param"] == "clipping_max"
+    assert cfg["aux_max_depth_m"] == pytest.approx(2.5)
+
+    assert trial_setup.depth_topic("stereo_da3") == "/stereo/depth"
+    assert trial_setup.depth_topics("stereo_da3") == ("/stereo/depth", "/depth/depth_raw")
+    assert preflight.DEPTH_NODE_NAMES["stereo_da3"] == ("stereo_node", "depth_node")
+    assert preflight.required_depth_nodes("stereo_da3") == ("stereo_node", "depth_node")
+
+    sc_dual = Scenario("a", "replan_space_gcopter_wls", 0.15, max_depth_m=2.0, depth_source="stereo_da3")
+    assert sc_dual.look_at_camera == "stereo"
+    assert sc_dual.label.endswith("_dstereo_da3_cstereo")
+
+    extra_ok = json.dumps([
+        {
+            "name": "da3",
+            "topic": "/depth/depth_raw",
+            "profile": "da3",
+            "role": "auxiliary",
+            "max_range": 2.5,
+        }
+    ])
+    dual_params = {
+        ("/stereo_node", "depth.max_depth_m"): 2.0,
+        ("/depth_node", "clipping_max"): 2.5,
+        ("/depth_node", "publish_cloud_input"): False,
+        ("/guidance_node", "guidance.depth.max_range"): 2.0,
+        ("/guidance_node", "guidance.depth.topic"): "/stereo/depth",
+        ("/guidance_node", "guidance.depth.extra_sources"): extra_ok,
+        ("/guidance_node", "guidance.esdf_startup_load"): True,
+        ("/guidance_node", "guidance.obstacle_grid_separate_inflation"): True,
+        ("/guidance_node", "guidance.depth.wall_gate_enabled"): True,
+        ("/guidance_node", "guidance.depth.init_unknown"): True,
+        ("/guidance_node", "guidance.depth.ttl_s"): 10.0,
+    }
+    monkeypatch.setattr(trial_setup, "get_parameter", lambda _n, node_name, k: dual_params[(node_name, k)])
+
+    assert trial_setup.live_depth_ranges(object(), "stereo_da3") == {
+        "stereo": pytest.approx(2.0),
+        "da3": pytest.approx(2.5),
+        "guidance": pytest.approx(2.0),
+    }
+    assert trial_setup.check_depth(object(), sc_dual)["da3"] == pytest.approx(2.5)
+    assert trial_setup.check_guidance_depth_topic(object(), sc_dual) == "/stereo/depth"
+    assert trial_setup.check_da3_pointcloud_disabled(object(), sc_dual) is True
+    assert trial_setup.check_static_phase1a_params(object(), sc_dual)["guidance.depth.max_range"] == pytest.approx(2.0)
+
+    dual_params[("/depth_node", "clipping_max")] = 2.0
+    with pytest.raises(RuntimeError, match="da3"):
+        trial_setup.check_depth(object(), sc_dual)
+    dual_params[("/depth_node", "clipping_max")] = 2.5
+
+    dual_params[("/guidance_node", "guidance.depth.extra_sources")] = ""
+    with pytest.raises(RuntimeError, match="publish_cloud_input:=false"):
+        trial_setup.check_guidance_depth_topic(object(), sc_dual)
+    dual_params[("/guidance_node", "guidance.depth.extra_sources")] = extra_ok
+
+    dual_params[("/depth_node", "publish_cloud_input")] = True
+    with pytest.raises(RuntimeError, match="publish_cloud_input:=false"):
+        trial_setup.check_da3_pointcloud_disabled(object(), sc_dual)

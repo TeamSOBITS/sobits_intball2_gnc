@@ -238,6 +238,18 @@ def compute_trial_metrics(
     replan_failures: int = 0,
     attitude_mode: str = "face_travel",
     look_at_target: np.ndarray | None = None,
+    force_body_act: np.ndarray | None = None,
+    torque_body_act: np.ndarray | None = None,
+    proj_alpha_lt1_count: int = 0,
+    proj_step_count: int = 0,
+    n_relaxed_total: int = 0,
+    n_relaxed_by_layer: dict[str, int] | None = None,
+    wall_gate_blocked: int = 0,
+    wall_gate_total: int = 0,
+    emergency_brake_dwell_s: float = 0.0,
+    gatekeeper_emergency_brake_dwell_s: float = 0.0,
+    backup_stop_dwell_s: float = 0.0,
+    yield_dwell_s: float = 0.0,
 ) -> dict[str, Any]:
     """Compute comprehensive closed-loop metrics for a single evaluation trial."""
     n = int(t.size)
@@ -313,6 +325,30 @@ def compute_trial_metrics(
     wrench_usage_max = float(np.max(usages))
     wrench_usage_p95 = float(np.percentile(usages, 95))
 
+    # Actual (achieved) wrench envelope usage against unshrunk physical envelope
+    if force_body_act is not None and torque_body_act is not None and len(force_body_act) > 0:
+        wrenches_act = np.hstack([force_body_act, torque_body_act])
+        usages_act = np.array(
+            [float(wrench_usage(ssot.wrench_H, ssot.wrench_g, w)) for w in wrenches_act],
+            dtype=np.float64,
+        )
+        actual_wrench_usage_max: float | None = float(np.max(usages_act))
+        actual_wrench_usage_p95: float | None = float(np.percentile(usages_act, 95))
+    else:
+        actual_wrench_usage_max = None
+        actual_wrench_usage_p95 = None
+
+    proj_alpha_lt1_rate = (
+        float(proj_alpha_lt1_count) / float(proj_step_count)
+        if proj_step_count > 0
+        else 0.0
+    )
+    wall_gate_block_rate = (
+        float(wall_gate_blocked) / float(wall_gate_total)
+        if wall_gate_total > 0
+        else None
+    )
+
     # Fan saturation & speed limit
     fan_sat_frac = float(np.mean(np.any(duties >= 0.999, axis=1)))
     max_speed_mps = float(np.max(speed))
@@ -358,6 +394,19 @@ def compute_trial_metrics(
         "speed_violation_frac": speed_viol_frac,
         "wrench_usage_p95": wrench_usage_p95,
         "wrench_usage_max": wrench_usage_max,
+        "actual_wrench_usage_p95": actual_wrench_usage_p95,
+        "actual_wrench_usage_max": actual_wrench_usage_max,
+        "proj_alpha_lt1_count": int(proj_alpha_lt1_count),
+        "proj_alpha_lt1_rate": proj_alpha_lt1_rate,
+        "n_relaxed_total": int(n_relaxed_total),
+        "n_relaxed_by_layer": dict(n_relaxed_by_layer or {}),
+        "wall_gate_blocked": int(wall_gate_blocked),
+        "wall_gate_total": int(wall_gate_total),
+        "wall_gate_block_rate": wall_gate_block_rate,
+        "emergency_brake_dwell_s": float(emergency_brake_dwell_s),
+        "gatekeeper_emergency_brake_dwell_s": float(gatekeeper_emergency_brake_dwell_s),
+        "backup_stop_dwell_s": float(backup_stop_dwell_s),
+        "yield_dwell_s": float(yield_dwell_s),
         "fan_saturation_frac": fan_sat_frac,
         "solve_mean_ms": solve_mean_ms,
         "solve_p95_ms": solve_p95_ms,
