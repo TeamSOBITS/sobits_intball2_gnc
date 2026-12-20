@@ -301,11 +301,14 @@ def test_tracker_braking_cap_scales_velocity_and_planner_hook():
 
 
 def test_pillar2_yaml_and_eval_wiring():
-    with open("gnc_py/config/gnc_params.yaml", "r", encoding="utf-8") as f:
+    from pathlib import Path
+
+    cfg_dir = Path(__file__).resolve().parents[2] / "gnc_py" / "config"
+    with (cfg_dir / "gnc_params.yaml").open("r", encoding="utf-8") as f:
         base_cfg = yaml.safe_load(f)["/**"]["ros__parameters"]["guidance"]
-    with open("gnc_py/config/replan_space_gcopter_override.yaml", "r", encoding="utf-8") as f:
+    with (cfg_dir / "replan_space_gcopter_override.yaml").open("r", encoding="utf-8") as f:
         rx_cfg = yaml.safe_load(f)["/**"]["ros__parameters"]["guidance"]
-    with open("gnc_py/config/v1_baseline_override.yaml", "r", encoding="utf-8") as f:
+    with (cfg_dir / "v1_baseline_override.yaml").open("r", encoding="utf-8") as f:
         v1_cfg = yaml.safe_load(f)["/**"]["ros__parameters"]["guidance"]
 
     assert base_cfg["fov_alignment_enabled"] is True
