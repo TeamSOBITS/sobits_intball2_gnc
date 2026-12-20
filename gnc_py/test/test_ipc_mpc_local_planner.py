@@ -27,7 +27,7 @@ from sobits_intball2_gnc.guidance.planners.ipc_mpc.ipc_mpc_local_planner import 
     IpcMpcLocalPlanner,
     has_ipc_mpc,
 )
-from sobits_intball2_gnc.guidance.search.obstacle_map import ObstacleSnapshot
+from sobits_intball2_gnc.guidance.search.obstacle_types import ObstacleSnapshot
 
 requires_ipc_mpc = pytest.mark.skipif(
     not HAS_IPC_MPC,
@@ -1147,4 +1147,89 @@ def test_ipc_mpc_stage_weight_scaling_time_limit_and_shape_guard(monkeypatch):
         planner.solve(
             [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0],
             obs_snapshot=None, t_now=0.1, initial=False,
+        )
+
+
+@requires_ipc_mpc
+def test_ipc_mpc_detour_propagates_local_plan_error_when_clearance_mode_off(monkeypatch):
+    """B-1 / W-6: Default OFF (clearance_mode=False) must propagate LocalPlanError from guide_waypoints."""
+    planner, p0, centre = _blocked_planner()
+    assert planner.config.clearance_aware_astar is False
+    assert planner.config.clearance_preserving_shortcut is False
+
+    def _raise_local_plan_error(*_args, **_kwargs):
+        raise LocalPlanError("simulated A* failure")
+
+    monkeypatch.setattr(planner._guide, "guide_waypoints", _raise_local_plan_error)
+    wps = np.vstack([p0, planner._goal])
+    with pytest.raises(LocalPlanError, match="simulated A\\* failure"):
+        planner._detour_if_blocked(p0, wps, True, obs_snapshot=_person_snapshot([centre]))
+
+
+@requires_ipc_mpc
+def test_ipc_mpc_detour_clearance_mode_skips_clear_segment_and_falls_back_on_error(monkeypatch):
+    """W-6: clearance_mode=True skips guide_waypoints when clear, and falls back to (wps, is_final) on error."""
+    grid = sobits_intball2_gnc_cpp.OccupancyGrid(0.05, 0.20)
+    bounds = (np.array([9.0, -9.0, 3.0]), np.array([13.0, -3.0, 7.0]))
+    p0 = np.array([10.95, -5.0, 4.9])
+    goal = np.array([10.95, -7.0, 4.9])
+    wps = np.vstack([p0, goal])
+    cfg = IpcMpcConfig(clearance_aware_astar=True)
+    planner = IpcMpcLocalPlanner(
+        wps,
+        goal,
+        wrench_envelope=_box_wrench_envelope(),
+        mass=3.216,
+        config=cfg,
+        grid=grid,
+        bounds=bounds,
+    )
+
+    calls = []
+
+    def _fail_guide(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise LocalPlanError("simulated clearance detour failure")
+
+    monkeypatch.setattr(planner._guide, "guide_waypoints", _fail_guide)
+
+    # 1) Straight free segment with ample clearance -> guide_waypoints is skipped
+    snap_clear = _person_snapshot(
+        [[11.95, -6.0, 4.9]],
+        static_points=[[9.95, -6.0, 4.9]],
+    )
+    out_wps, out_final = planner._detour_if_blocked(p0, wps, True, obs_snapshot=snap_clear)
+    assert len(calls) == 0
+    np.testing.assert_array_equal(out_wps, wps)
+    assert out_final is True
+
+    # 2) Insufficient clearance triggers guide_waypoints; exception falls back safely to (wps, is_final)
+    snap_close = _person_snapshot([[11.05, -6.0, 4.9]])
+    fb_wps, fb_final = planner._detour_if_blocked(p0, wps, False, obs_snapshot=snap_close)
+    assert len(calls) == 1
+    np.testing.assert_array_equal(fb_wps, wps)
+    assert fb_final is False
+
+
+@requires_ipc_mpc
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "min_static_clearance_m",
+        "human_hard_floor_m",
+        "static_inflation_m",
+        "depth_inflation_m",
+    ],
+)
+def test_ipc_mpc_rejects_negative_clearance_and_inflation_params(field_name):
+    """N7 / W-6: Negative clearance or inflation parameters must raise ValueError."""
+    route = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    cfg = IpcMpcConfig(**{field_name: -0.01})
+    with pytest.raises(ValueError, match=field_name):
+        IpcMpcLocalPlanner(
+            route,
+            [1.0, 0.0, 0.0],
+            wrench_envelope=_box_wrench_envelope(),
+            mass=3.216,
+            config=cfg,
         )

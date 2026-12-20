@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from scipy.optimize import linprog
 
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )

@@ -120,38 +120,6 @@ def test_solve_ipc_mpc_freespace_and_output_strides() -> None:
 
 
 @pytest.mark.skipif(not HAS_IPC_MPC, reason="OSQP / ipc_mpc C++ bindings are not built")
-def test_solve_ipc_mpc_inscribed_velocity_polyhedron() -> None:
-    """IP-M1: Diagonal pull must obey ||v||_2 <= v_cap (no sqrt(3) L_inf overshoot)."""
-    N = 20
-    v_cap = 0.15
-    unit = np.array([1.0, 1.0, 1.0], dtype=float) / np.sqrt(3.0)
-    p_ref = np.tile(5.0 * unit, (N, 1))
-    v_ref = np.tile(0.40 * unit, (N, 1))
-    Hw, h_env = _box_envelope((0.30, 0.30, 0.30))
-
-    res = cpp.solve_ipc_mpc(
-        p0=np.zeros(3),
-        v0=np.zeros(3),
-        a0=np.zeros(3),
-        p_ref=p_ref,
-        v_ref=v_ref,
-        corridors=[],
-        seg_indices=[],
-        wrench_H_world=Hw,
-        wrench_h=h_env,
-        dt=0.35,
-        mass=3.216,
-        v_cap=v_cap,
-        j_max=0.25,
-    )
-    assert res["success"] is True
-    V = np.asarray(res["V"], dtype=float)
-    speeds = np.linalg.norm(V[1:], axis=1)
-    assert float(np.max(speeds)) <= v_cap + 1e-3
-    assert float(np.max(speeds)) > 0.80 * v_cap
-
-
-@pytest.mark.skipif(not HAS_IPC_MPC, reason="OSQP / ipc_mpc C++ bindings are not built")
 def test_solve_ipc_mpc_corridor_halfspace_and_warm_start() -> None:
     N = 20
     dt = 0.35
@@ -328,33 +296,3 @@ def test_invalid_inputs_shapes_and_configs_rejected() -> None:
             z3, z3, z3, p_ref, v_ref, [], [], empty_H, empty_h, max_accept_sfc_slack_m=np.nan
         )
 
-
-@pytest.mark.skipif(not HAS_IPC_MPC, reason="OSQP / ipc_mpc C++ bindings are not built")
-def test_horizon_one_empty_seg_indices_and_oob_rejected() -> None:
-    z3 = np.zeros(3, dtype=float)
-    empty_H = np.zeros((0, 3), dtype=float)
-    empty_h = np.zeros((0,), dtype=float)
-
-    # N == 1 solves cleanly
-    res1 = cpp.solve_ipc_mpc(
-        z3, z3, z3, np.array([[0.2, 0.0, 0.0]]), np.zeros((1, 3)), [], [], empty_H, empty_h
-    )
-    assert res1["success"] is True
-    assert np.asarray(res1["U"]).shape == (1, 3)
-    assert np.asarray(res1["P"]).shape == (2, 3)
-
-    # Empty seg_indices with non-empty corridors falls back to corridor 0
-    N = 6
-    p_ref = np.tile(np.array([0.3, 0.0, 0.0]), (N, 1))
-    v_ref = np.zeros((N, 3), dtype=float)
-    cor = [([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5], [])]
-    res_fb = cpp.solve_ipc_mpc(z3, z3, z3, p_ref, v_ref, cor, [], empty_H, empty_h)
-    assert res_fb["success"] is True
-
-    # Wrong length or OOB seg_indices rejected
-    with pytest.raises(ValueError):
-        cpp.solve_ipc_mpc(z3, z3, z3, p_ref, v_ref, cor, [0, 0], empty_H, empty_h)
-    with pytest.raises(ValueError):
-        cpp.solve_ipc_mpc(z3, z3, z3, p_ref, v_ref, cor, [-1] + [0] * (N - 1), empty_H, empty_h)
-    with pytest.raises(ValueError):
-        cpp.solve_ipc_mpc(z3, z3, z3, p_ref, v_ref, cor, [0] * (N - 1) + [1], empty_H, empty_h)

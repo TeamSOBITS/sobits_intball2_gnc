@@ -7,9 +7,200 @@ import subprocess
 import sys
 from unittest.mock import MagicMock, patch
 
+import types
+
 import numpy as np
 import pytest
 import yaml
+
+
+def _ensure_ros_msg_stubs() -> None:
+    """Install minimal ROS 2 message stubs only when rclpy is unavailable."""
+    try:
+        import rclpy  # noqa: F401
+        import visualization_msgs.msg  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+
+    class _Time:
+        def __init__(self, sec=0, nanosec=0):
+            self.sec = sec
+            self.nanosec = nanosec
+
+    class _Header:
+        def __init__(self):
+            self.frame_id = ""
+            self.stamp = _Time()
+
+    class _Point:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+
+    class _Quaternion:
+        def __init__(self, x=0.0, y=0.0, z=0.0, w=1.0):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+            self.w = float(w)
+
+    class _Pose:
+        def __init__(self):
+            self.position = _Point()
+            self.orientation = _Quaternion()
+
+    class _Vector3:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+
+    class _ColorRGBA:
+        def __init__(self, r=0.0, g=0.0, b=0.0, a=0.0):
+            self.r = float(r)
+            self.g = float(g)
+            self.b = float(b)
+            self.a = float(a)
+
+    class _Marker:
+        ADD = 0
+        DELETE = 2
+        DELETEALL = 3
+        CUBE = 1
+        SPHERE = 2
+        LINE_STRIP = 4
+        LINE_LIST = 5
+        CUBE_LIST = 6
+        TEXT_VIEW_FACING = 9
+        TRIANGLE_LIST = 11
+
+        def __init__(self):
+            self.header = _Header()
+            self.ns = ""
+            self.id = 0
+            self.type = 0
+            self.action = 0
+            self.pose = _Pose()
+            self.scale = _Vector3()
+            self.color = _ColorRGBA()
+            self.points = []
+            self.colors = []
+            self.text = ""
+
+    class _MarkerArray:
+        def __init__(self):
+            self.markers = []
+
+    rclpy_mod = types.ModuleType("rclpy")
+    rclpy_node_mod = types.ModuleType("rclpy.node")
+    rclpy_node_mod.Node = object
+    rclpy_qos_mod = types.ModuleType("rclpy.qos")
+    rclpy_qos_mod.QoSProfile = lambda **kwargs: kwargs
+    rclpy_qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=0, RELIABLE=1)
+    rclpy_qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=0, TRANSIENT_LOCAL=1)
+    rclpy_qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=0, KEEP_ALL=1)
+    rclpy_qos_mod.QoSDurabilityPolicy = rclpy_qos_mod.DurabilityPolicy
+    rclpy_qos_mod.QoSReliabilityPolicy = rclpy_qos_mod.ReliabilityPolicy
+    rclpy_qos_mod.qos_profile_sensor_data = {}
+
+    bi_mod = types.ModuleType("builtin_interfaces")
+    bi_msg_mod = types.ModuleType("builtin_interfaces.msg")
+    bi_msg_mod.Time = _Time
+
+    std_mod = types.ModuleType("std_msgs")
+    std_msg_mod = types.ModuleType("std_msgs.msg")
+    std_msg_mod.Header = _Header
+    std_msg_mod.ColorRGBA = _ColorRGBA
+    std_msg_mod.String = object
+    std_msg_mod.Float64MultiArray = object
+    std_msg_mod.MultiArrayDimension = object
+    std_msg_mod.Bool = object
+
+    geom_mod = types.ModuleType("geometry_msgs")
+    geom_msg_mod = types.ModuleType("geometry_msgs.msg")
+    geom_msg_mod.Point = _Point
+    geom_msg_mod.Pose = _Pose
+    geom_msg_mod.Quaternion = _Quaternion
+    geom_msg_mod.Vector3 = _Vector3
+    geom_msg_mod.PoseStamped = object
+    geom_msg_mod.Twist = object
+    geom_msg_mod.Accel = object
+    geom_msg_mod.Transform = object
+    geom_msg_mod.WrenchStamped = object
+    geom_msg_mod.PoseArray = object
+    geom_msg_mod.PointStamped = object
+
+    vis_mod = types.ModuleType("visualization_msgs")
+    vis_msg_mod = types.ModuleType("visualization_msgs.msg")
+    vis_msg_mod.Marker = _Marker
+    vis_msg_mod.MarkerArray = _MarkerArray
+
+    nav_mod = types.ModuleType("nav_msgs")
+    nav_msg_mod = types.ModuleType("nav_msgs.msg")
+    nav_msg_mod.Path = object
+
+    traj_mod = types.ModuleType("trajectory_msgs")
+    traj_msg_mod = types.ModuleType("trajectory_msgs.msg")
+    traj_msg_mod.MultiDOFJointTrajectory = object
+    traj_msg_mod.MultiDOFJointTrajectoryPoint = object
+
+    sensor_mod = types.ModuleType("sensor_msgs")
+    sensor_msg_mod = types.ModuleType("sensor_msgs.msg")
+    sensor_msg_mod.Image = object
+    sensor_msg_mod.Imu = object
+
+    ctl_msgs_mod = types.ModuleType("ib2_msgs")
+    ctl_msgs_msg_mod = types.ModuleType("ib2_msgs.msg")
+    ctl_msgs_msg_mod.CtlStatus = object
+    ctl_msgs_msg_mod.CtlCommandResult = object
+    ctl_msgs_act_mod = types.ModuleType("ib2_msgs.action")
+    ctl_msgs_act_mod.CtlCommand = object
+
+    rclpy_act_mod = types.ModuleType("rclpy.action")
+    rclpy_act_mod.ActionClient = object
+    rclpy_act_mod.ActionServer = object
+    rclpy_act_mod.CancelResponse = object
+    rclpy_act_mod.GoalResponse = object
+    rclpy_dur_mod = types.ModuleType("rclpy.duration")
+    rclpy_dur_mod.Duration = lambda **kwargs: kwargs
+    ctl_msgs_srv_mod = types.ModuleType("ib2_msgs.srv")
+    ctl_msgs_srv_mod.SetOperationType = object
+    rclpy_cb_mod = types.ModuleType("rclpy.callback_groups")
+    rclpy_cb_mod.MutuallyExclusiveCallbackGroup = object
+    rclpy_cb_mod.ReentrantCallbackGroup = object
+
+    for name, mod in (
+        ("rclpy", rclpy_mod),
+        ("rclpy.node", rclpy_node_mod),
+        ("rclpy.qos", rclpy_qos_mod),
+        ("builtin_interfaces", bi_mod),
+        ("builtin_interfaces.msg", bi_msg_mod),
+        ("std_msgs", std_mod),
+        ("std_msgs.msg", std_msg_mod),
+        ("geometry_msgs", geom_mod),
+        ("geometry_msgs.msg", geom_msg_mod),
+        ("visualization_msgs", vis_mod),
+        ("visualization_msgs.msg", vis_msg_mod),
+        ("nav_msgs", nav_mod),
+        ("nav_msgs.msg", nav_msg_mod),
+        ("trajectory_msgs", traj_mod),
+        ("trajectory_msgs.msg", traj_msg_mod),
+        ("sensor_msgs", sensor_mod),
+        ("sensor_msgs.msg", sensor_msg_mod),
+        ("ib2_msgs", ctl_msgs_mod),
+        ("ib2_msgs.msg", ctl_msgs_msg_mod),
+        ("ib2_msgs.action", ctl_msgs_act_mod),
+        ("rclpy.action", rclpy_act_mod),
+        ("rclpy.duration", rclpy_dur_mod),
+        ("ib2_msgs.srv", ctl_msgs_srv_mod),
+        ("rclpy.callback_groups", rclpy_cb_mod),
+    ):
+        sys.modules.setdefault(name, mod)
+
+
+_ensure_ros_msg_stubs()
 
 from sobits_intball2_gnc.control.ros.control_status_marker_publisher import (
     CONTROL_MODE_COLORS,
@@ -19,7 +210,7 @@ from sobits_intball2_gnc.control.ros.control_status_marker_publisher import (
     ControlStatusMarkerPublisher,
     build_control_status_marker,
 )
-from sobits_intball2_gnc.control.utils.control_mode_manager import ControlMode
+from sobits_intball2_gnc.control.controllers.control_mode_manager import ControlMode
 from sobits_intball2_gnc.guidance.executor.guidance_executor import (
     GuidanceExecutor,
     STATUS_SUCCESS,
@@ -41,6 +232,17 @@ from sobits_intball2_gnc.guidance.ros.look_at_marker_publisher import (
     build_look_at_delete_all_array,
     build_look_at_geometry,
     build_look_at_marker_array,
+)
+from sobits_intball2_gnc.guidance.safety import (
+    GatekeeperState,
+    SafetyGatekeeper,
+    SafetyGatekeeperConfig,
+)
+from sobits_intball2_gnc.guidance.ros.backup_trajectory_marker_publisher import (
+    BACKUP_STOP_RGBA,
+    BACKUP_TRAJECTORY_NS,
+    BACKUP_TRAJECTORY_TOPIC,
+    BackupTrajectoryMarkerPublisher,
 )
 from sobits_intball2_gnc.guidance.ros.sfc_marker_publisher import (
     SFC_EDGES_NS,
@@ -606,6 +808,12 @@ def test_genericized_topic_names_and_rviz_config():
     assert status["Class"] == "rviz_default_plugins/Marker"
     assert status["Namespaces"][CONTROL_STATUS_MARKER_NS] is True
 
+    backup = by_topic[BACKUP_TRAJECTORY_TOPIC]
+    assert backup["Class"] == "rviz_default_plugins/Marker"
+    assert backup["Name"] == "Guidance: backup trajectory (Gatekeeper)"
+    assert backup["Enabled"] is True
+    assert backup["Namespaces"][BACKUP_TRAJECTORY_NS] is True
+
 
 # ---------------------------------------------------------------------------
 # 5. Strict ROS separation: planners & trackers import cleanly without rclpy
@@ -675,3 +883,213 @@ def test_sfc_marker_publisher_rate_limits_rebuilds():
 
     _, _, fake_pub = node.pubs[SFC_MARKERS_TOPIC]
     assert len(fake_pub.messages) == 4  # v1, v3, clear, v3
+
+
+# ---------------------------------------------------------------------------
+# 6. SafetyGatekeeper backup trajectory marker publisher & executor integration
+# ---------------------------------------------------------------------------
+
+
+class _DummyAuxTraj:
+    def __init__(self, duration=1.5):
+        self.duration = float(duration)
+
+    def sample(self, t):
+        return np.array([float(t), 0.0, 0.0]), np.array([0.1, 0.0, 0.0]), np.zeros(3)
+
+    def sample_many(self, times):
+        t = np.asarray(times, dtype=float)
+        pos = np.column_stack([t, np.zeros_like(t), np.zeros_like(t)])
+        vel = np.ones_like(pos) * 0.1
+        acc = np.zeros_like(pos)
+        return pos, vel, acc
+
+
+def test_backup_trajectory_marker_publisher_colors_and_clear_gating():
+    from visualization_msgs.msg import Marker
+
+    node = _FakeNode()
+    pub = BackupTrajectoryMarkerPublisher(node, reference_frame="iss_body")
+
+    # Initially cleared: clear() and publish(None, ...) must not emit anything.
+    assert pub.clear() is False
+    assert pub.publish(None, GatekeeperState.NOMINAL) is False
+    _, _, fake_pub = node.pubs[BACKUP_TRAJECTORY_TOPIC]
+    assert len(fake_pub.messages) == 0
+
+    traj = _DummyAuxTraj(duration=1.5)
+
+    # BACKUP_STOP -> red (1.0, 0.15, 0.15, 0.95)
+    assert pub.publish(traj, GatekeeperState.BACKUP_STOP) is True
+    m_stop = fake_pub.messages[-1]
+    assert m_stop.type == Marker.LINE_STRIP
+    assert m_stop.action == Marker.ADD
+    assert m_stop.ns == BACKUP_TRAJECTORY_NS
+    assert 20 <= len(m_stop.points) <= 30
+    assert (m_stop.color.r, m_stop.color.g, m_stop.color.b, m_stop.color.a) == pytest.approx(
+        BACKUP_STOP_RGBA
+    )
+
+    # None / NOMINAL return -> DELETEALL sent once, then suppressed on repeat clears.
+    assert pub.publish(None, GatekeeperState.NOMINAL) is True
+    assert len(fake_pub.messages) == 2
+    m_del = fake_pub.messages[-1]
+    assert m_del.action == Marker.DELETEALL
+
+    assert pub.publish(None, GatekeeperState.NOMINAL) is False
+    assert pub.clear() is False
+    assert len(fake_pub.messages) == 2
+
+
+def test_replan_trajectory_tracker_active_aux_trajectory_gating():
+    class _Plan:
+        def __init__(self, traj):
+            self.trajectory = traj
+            self.reaches_goal = True
+            self.info = {}
+
+    class _Planner:
+        grid = None
+
+        def plan(self, p, v, static, depth, active=None, t_active=0.0):
+            return _Plan(_DummyAuxTraj(duration=2.0))
+
+    class _Map:
+        static_points = np.zeros((0, 3), dtype=float)
+        static_esdf = None
+
+        def depth_occupied_cells(self):
+            return np.zeros((0, 3), dtype=float)
+
+    # Disabled Gatekeeper (default OFF) -> always None.
+    gk_off = SafetyGatekeeper(SafetyGatekeeperConfig(enabled=False))
+    gk_off._state = GatekeeperState.BACKUP_STOP
+    gk_off._aux_traj = _DummyAuxTraj()
+    tracker_off = ReplanTrajectoryTracker(
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        lambda: ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 1.0),
+        lambda _s: True,
+        [0.0, 0.0, 0.0, 1.0],
+        _Planner(),
+        _Map(),
+        safety_gatekeeper=gk_off,
+    )
+    assert tracker_off.active_aux_trajectory is None
+
+    # Enabled Gatekeeper -> returns aux traj only in BACKUP_STOP.
+    gk_on = SafetyGatekeeper(SafetyGatekeeperConfig(enabled=True))
+    tracker_on = ReplanTrajectoryTracker(
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        lambda: ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 1.0),
+        lambda _s: True,
+        [0.0, 0.0, 0.0, 1.0],
+        _Planner(),
+        _Map(),
+        safety_gatekeeper=gk_on,
+    )
+    aux = _DummyAuxTraj()
+    gk_on._aux_traj = aux
+    gk_on._state = GatekeeperState.NOMINAL
+    assert tracker_on.active_aux_trajectory is None
+    gk_on._state = GatekeeperState.BACKUP_STOP
+    assert tracker_on.active_aux_trajectory is aux
+    gk_on._state = GatekeeperState.EMERGENCY_BRAKE
+    assert tracker_on.active_aux_trajectory is None
+
+
+def test_guidance_executor_backup_trajectory_lifecycle_and_finally_clear():
+    backup_pub = MagicMock()
+    executor = GuidanceExecutor(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        clock_seconds_fn=lambda: 0.0,
+        spin_fn=lambda _dt: None,
+        logger=MagicMock(),
+        backup_trajectory_publisher=backup_pub,
+    )
+    aux = _DummyAuxTraj()
+
+    class _Tracker:
+        total_duration = 1.0
+        last_body_angular = (np.zeros(3), np.zeros(3))
+        gatekeeper_state = GatekeeperState.BACKUP_STOP
+        active_aux_trajectory = aux
+
+        def sample(self, _t):
+            return np.zeros(3), np.zeros(3), np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0])
+
+    tracker = _Tracker()
+    executor._publish_backup_trajectory_marker(tracker)
+    backup_pub.publish.assert_called_once_with(aux, GatekeeperState.BACKUP_STOP)
+
+    tracker.gatekeeper_state = GatekeeperState.NOMINAL
+    tracker.active_aux_trajectory = None
+    executor._publish_backup_trajectory_marker(tracker)
+    backup_pub.clear.assert_called_once()
+
+    # Cancel during _run_trajectory still triggers finally clear, and clear() errors do not mask.
+    backup_pub.reset_mock()
+    backup_pub.clear.side_effect = RuntimeError("clear boom")
+    status = executor._run_trajectory(
+        tracker,
+        np.array([1.0, 0.0, 0.0]),
+        lambda *_args: None,
+        lambda: True,
+    )
+    assert status == "canceled"
+    backup_pub.clear.assert_called_once()
+
+
+def test_backup_trajectory_marker_publisher_emergency_brake_sphere():
+    from visualization_msgs.msg import Marker
+    from sobits_intball2_gnc.guidance.ros.backup_trajectory_marker_publisher import (
+        EMERGENCY_BRAKE_RGBA,
+    )
+
+    node = _FakeNode()
+    pub = BackupTrajectoryMarkerPublisher(node, reference_frame="iss_body")
+    pos = np.array([1.25, -0.35, 0.42], dtype=float)
+
+    assert pub.publish(None, GatekeeperState.EMERGENCY_BRAKE, position=pos) is True
+    _, _, fake_pub = node.pubs[BACKUP_TRAJECTORY_TOPIC]
+    assert len(fake_pub.messages) == 1
+    m = fake_pub.messages[-1]
+    assert m.type == Marker.SPHERE
+    assert m.action == Marker.ADD
+    assert m.ns == BACKUP_TRAJECTORY_NS
+    assert (m.pose.position.x, m.pose.position.y, m.pose.position.z) == pytest.approx(
+        (1.25, -0.35, 0.42)
+    )
+    assert (m.color.r, m.color.g, m.color.b, m.color.a) == pytest.approx(EMERGENCY_BRAKE_RGBA)
+
+    # Returning to NOMINAL clears the sphere marker once.
+    assert pub.publish(None, GatekeeperState.NOMINAL) is True
+    assert fake_pub.messages[-1].action == Marker.DELETEALL
+
+
+def test_guidance_executor_publishes_emergency_brake_position_without_clearing():
+    backup_pub = MagicMock()
+    executor = GuidanceExecutor(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        clock_seconds_fn=lambda: 0.0,
+        spin_fn=lambda _dt: None,
+        logger=MagicMock(),
+        backup_trajectory_publisher=backup_pub,
+    )
+
+    class _Tracker:
+        gatekeeper_state = GatekeeperState.EMERGENCY_BRAKE
+        active_aux_trajectory = None
+
+    pos = np.array([0.8, 0.2, -0.1], dtype=float)
+    executor._publish_backup_trajectory_marker(_Tracker(), pos=pos)
+    backup_pub.clear.assert_not_called()
+    backup_pub.publish.assert_called_once()
+    call_args, call_kwargs = backup_pub.publish.call_args
+    assert call_args == (None, GatekeeperState.EMERGENCY_BRAKE)
+    np.testing.assert_allclose(call_kwargs["position"], pos)

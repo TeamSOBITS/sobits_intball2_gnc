@@ -56,3 +56,77 @@ def test_controller_selects_jaxa_launch_file():
 def test_unknown_or_retired_controller_is_an_error(controller):
     with pytest.raises(ValueError):
         included_file(load(), controller)
+
+
+def test_override_params_file_declared_and_forwarded(monkeypatch, tmp_path):
+    mod = load()
+    fake_urdf_dir = tmp_path / "urdf"
+    fake_urdf_dir.mkdir()
+    (fake_urdf_dir / "iss.urdf").write_text("<robot name='iss'/>", encoding="utf-8")
+    (fake_urdf_dir / "ib2.urdf").write_text("<robot name='ib2'/>", encoding="utf-8")
+
+    def fake_share(pkg):
+        if pkg == "intball2_programs":
+            return str(tmp_path)
+        if pkg == "sobits_intball2_gnc":
+            return PKG_ROOT
+        raise KeyError(pkg)
+
+    monkeypatch.setattr(mod, "get_package_share_directory", fake_share)
+    desc = mod.generate_launch_description()
+    arg = next(a for a in desc.entities if getattr(a, "name", None) == "override_params_file")
+    assert arg.default_value[0].text == ""
+
+    context = LaunchContext()
+    context.launch_configurations.update({
+        "controller": "jaxa",
+        "use_control": "true",
+        "params_file": "/tmp/p.yaml",
+        "override_params_file": "/tmp/ovr.yaml",
+    })
+    actions = mod._control_launch(context)
+    def _eval_sub(item):
+        if isinstance(item, str):
+            return item
+        if hasattr(item, "perform"):
+            return item.perform(context)
+        return "".join(s.perform(context) if hasattr(s, "perform") else str(s) for s in item)
+
+    forwarded = {_eval_sub(k): _eval_sub(v) for k, v in actions[0].launch_arguments}
+    assert forwarded["params_file"] == "/tmp/p.yaml"
+    assert forwarded["override_params_file"] == "/tmp/ovr.yaml"
+
+
+def test_use_octomap_marker_defaults_false_and_opt_in(monkeypatch, tmp_path):
+    mod = load()
+    fake_urdf_dir = tmp_path / "urdf"
+    fake_urdf_dir.mkdir()
+    (fake_urdf_dir / "iss.urdf").write_text("<robot name='iss'/>", encoding="utf-8")
+    (fake_urdf_dir / "ib2.urdf").write_text("<robot name='ib2'/>", encoding="utf-8")
+
+    def fake_share(pkg):
+        if pkg == "intball2_programs":
+            return str(tmp_path)
+        if pkg == "sobits_intball2_gnc":
+            return PKG_ROOT
+        raise KeyError(pkg)
+
+    monkeypatch.setattr(mod, "get_package_share_directory", fake_share)
+    desc = mod.generate_launch_description()
+    arg = next(a for a in desc.entities if getattr(a, "name", None) == "use_octomap_marker")
+    assert arg.default_value[0].text == "false"
+
+    node = next(
+        a for a in desc.entities
+        if getattr(a, "node_executable", None) == "octomap_marker_publisher"
+        or getattr(a, "_Node__node_executable", None) == "octomap_marker_publisher"
+    )
+    assert node.condition is not None
+
+    ctx_default = LaunchContext()
+    ctx_default.launch_configurations["use_octomap_marker"] = arg.default_value[0].text
+    assert node.condition.evaluate(ctx_default) is False
+
+    ctx_enabled = LaunchContext()
+    ctx_enabled.launch_configurations["use_octomap_marker"] = "true"
+    assert node.condition.evaluate(ctx_enabled) is True

@@ -149,16 +149,29 @@ def test_custom_profile_passes_through_replan_rrt_star_and_look_at_settings():
     assert kwargs["rrt_star_path_facing_max_rate_deg"] == 40.0
 
 
-def test_rrt_star_parameters_reach_execute_with_matching_defaults():
+def _execution_request_defaults():
+    import dataclasses
     import inspect
     from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
+    from sobits_intball2_gnc.guidance.params import ExecutionRequest
+
+    assert "request" in inspect.signature(GuidanceExecutor.execute).parameters
+    req = ExecutionRequest()
+    return {
+        f.name: getattr(domain, f.name)
+        for domain in (req.motion, req.planner, req.safety, req.escape_fov, req.perception)
+        for f in dataclasses.fields(domain)
+    }
+
+
+def test_rrt_star_parameters_reach_execute_with_matching_defaults():
     from sobits_intball2_gnc.guidance.executor.tracker_builder import TRAJECTORY_TRACKING_MODES
     from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
 
     assert "replan_rrt_star" in TRAJECTORY_TRACKING_MODES
     assert "jaxa_rrt" not in TRAJECTORY_TRACKING_MODES
 
-    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    accepted = _execution_request_defaults()
     rrt_params = (
         "rrt_star_lookahead_m",
         "rrt_star_ompl_solve_time_s",
@@ -174,9 +187,9 @@ def test_rrt_star_parameters_reach_execute_with_matching_defaults():
         assert "guidance." + name in GUIDANCE_PARAM_DEFAULTS
         assert name in accepted
         if name == "rrt_star_bounds":
-            assert list(accepted[name].default) == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
+            assert list(accepted[name]) == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
         else:
-            assert accepted[name].default == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
+            assert accepted[name] == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
 
     for removed in (
         "jaxa_lookahead_m",
@@ -195,26 +208,22 @@ def test_rrt_star_parameters_reach_execute_with_matching_defaults():
 
 
 def test_envelope_off_parameters_reach_execute():
-    import inspect
-    from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
     from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
-    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    accepted = _execution_request_defaults()
     for name in ("minco_envelope", "minco_accel_limit", "minco_ang_accel_limit"):
         assert name in _GOAL_EXECUTE_PARAMS and name in accepted
         assert "guidance." + name in GUIDANCE_PARAM_DEFAULTS
     assert GUIDANCE_PARAM_DEFAULTS["guidance.minco_envelope"] is True   # the envelope stays on by default
-    assert accepted["minco_accel_limit"].default == GUIDANCE_PARAM_DEFAULTS["guidance.minco_accel_limit"]
-    assert accepted["minco_ang_accel_limit"].default == GUIDANCE_PARAM_DEFAULTS["guidance.minco_ang_accel_limit"]
+    assert accepted["minco_accel_limit"] == GUIDANCE_PARAM_DEFAULTS["guidance.minco_accel_limit"]
+    assert accepted["minco_ang_accel_limit"] == GUIDANCE_PARAM_DEFAULTS["guidance.minco_ang_accel_limit"]
 
 
 def test_obstacle_lbfgs_delta_reaches_execute_and_the_avoidance_profile_sets_it():
-    import inspect
-    from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
     from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
-    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    accepted = _execution_request_defaults()
     assert "minco_obstacle_lbfgs_delta" in _GOAL_EXECUTE_PARAMS
     default = GUIDANCE_PARAM_DEFAULTS["guidance.minco_obstacle_lbfgs_delta"]
-    assert accepted["minco_obstacle_lbfgs_delta"].default == default
+    assert accepted["minco_obstacle_lbfgs_delta"] == default
     _profile, _mode, kwargs = goal_motion_profile(_node("avoidance"))
     assert kwargs["minco_obstacle_lbfgs_delta"] == default
     _profile, _mode, kwargs = goal_motion_profile(
@@ -231,23 +240,19 @@ def test_avoidance_profile_brings_the_envelope_back_on_unless_overridden():
 
 
 def test_min_snap_parameters_reach_execute_with_matching_defaults():
-    import inspect
-    from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
     from sobits_intball2_gnc.guidance.executor.tracker_builder import TRAJECTORY_TRACKING_MODES
     from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
-    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    accepted = _execution_request_defaults()
     for name in ("min_snap_order", "min_snap_optimize_segment_times"):
         assert name in _GOAL_EXECUTE_PARAMS
-        assert accepted[name].default == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
+        assert accepted[name] == GUIDANCE_PARAM_DEFAULTS["guidance." + name]
     assert "static_min_snap" in TRAJECTORY_TRACKING_MODES
 
 
 def test_deprecated_face_travel_params_are_removed():
-    import inspect
-    from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
     from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
 
-    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    accepted = _execution_request_defaults()
     for removed in ("minco_replan_face_travel", "face_travel_camera"):
         assert "guidance." + removed not in GUIDANCE_PARAM_DEFAULTS
         assert removed not in _GOAL_EXECUTE_PARAMS
@@ -257,11 +262,9 @@ def test_deprecated_face_travel_params_are_removed():
 
 
 def test_look_at_parameters_reach_execute_and_default_align_at_arrival_off():
-    import inspect
-    from sobits_intball2_gnc.guidance.executor.guidance_executor import GuidanceExecutor
     from sobits_intball2_gnc.guidance.guidance_params import _GOAL_EXECUTE_PARAMS
 
-    accepted = inspect.signature(GuidanceExecutor.execute).parameters
+    accepted = _execution_request_defaults()
     for name in ("look_at_target_frame", "look_at_target_position", "look_at_camera"):
         assert name in _GOAL_EXECUTE_PARAMS
         assert "guidance." + name in GUIDANCE_PARAM_DEFAULTS

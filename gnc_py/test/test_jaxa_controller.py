@@ -12,14 +12,14 @@ import pytest
 import yaml
 from scipy.spatial.transform import Rotation
 
-from sobits_intball2_gnc.control.utils.jaxa_control_params import (
+from sobits_intball2_gnc.control.controllers.jaxa_control_params import (
     inertia_rows,
     load_jaxa_control,
     make_attitude_controller,
     make_position_controller,
     make_thrust_allocator,
 )
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 
 CONFIG = os.path.join(os.path.dirname(__file__), "..", "config")
 CFG = load_jaxa_control(os.path.join(CONFIG, "jaxa_control.yaml"))

@@ -1,7 +1,7 @@
 """Unit tests for ThrustAllocator (plain-value constructor, no ROS)."""
 import math
 
-from sobits_intball2_gnc.control.utils.thrust_allocator import (
+from sobits_intball2_gnc.control.allocators.thrust_allocator import (
     DEFAULT_FAN_POSITIONS,
     DEFAULT_FAN_VECTORS,
     ThrustAllocator,

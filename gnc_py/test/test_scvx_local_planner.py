@@ -7,7 +7,7 @@ import pytest
 from scipy.spatial import cKDTree
 
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_envelope_halfspaces
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 
 from sobits_intball2_gnc.guidance.planners.scvx.scvx_local_planner import (
     ScvxConfig,

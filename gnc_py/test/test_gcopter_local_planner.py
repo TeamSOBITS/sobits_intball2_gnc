@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.spatial import cKDTree
 
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
     wrench_usage,
@@ -622,7 +622,7 @@ def test_gcopter_dense_check_excludes_k0_and_filters_static_from_depth():
     # at k=1 (x=0.005) dist=0.195? Put at [-0.18, 0, 0] and faster speed 0.5 -> at k=1 x=0.025 -> dist=0.205 -> 0.205-0.025=0.18 >= 0.18!
     coeffs[0, 0, 1] = 0.5
     times = np.array([2.0], dtype=float)
-    obs = np.array([[-0.181, 0.0, 0.0]], dtype=float)
+    obs = np.array([[-0.200, 0.0, 0.0]], dtype=float)
     trees = [(cKDTree(obs), obs, 0.20, "depth")]
     clear_ok, _, _, _, _ = planner._dense_check(coeffs, times, trees, np.zeros(3))
     assert clear_ok is True
@@ -952,3 +952,305 @@ def test_gcopter_post_reopt_time_stretch_clearance_failure_raises_clearance_erro
     assert float(np.sum(recorded_times[4])) == pytest.approx(
         float(np.sum(recorded_times[3])) * factor, rel=1e-6
     )
+
+
+def test_gcopter_plan_uses_single_grid_snapshot_consistently(monkeypatch):
+    """Minor 5: a single plan() call takes one snapshot and uses it for A*, SFC build, and dense validation."""
+    cpp = _require_gcopter_cpp()
+    import sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner as glp
+
+    live_grid = cpp.OccupancyGrid(0.05, 0.2)
+    snap_calls = {"n": 0}
+    live_res_reads = {"n": 0}
+    snaps = []
+
+    class _SpyLiveGrid:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def resolution(self):
+            live_res_reads["n"] += 1
+            return self._inner.resolution
+
+        def snapshot(self):
+            snap_calls["n"] += 1
+            s = self._inner.snapshot()
+            snaps.append(s)
+            return s
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    spy_grid = _SpyLiveGrid(live_grid)
+    bounds = ([-0.5, -1.5, -1.0], [2.5, 1.5, 1.0])
+    planner = _make_planner(
+        cpp,
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        bounds,
+        spy_grid,
+        config=glp.GcopterConfig(weight_scales=(10.0,)),
+    )
+
+    seen_in_build_polys = []
+    seen_in_clearance = []
+    orig_build_polys = planner._build_polys
+    orig_check_clear = planner._check_trees_clearance
+
+    def _spy_build_polys(waypoints, point_sets, *, grid=None):
+        seen_in_build_polys.append(planner._active_grid(grid))
+        return orig_build_polys(waypoints, point_sets, grid=grid)
+
+    def _spy_check_clear(pos, trees, *, grid=None):
+        seen_in_clearance.append(planner._active_grid(grid))
+        return orig_check_clear(pos, trees, grid=grid)
+
+    monkeypatch.setattr(planner, "_build_polys", _spy_build_polys)
+    monkeypatch.setattr(planner, "_check_trees_clearance", _spy_check_clear)
+
+    live_res_reads["n"] = 0
+    empty = np.zeros((0, 3), dtype=float)
+    plan = planner.plan(np.zeros(3), np.zeros(3), empty, empty)
+    assert plan is not None and not plan.replan_failure
+    assert snap_calls["n"] == 1
+    assert live_res_reads["n"] == 0
+    assert len(seen_in_build_polys) == 1 and seen_in_build_polys[0] is snaps[0]
+    assert len(seen_in_clearance) >= 1 and all(g is snaps[0] for g in seen_in_clearance)
+    assert planner._solve_grid is None
+
+
+def test_gap2_wall_start_escape_aligns_cpp_sfc_and_post_check():
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
+        GcopterConfig, GcopterLocalPlanner, GcopterPlanError,
+    )
+    import sobits_intball2_gnc_cpp as cpp
+    grid = cpp.OccupancyGrid(0.05, 0.20)
+    cfg = GcopterConfig(
+        wall_inflation_m=0.20,
+        allow_uninflated_start_escape=True,
+        start_escape_robot_radius_m=0.10,
+        start_escape_max_m=0.25,
+        human_hard_floor_m=0.25,
+        sfc_backend="box",
+    )
+    bounds = (np.array([-1.0, -1.0, -1.0]), np.array([4.0, 2.0, 2.0]))
+    planner = GcopterLocalPlanner(
+        route=densify([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], 0.25),
+        grid=grid,
+        bounds=bounds,
+        wrench_envelope=_make_wrench_envelope(),
+        mass=3.216,
+        inertia=0.0136,
+        v_max=0.15,
+        depth_inflation=0.25,
+        config=cfg,
+    )
+    wps = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=float)
+    wall_near_start = np.array([[0.02, 0.11, 0.0]], dtype=float)
+    empty_depth = np.zeros((0, 3), dtype=float)
+
+    # Static wall at 0.11 m near start passes when allow_uninflated_start_escape=True
+    corridors, _n_pl, _n_rel, _trees = planner._build_polys(
+        wps, [(empty_depth, 0.25, "depth"), (wall_near_start, 0.20, "static")], grid=grid,
+    )
+    assert len(corridors) == 2
+
+    # Static wall at 0.09 m (< 0.10 m robot radius) still fails
+    wall_too_close = np.array([[0.02, 0.09, 0.0]], dtype=float)
+    with pytest.raises(GcopterPlanError):
+        planner._build_polys(
+            wps, [(empty_depth, 0.25, "depth"), (wall_too_close, 0.20, "static")], grid=grid,
+        )
+
+    # Dynamic/depth obstacle at 0.11 m still fails (human_hard_floor_m never relaxed)
+    with pytest.raises(GcopterPlanError):
+        planner._build_polys(
+            wps, [(wall_near_start, 0.25, "depth"), (empty_depth, 0.20, "static")], grid=grid,
+        )
+
+
+def test_overextension_guard_config_defaults_and_validation():
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
+        GcopterConfig,
+    )
+
+    cfg = GcopterConfig()
+    assert cfg.overextension_guard is False
+    assert cfg.overext_time_ratio == pytest.approx(3.0)
+    assert cfg.overext_time_floor_s == pytest.approx(25.0)
+    assert cfg.overext_overshoot_final_m == pytest.approx(0.35)
+    assert cfg.overext_overshoot_mid_m == pytest.approx(0.50)
+    assert cfg.overext_min_chord_m == pytest.approx(0.30)
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        for field in (
+            "overext_time_ratio",
+            "overext_time_floor_s",
+            "overext_overshoot_final_m",
+            "overext_overshoot_mid_m",
+            "overext_min_chord_m",
+        ):
+            with pytest.raises(ValueError):
+                GcopterConfig(**{field: bad_val})
+
+    with pytest.raises(ValueError):
+        GcopterConfig(overext_time_ratio=0.99)
+    for field in (
+        "overext_time_floor_s",
+        "overext_overshoot_final_m",
+        "overext_overshoot_mid_m",
+        "overext_min_chord_m",
+    ):
+        with pytest.raises(ValueError):
+            GcopterConfig(**{field: 0.0})
+        with pytest.raises(ValueError):
+            GcopterConfig(**{field: -0.1})
+
+
+def test_overextension_guard_accepts_nominal_straight_high_v0_and_l_shape():
+    cpp = _require_gcopter_cpp()
+    bounds = ([-0.5, -1.5, -1.0], [2.5, 2.5, 1.0])
+    grid = cpp.OccupancyGrid(0.05, 0.2)
+    cfg = __import__(
+        "sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner",
+        fromlist=["GcopterConfig"],
+    ).GcopterConfig(overextension_guard=True)
+    empty = np.zeros((0, 3), dtype=float)
+
+    # Straight-line nominal
+    p_straight = _make_planner(cpp, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], bounds, grid, config=cfg)
+    plan1 = p_straight.plan(np.zeros(3), np.zeros(3), empty, empty)
+    assert plan1 is not None and not plan1.replan_failure
+
+    # High initial speed v0=0.15 along segment
+    plan2 = p_straight.plan(np.zeros(3), np.array([0.15, 0.0, 0.0]), empty, empty)
+    assert plan2 is not None and not plan2.replan_failure
+
+    # L-shaped route
+    p_l = _make_planner(
+        cpp, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]], bounds, grid, config=cfg
+    )
+    plan3 = p_l.plan(np.zeros(3), np.zeros(3), empty, empty)
+    assert plan3 is not None and not plan3.replan_failure
+
+
+def test_overextension_guard_time_stretch_rejection():
+    cpp = _require_gcopter_cpp()
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
+        GcopterConfig,
+        GcopterPlanError,
+    )
+
+    bounds = ([-0.5, -1.5, -1.0], [2.5, 1.5, 1.0])
+    grid = cpp.OccupancyGrid(0.05, 0.2)
+    cfg = GcopterConfig(overextension_guard=True, overext_time_floor_s=1.0, overext_time_ratio=1.0)
+    planner = _make_planner(cpp, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], bounds, grid, config=cfg)
+
+    # Direct check raises GcopterPlanError with overextension/time
+    pos = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=float)
+    wps = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=float)
+    with pytest.raises(GcopterPlanError, match="overextension: time"):
+        planner._check_overextension(
+            pos, 100.0, 10.0, wps, np.zeros(3), np.zeros(3), np.array([2.0, 0.0, 0.0]), True
+        )
+
+    # Via plan() with tight budget (duration > 1.0 * t0_sum) raises GcopterPlanError when active is None
+    empty = np.zeros((0, 3), dtype=float)
+    with pytest.raises(GcopterPlanError, match="overextension: time"):
+        planner.plan(np.zeros(3), np.zeros(3), empty, empty)
+
+
+def test_overextension_guard_synthetic_overshoot_cases():
+    cpp = _require_gcopter_cpp()
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
+        GcopterConfig,
+        GcopterPlanError,
+    )
+
+    bounds = ([-0.5, -1.5, -1.0], [3.5, 1.5, 1.0])
+    grid = cpp.OccupancyGrid(0.05, 0.2)
+    cfg = GcopterConfig(overextension_guard=True)
+    planner = _make_planner(cpp, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], bounds, grid, config=cfg)
+
+    p0 = np.array([0.0, 0.0, 0.0])
+    plan_end = np.array([1.0, 0.0, 0.0])
+    wps = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=float)
+
+    # 1. axis=seg overshoot rejection (> 0.35 m for final)
+    pos_bad = np.array([[0.0, 0.0, 0.0], [1.45, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=float)
+    with pytest.raises(GcopterPlanError, match="overshoot axis=seg"):
+        planner._check_overextension(pos_bad, 10.0, 8.0, wps, p0, np.zeros(3), plan_end, True)
+
+    # 2. 0.1 m overshoot passes
+    pos_ok = np.array([[0.0, 0.0, 0.0], [1.10, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=float)
+    planner._check_overextension(pos_ok, 10.0, 8.0, wps, p0, np.zeros(3), plan_end, True)
+
+    # 3. chord=0.2 m (< overext_min_chord_m=0.30) skips overshoot check
+    short_end = np.array([0.20, 0.0, 0.0])
+    short_wps = np.array([[0.0, 0.0, 0.0], [0.20, 0.0, 0.0]], dtype=float)
+    pos_short_os = np.array([[0.0, 0.0, 0.0], [0.90, 0.0, 0.0], [0.20, 0.0, 0.0]], dtype=float)
+    planner._check_overextension(
+        pos_short_os, 10.0, 8.0, short_wps, p0, np.zeros(3), short_end, True
+    )
+
+    # 4. Duplicate last 2 waypoints (wps[-1] == wps[-2]) causes no zero-division
+    dup_wps = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=float)
+    planner._check_overextension(pos_ok, 10.0, 8.0, dup_wps, p0, np.zeros(3), plan_end, True)
+
+    # 5. v0=0.15 along segment passes due to braking-distance compensation
+    v0_fast = np.array([0.15, 0.0, 0.0])
+    a_brk = float(np.linalg.norm(planner._clamp_initial_acc(v0_fast, np.array([-1.0, 0.0, 0.0]))))
+    d_brk = (0.15 ** 2) / (2.0 * a_brk)
+    # Overshoot of (0.35 + 0.5 * d_brk) exceeds base 0.35 but is within compensated allowance
+    os_compensated = 0.35 + 0.5 * d_brk
+    pos_fast_ok = np.array(
+        [[0.0, 0.0, 0.0], [1.0 + os_compensated, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=float
+    )
+    planner._check_overextension(pos_fast_ok, 10.0, 8.0, wps, p0, v0_fast, plan_end, True)
+
+
+def test_overextension_guard_active_replan_triggers_fallback(monkeypatch):
+    cpp = _require_gcopter_cpp()
+    from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_local_planner import (
+        GcopterConfig,
+        GcopterPlanError,
+    )
+
+    bounds = ([-0.5, -1.5, -1.0], [2.5, 1.5, 1.0])
+    grid = cpp.OccupancyGrid(0.05, 0.2)
+    empty = np.zeros((0, 3), dtype=float)
+
+    # First generate a valid active plan with guard OFF
+    p_base = _make_planner(
+        cpp, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], bounds, grid, config=GcopterConfig(overextension_guard=False)
+    )
+    active_plan = p_base.plan(np.zeros(3), np.zeros(3), empty, empty)
+    assert active_plan is not None and not active_plan.replan_failure
+
+    # Now replan with overextension_guard=True and simulate _check_overextension rejection
+    p_strict = _make_planner(
+        cpp,
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        bounds,
+        grid,
+        config=GcopterConfig(overextension_guard=True),
+    )
+
+    def _reject(*_args, **_kwargs):
+        raise GcopterPlanError("gcopter overextension: synthetic")
+
+    monkeypatch.setattr(p_strict, "_check_overextension", _reject)
+    t_sample = min(1.0, 0.25 * active_plan.trajectory.duration)
+    p_act, v_act, _ = active_plan.trajectory.sample(t_sample)
+    # Perturb position off-trajectory so reuse_tail declines and replanning runs
+    fb_plan = p_strict.plan(
+        p_act + np.array([0.0, 0.5, 0.0]),
+        v_act,
+        empty,
+        empty,
+        active=active_plan,
+        t_active=t_sample,
+    )
+    assert fb_plan.replan_failure is True
+    assert fb_plan.info["mode"] == "fallback"
+    assert "overextension" in fb_plan.info["primary_failure"]

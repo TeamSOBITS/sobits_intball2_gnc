@@ -13,19 +13,19 @@ from sobits_intball2_gnc.control.ros.direct_force_subscriber import (
     stamp_to_ns,
     stamp_to_sec,
 )
-from sobits_intball2_gnc.control.utils.control_mode_manager import (
+from sobits_intball2_gnc.control.controllers.control_mode_manager import (
     ControlMode,
     ControlModeManager,
 )
-from sobits_intball2_gnc.control.utils.jaxa_control_params import (
+from sobits_intball2_gnc.control.controllers.jaxa_control_params import (
     load_jaxa_control,
     make_attitude_controller,
     make_position_controller,
 )
-from sobits_intball2_gnc.control.utils.tracking_controller import (
+from sobits_intball2_gnc.control.controllers.tracking_controller import (
     JaxaTrackingController,
 )
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 
 CFG = load_jaxa_control(
     os.path.join(os.path.dirname(__file__), "..", "config", "jaxa_control.yaml")

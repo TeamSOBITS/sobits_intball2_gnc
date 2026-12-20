@@ -57,11 +57,11 @@ def _stamp(sec: int, nanosec: int = 0):
     return SimpleNamespace(sec=sec, nanosec=nanosec)
 
 
-def _img(sec: int, encoding: str = "32FC1", frame_id: str = "camera_optical"):
+def _img(sec: int, encoding: str = "32FC1", frame_id: str = "camera_optical", nanosec: int = 0):
     arr = np.ones((2, 2), dtype=np.float32)
     return SimpleNamespace(
         encoding=encoding,
-        header=SimpleNamespace(stamp=_stamp(sec), frame_id=frame_id),
+        header=SimpleNamespace(stamp=_stamp(sec, nanosec), frame_id=frame_id),
         height=2,
         width=2,
         step=8,
@@ -86,34 +86,103 @@ def test_depth_subscriber_tracks_and_logs_drop_reasons(monkeypatch):
     sub._on_info(SimpleNamespace(k=[1.0, 0.0, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 1.0]))
     monkeypatch.setattr(sub, "_camera_mount", lambda _frame: None)
     sub._on_depth(_img(3))
-    # 4. Superseded (while pose is within POSE_WAIT_S) + no vehicle pose (once latest advances)
+    # 4. 2-slot _pending queue + superseded (while pose is within POSE_WAIT_S) + no vehicle pose
     monkeypatch.setattr(
         sub, "_camera_mount", lambda _frame: (np.eye(3), np.zeros(3))
     )
     tf.latest_stamp = SimpleNamespace(header=SimpleNamespace(stamp=_stamp(4)))
     sub._on_depth(_img(4))
-    assert sub._pending is not None
+    assert len(sub._pending) == 1
+    tf.latest_stamp = SimpleNamespace(header=SimpleNamespace(stamp=_stamp(4, 100_000_000)))
+    sub._on_depth(_img(4, nanosec=100_000_000))  # 2nd slot occupied, within POSE_WAIT_S (0.5s) of frame 4
+    assert len(sub._pending) == 2
+    assert "superseded" not in sub.drop_summary()
     tf.latest_stamp = SimpleNamespace(header=SimpleNamespace(stamp=_stamp(10)))
-    sub._on_depth(_img(5))  # supersedes frame 4, then frame 5 drops due to pose lag (> 0.5s behind latest=10s)
+    sub._on_depth(_img(6))  # supersedes frame 4, then frames 5 & 6 drop due to pose lag (> 0.5s behind latest=10s)
 
     assert calls == []
     assert "bad_encoding=1" in sub.drop_summary()
     assert "no_camera_info=1" in sub.drop_summary()
     assert "no_static_mount=1" in sub.drop_summary()
     assert "superseded=1" in sub.drop_summary()
-    assert "no_vehicle_pose=1" in sub.drop_summary()
+    assert "no_vehicle_pose=2" in sub.drop_summary()
 
     sub._log_stats()
     assert len(node.logger.infos) == 1
     stats_msg = node.logger.infos[0]
-    assert "0 frames integrated, 5 dropped" in stats_msg
-    assert "no_vehicle_pose=1" in stats_msg
+    assert "0 frames integrated, 6 dropped" in stats_msg
+    assert "no_vehicle_pose=2" in stats_msg
     assert "superseded=1" in stats_msg
 
     # Interval counters reset after _log_stats()
     sub._log_stats()
     assert "0 frames integrated, 0 dropped" in node.logger.infos[1]
     assert "(" not in node.logger.infos[1]
+
+
+def test_stereo_depth_subscriber_uses_08s_pose_wait(monkeypatch):
+    pytest.importorskip("rclpy")
+    from sobits_intball2_gnc.guidance.ros import depth_image_subscriber as dis
+
+    node = _FakeNode()
+    tf = _FakeTfClient(latest_stamp=SimpleNamespace(header=SimpleNamespace(stamp=_stamp(1, 0))))
+    calls = []
+    sub = dis.DepthImageSubscriber(node, tf, lambda *args: calls.append(args), source_name="stereo")
+    assert sub._pose_wait_s == pytest.approx(0.8)
+    assert sub._max_pending == 6
+
+    sub._on_info(SimpleNamespace(k=[1.0, 0.0, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 1.0]))
+    monkeypatch.setattr(sub, "_camera_mount", lambda _frame: (np.eye(3), np.zeros(3)))
+
+    # Frame at t=1.0s, latest TF at t=1.7s (0.7s lag <= 0.8s): stays queued!
+    tf.latest_stamp = SimpleNamespace(header=SimpleNamespace(stamp=_stamp(1, 700_000_000)))
+    sub._on_depth(_img(1))
+    assert len(sub._pending) == 1
+    assert "no_vehicle_pose" not in sub.drop_summary()
+
+    # Once TF at t=1.0s arrives, queued frame integrates cleanly.
+    tf.stamped = SimpleNamespace(
+        transform=SimpleNamespace(
+            rotation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+            translation=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+        )
+    )
+    sub._retry_pending()
+    assert len(calls) == 1
+    assert len(sub._pending) == 0
+
+
+def test_depth_subscriber_max_pending_defaults_by_source(monkeypatch):
+    """Stereo defaults to max_pending=6 (~300 ms burst buffer); GT/DA3 keep 2; explicit overrides win."""
+    pytest.importorskip("rclpy")
+    from sobits_intball2_gnc.guidance.ros import depth_image_subscriber as dis
+
+    node = _FakeNode()
+    tf = _FakeTfClient(latest_stamp=SimpleNamespace(header=SimpleNamespace(stamp=_stamp(10, 0))))
+    sub_gt = dis.DepthImageSubscriber(node, tf, lambda *args: None, source_name="gt")
+    sub_da3 = dis.DepthImageSubscriber(node, tf, lambda *args: None, source_name="da3")
+    sub_stereo = dis.DepthImageSubscriber(node, tf, lambda *args: None, source_name="stereo")
+    sub_stereo_explicit = dis.DepthImageSubscriber(
+        node, tf, lambda *args: None, source_name="stereo", max_pending=3
+    )
+    assert sub_gt._max_pending == 2
+    assert sub_da3._max_pending == 2
+    assert sub_stereo._max_pending == 6
+    assert sub_stereo_explicit._max_pending == 3
+
+    # 6 burst frames at 50 ms spacing queue without superseded drops on stereo; 7th supersedes oldest.
+    sub_stereo._on_info(SimpleNamespace(k=[1.0, 0.0, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 1.0]))
+    monkeypatch.setattr(sub_stereo, "_camera_mount", lambda _frame: (np.eye(3), np.zeros(3)))
+    for i in range(6):
+        ns = i * 50_000_000
+        tf.latest_stamp = SimpleNamespace(header=SimpleNamespace(stamp=_stamp(10, ns)))
+        sub_stereo._on_depth(_img(10, nanosec=ns))
+    assert len(sub_stereo._pending) == 6
+    assert "superseded" not in sub_stereo.drop_summary()
+    tf.latest_stamp = SimpleNamespace(header=SimpleNamespace(stamp=_stamp(10, 300_000_000)))
+    sub_stereo._on_depth(_img(10, nanosec=300_000_000))
+    assert len(sub_stereo._pending) == 6
+    assert "superseded=1" in sub_stereo.drop_summary()
 
 
 def test_guidance_callback_groups_are_separated():

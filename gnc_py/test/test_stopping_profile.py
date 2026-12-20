@@ -11,7 +11,7 @@ from sobits_intball2_gnc.common.utils.stopping_profile import (
     effective_tmax,
 )
 from sobits_intball2_gnc.control.utils.quat_math import geodesic_angle
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )

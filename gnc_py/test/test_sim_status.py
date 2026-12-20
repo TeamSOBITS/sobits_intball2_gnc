@@ -382,3 +382,19 @@ def test_phase4_required_nodes_other_nodes_and_new_topics():
     assert "/teleop_node" in report
     assert "/sim_status_diag" not in report
     assert "mode=DIRECT_FORCE" in report
+
+
+def test_evaluate_control_direct_duty_mode():
+    ss = _load_sim_status()
+    res = ss.evaluate_control(
+        control_node_present=True,
+        wrench_count=0,
+        window_wall_sec=3.0,
+        ctl_status_type=0,
+        observable=True,
+        duty_count=150,
+        expect_direct_duty=True,
+    )
+    assert res["authority"] == ss.GNC
+    assert res["expect_direct_duty"] is True
+    assert res["duty_rate_hz"] == pytest.approx(50.0)

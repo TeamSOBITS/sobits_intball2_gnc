@@ -4,11 +4,9 @@ import os
 import numpy as np
 import pytest
 
-from sobits_intball2_gnc.guidance.search.obstacle_map import (
-    ObstacleMap,
-    ObstacleSnapshot,
-    StaticEsdfMap,
-)
+from sobits_intball2_gnc.guidance.search.obstacle_map import ObstacleMap
+from sobits_intball2_gnc.guidance.search.obstacle_types import ObstacleSnapshot
+from sobits_intball2_gnc.guidance.search.static_esdf_map import StaticEsdfMap
 
 MAPS_DIR = os.path.join(os.path.dirname(__file__), "..", "maps")
 JEM_BT = os.path.join(MAPS_DIR, "jem_octomap.bt")

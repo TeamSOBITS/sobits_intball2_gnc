@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )
@@ -23,6 +23,7 @@ from sobits_intball2_gnc.guidance.guidance_params import (
     MOTION_PROFILES,
     goal_motion_profile,
 )
+from sobits_intball2_gnc.guidance.params import ExecutionRequest
 
 
 class _DummyLogger:
@@ -182,10 +183,13 @@ def test_replan_rrt_star_raises_install_hint_when_ompl_missing(monkeypatch):
         [0.0, 0.0, 0.0, 1.0],
         feedback_cb=lambda *a: None,
         is_cancel_requested=lambda: False,
-        face_travel=True,
-        pre_align=False,
-        align_at_arrival=False,
-        trajectory_tracking_mode="replan_rrt_star",
+        request=ExecutionRequest.from_kwargs(
+            face_travel=True,
+            pre_align=False,
+            align_at_arrival=False,
+            global_planner="straight",
+            trajectory_tracking_mode="replan_rrt_star",
+        ),
     )
     assert status == STATUS_PLANNING_FAILED
     assert any("install_scripts/ompl_rrt.sh" in err for err in logger.errors)
@@ -208,12 +212,14 @@ def test_fast_avoidance_and_custom_profiles_work_without_ompl(monkeypatch):
         ("avoidance", {"global_planner": "straight", "minco_obstacle_avoidance": False}),
         ("custom", {
             "attitude_reference_mode": "fixed",
+            "global_planner": "straight",
             "trajectory_tracking_mode": "static_min_snap",
             "pre_align": False,
             "align_at_arrival": False,
         }),
         ("custom", {
             "attitude_reference_mode": "fixed",
+            "global_planner": "straight",
             "trajectory_tracking_mode": "static_minco",
             "pre_align": False,
             "align_at_arrival": False,
@@ -251,9 +257,11 @@ def test_fast_avoidance_and_custom_profiles_work_without_ompl(monkeypatch):
             [0.0, 0.0, 0.0, 1.0],
             feedback_cb=lambda *a: None,
             is_cancel_requested=lambda: False,
-            face_travel=(attitude_mode == "face_travel"),
-            attitude_mode=attitude_mode,
-            **kwargs,
+            request=ExecutionRequest.from_kwargs(
+                face_travel=attitude_mode == "face_travel",
+                attitude_mode=attitude_mode,
+                **kwargs,
+            ),
         )
         assert status == STATUS_SUCCESS, (
             f"profile={profile_name} mode={kwargs['trajectory_tracking_mode']} failed without OMPL"

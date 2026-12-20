@@ -86,3 +86,23 @@ def test_list_mode_does_not_signal():
     finally:
         p.kill()
         p.wait()
+
+
+def test_default_nodes_cover_gnc_bringup_companions_without_matching_unrelated():
+    procs = {
+        10: ["rviz2", "-d", "gnc.rviz", "--ros-args", "-r", "__node:=gnc_rviz"],
+        11: ["rviz2", "-d", "other.rviz", "--ros-args", "-r", "__node:=other_rviz"],
+        12: ["python3", "/opt/ws/bin/location_broadcaster", "--ros-args", "-r", "__node:=location_broadcaster"],
+        13: ["robot_state_publisher", "--ros-args", "-r", "__node:=iss_state_publisher"],
+        14: ["robot_state_publisher", "--ros-args", "-r", "__node:=ib2_state_publisher"],
+        15: ["robot_state_publisher", "--ros-args", "-r", "__node:=unrelated_rsp"],
+        16: ["python3", "/opt/ws/bin/octomap_marker_publisher"],
+    }
+    found = stop_nodes.find_targets(stop_nodes.DEFAULT_NODES, procs, set())
+    assert found == {
+        10: "gnc_rviz",
+        12: "location_broadcaster",
+        13: "iss_state_publisher",
+        14: "ib2_state_publisher",
+        16: "octomap_marker_publisher",
+    }

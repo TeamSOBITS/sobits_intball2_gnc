@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from sobits_intball2_gnc.control.utils.quat_math import geodesic_angle
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )
@@ -18,6 +18,14 @@ from sobits_intball2_gnc.guidance.executor.guidance_executor import (
     STATUS_SUCCESS,
     GuidanceExecutor,
 )
+from sobits_intball2_gnc.guidance.params import ExecutionRequest
+
+def _legacy_request(**kwargs):
+    """Build an ExecutionRequest with legacy straight/static_minco defaults for unit tests."""
+    kwargs.setdefault("trajectory_tracking_mode", "static_minco")
+    kwargs.setdefault("global_planner", "straight")
+    kwargs.setdefault("target_speed", None)
+    return ExecutionRequest.from_kwargs(**kwargs)
 
 _ALLOC = ThrustAllocator()
 WRENCH_KWARGS = {
@@ -256,11 +264,13 @@ def test_execute_face_travel_false_never_touches_checkpoints():
         align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
-    assert status == STATUS_SUCCESS
+    assert status == STATUS_ABORTED
     assert checkpoint_pub.published == []
     # q_des must stay fixed at the starting attitude throughout.
     for _p, _v, _a, q in setpoint_pub.calls:
@@ -284,9 +294,11 @@ def test_execute_face_travel_straight_leg_keeps_facing_travel_and_reaches_target
         align_pos_tolerance_m=0.05, align_pos_settle_time=0.3,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=True, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=True, align_at_arrival=False),
     )
     assert status == STATUS_SUCCESS
     assert not any("did not converge" in w for w in logger.warnings)
@@ -299,10 +311,10 @@ def test_execute_face_travel_straight_leg_keeps_facing_travel_and_reaches_target
 
 
 def test_run_trajectory_times_out_and_proceeds_when_position_never_converges():
-    """Position-error counterpart of _align_to's own timeout fallback: if TF
-    position never enters align_pos_tolerance_m after the planned duration
-    elapses, _run_trajectory must not hang forever -- it gives up after
-    align_pos_timeout and proceeds with a warning."""
+    """If TF position never enters align_pos_tolerance_m after the planned
+    duration elapses, _run_trajectory must not hang forever or falsely return
+    STATUS_SUCCESS -- it gives up after align_pos_timeout and returns
+    STATUS_ABORTED with a warning (PR-1a2a)."""
     setpoint_pub = FakeSetpointPublisher()
     logger = FakeLogger()
     tf = FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])  # never moves toward p_target
@@ -312,11 +324,13 @@ def test_run_trajectory_times_out_and_proceeds_when_position_never_converges():
         align_pos_settle_time=0.5, align_pos_timeout=0.5,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
-    assert status == STATUS_SUCCESS
+    assert status == STATUS_ABORTED
     assert any("did not converge" in w for w in logger.warnings)
 
 
@@ -360,9 +374,11 @@ def test_run_trajectory_survives_transient_tf_outage_without_losing_dwell_progre
         align_pos_settle_time=0.5, align_pos_timeout=5.0,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=is_cancel_requested,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=is_cancel_requested,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
     assert status == STATUS_SUCCESS
     assert not any("did not converge" in w for w in logger.warnings)
@@ -392,11 +408,13 @@ def test_run_trajectory_ignores_a_transient_position_pass_through():
         align_pos_settle_time=0.5, align_pos_timeout=0.5,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
-    assert status == STATUS_SUCCESS
+    assert status == STATUS_ABORTED
     assert any("did not converge" in w for w in logger.warnings)
 
 
@@ -422,9 +440,11 @@ def test_run_trajectory_restarts_settle_time_after_leaving_tolerance():
         align_pos_settle_time=0.5, align_pos_timeout=5.0,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
     assert status == STATUS_SUCCESS
     assert not any("did not converge" in w for w in logger.warnings)
@@ -448,9 +468,11 @@ def test_execute_seeds_face_travel_from_the_attitude_pre_align_reached():
         align_pos_timeout=0.1,
     )
     executor.execute(
-        [0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=True, align_at_arrival=False,
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=True, align_at_arrival=False),
     )
     assert len(checkpoint_pub.published) == 1
     assert not any("timed out" in w for w in logger.warnings)
@@ -473,9 +495,11 @@ def test_execute_cancels_mid_trajectory():
         target_speed=0.01,  # slow -> long trajectory, won't finish in a few ticks
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=is_cancel_requested,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=is_cancel_requested,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
     assert status == STATUS_CANCELED
 
@@ -487,16 +511,16 @@ def test_execute_pre_aligns_when_facing_travel_and_misaligned():
     executor = _make_executor(
         tf, FakeSetpointPublisher(), checkpoint_pub, *_make_clock(dt_per_spin=0.1),
         FakeLogger(), target_speed=1.0, align_tolerance_deg=3.0, align_timeout=0.2,
+        align_pos_tolerance_m=2.0, align_pos_settle_time=0.01,
         align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=True, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=True, align_at_arrival=False),
     )
-    # TF never reports convergence (fake doesn't move), so this times out but
-    # still proceeds -- the point being tested is that a checkpoint WAS
-    # published for the initial-tangent alignment.
     assert status == STATUS_SUCCESS
     assert len(checkpoint_pub.published) == 1
 
@@ -516,11 +540,13 @@ def test_execute_pre_aligns_even_when_target_speed_is_slow():
         align_tolerance_deg=3.0, align_timeout=0.2, align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=True, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=True, align_at_arrival=False),
     )
-    assert status == STATUS_SUCCESS
+    assert status == STATUS_ABORTED
     assert len(checkpoint_pub.published) == 1
 
 
@@ -531,12 +557,19 @@ def test_execute_skips_pre_align_when_pre_align_false():
     executor = _make_executor(
         tf, FakeSetpointPublisher(), checkpoint_pub, *_make_clock(dt_per_spin=0.1),
         FakeLogger(), target_speed=1.0, align_tolerance_deg=3.0, align_timeout=0.2,
+        align_pos_tolerance_m=2.0, align_pos_settle_time=0.01,
         align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=True, align_at_arrival=False, pre_align=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=True,
+            align_at_arrival=False,
+            pre_align=False,
+        ),
     )
     assert status == STATUS_SUCCESS
     assert checkpoint_pub.published == []
@@ -561,12 +594,15 @@ def test_align_to_ignores_a_transient_pass_through_tolerance():
         tf, FakeSetpointPublisher(), FakeCheckpointPublisher(),
         *_make_clock(dt_per_spin=0.1), logger,
         target_speed=1.0, align_tolerance_deg=3.0, align_timeout=1.0,
-        align_settle_time=0.5, align_pos_timeout=0.1,
+        align_settle_time=0.5, align_pos_tolerance_m=2.0,
+        align_pos_settle_time=0.01, align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True,
+        [1.0, 0.0, 0.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=True),
     )
     assert status == STATUS_SUCCESS
     assert any("did not converge" in w for w in logger.warnings)
@@ -596,9 +632,11 @@ def test_align_to_converges_once_settle_time_elapses():
         align_pos_tolerance_m=2.0,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True,
+        [1.0, 0.0, 0.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=True),
     )
     assert status == STATUS_SUCCESS
     assert not any("did not converge" in w for w in logger.warnings)
@@ -617,14 +655,17 @@ def test_align_to_ramps_via_slerp_when_configured():
     executor = _make_executor(
         tf, FakeSetpointPublisher(), checkpoint_pub, *_make_clock(dt_per_spin=1.0),
         FakeLogger(), target_speed=1.0, align_tolerance_deg=3.0, align_timeout=0.2,
+        align_pos_tolerance_m=2.0, align_pos_settle_time=0.01,
         align_pos_timeout=0.1,
         align_angular_speed_deg=15.0, align_angular_accel_deg=2.4,
         align_traj_publish_rate_hz=20.0,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True,
+        [1.0, 0.0, 0.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=True),
     )
     assert status == STATUS_SUCCESS
     assert len(checkpoint_pub.published) > 1
@@ -648,13 +689,16 @@ def test_align_to_skips_ramp_when_already_at_target():
     executor = _make_executor(
         tf, FakeSetpointPublisher(), checkpoint_pub, *_make_clock(dt_per_spin=0.1),
         FakeLogger(), target_speed=1.0, align_tolerance_deg=3.0, align_timeout=0.2,
+        align_pos_tolerance_m=2.0, align_pos_settle_time=0.01,
         align_pos_timeout=0.1,
         align_angular_speed_deg=15.0, align_angular_accel_deg=2.4,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True,
+        [1.0, 0.0, 0.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=True),
     )
     # cur_quat already matches arrival_target_quat within tolerance, so
     # execute() never even calls _align_to here (see the geodesic_angle
@@ -685,9 +729,11 @@ def test_align_to_ramp_respects_cancel():
         align_traj_publish_rate_hz=20.0,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=is_cancel_requested,
-        face_travel=False, align_at_arrival=True,
+        [1.0, 0.0, 0.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=is_cancel_requested,
+        request=_legacy_request(face_travel=False, align_at_arrival=True),
     )
     assert status == STATUS_CANCELED
 
@@ -699,12 +745,19 @@ def test_execute_align_at_arrival_camera_main_uses_target_orientation_as_is():
     executor = _make_executor(
         tf, FakeSetpointPublisher(), checkpoint_pub, *_make_clock(dt_per_spin=0.1),
         FakeLogger(), target_speed=1.0, align_tolerance_deg=3.0, align_timeout=0.2,
+        align_pos_tolerance_m=2.0, align_pos_settle_time=0.01,
         align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True, align_at_arrival_camera="main",
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=True,
+            align_at_arrival_camera="main",
+        ),
     )
     assert status == STATUS_SUCCESS
     assert len(checkpoint_pub.published) == 1
@@ -724,9 +777,11 @@ def test_execute_zero_translation_reorients_in_place_without_a_trajectory(face_t
         align_tolerance_deg=3.0, align_timeout=0.2, align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.003, 2.0, 3.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=face_travel, align_at_arrival=True,
+        [1.003, 2.0, 3.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=face_travel, align_at_arrival=True),
     )
     assert status == STATUS_SUCCESS
     assert setpoint_pub.calls == []
@@ -744,9 +799,11 @@ def test_execute_zero_translation_without_align_at_arrival_does_nothing():
         *_make_clock(), FakeLogger(),
     )
     status = executor.execute(
-        [0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
     assert status == STATUS_SUCCESS
     assert setpoint_pub.calls == []
@@ -760,13 +817,20 @@ def test_execute_align_at_arrival_camera_stereo_offsets_from_target_orientation(
     executor = _make_executor(
         tf, FakeSetpointPublisher(), checkpoint_pub, *_make_clock(dt_per_spin=0.1),
         FakeLogger(), target_speed=1.0, align_tolerance_deg=3.0, align_timeout=0.2,
+        align_pos_tolerance_m=2.0, align_pos_settle_time=0.01,
         align_pos_timeout=0.1,
     )
     q_target = [0.0, 0.0, 0.0, 1.0]
     status = executor.execute(
-        [1.0, 0.0, 0.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True, align_at_arrival_camera="stereo",
+        [1.0, 0.0, 0.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=True,
+            align_at_arrival_camera="stereo",
+        ),
     )
     assert status == STATUS_SUCCESS
     assert len(checkpoint_pub.published) == 1
@@ -785,12 +849,19 @@ def test_execute_align_at_arrival_unknown_camera_falls_back_to_target_orientatio
     executor = _make_executor(
         tf, FakeSetpointPublisher(), checkpoint_pub, *_make_clock(dt_per_spin=0.1),
         FakeLogger(), target_speed=1.0, align_tolerance_deg=3.0, align_timeout=0.2,
+        align_pos_tolerance_m=2.0, align_pos_settle_time=0.01,
         align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True, align_at_arrival_camera="wide",
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=True,
+            align_at_arrival_camera="wide",
+        ),
     )
     assert status == STATUS_SUCCESS
     assert len(checkpoint_pub.published) == 1
@@ -818,20 +889,24 @@ def test_execute_aborts_when_initial_tf_pose_is_stale():
     # completes normally -- staleness can only be judged relative to a
     # prior sighting.
     first_status = executor.execute(
-        [0.1, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [0.1, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
-    assert first_status == STATUS_SUCCESS
+    assert first_status == STATUS_ABORTED
 
     # Second goal: same frozen stamp, but by now well beyond
     # tf_staleness_timeout since it was first observed (the first goal's own
     # loop already advanced sim time past it) -- the initial pose fetch must
     # be rejected as stale.
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
     assert status == STATUS_ABORTED
     assert any("stale" in w for w in logger.warnings)
@@ -859,11 +934,13 @@ def test_run_trajectory_ignores_stale_tf_position_for_convergence():
         tf_staleness_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
-    assert status == STATUS_SUCCESS
+    assert status == STATUS_ABORTED
     assert any("did not converge" in w for w in logger.warnings)
 
 
@@ -886,10 +963,15 @@ def test_execute_replan_minco_mode_reaches_target():
         velocity_fn=None,
     )
     status = executor.execute(
-        [2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="replan_minco",
+        [2.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="replan_minco",
+        ),
     )
     assert status == STATUS_SUCCESS
     assert not any("falling back to 'static_minco'" in w for w in logger.warnings)
@@ -918,11 +1000,15 @@ def test_execute_replan_minco_mode_terminates_with_steady_state_offset():
         local_speed_path_publisher=local_speed_path_pub,
     )
     status = executor.execute(
-        [2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
+        [2.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
         feedback_cb=lambda *a: None,
         is_cancel_requested=lambda: clock_seconds_fn() > 300.0,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="replan_minco",
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="replan_minco",
+        ),
     )
     assert status == STATUS_SUCCESS
     assert not any("did not converge" in w for w in logger.warnings)
@@ -943,10 +1029,15 @@ def test_execute_replan_minco_mode_falls_back_to_static_without_max_accel():
         align_pos_tolerance_m=0.05, align_pos_settle_time=0.1, align_pos_timeout=1.0,
     )
     executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="replan_minco",
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="replan_minco",
+        ),
     )
     assert any(
         "replan_minco' requires max_accel" in w for w in logger.warnings
@@ -979,10 +1070,16 @@ def test_execute_replan_minco_mode_passes_via_waypoints_to_the_tracker(monkeypat
         target_speed=1.0, max_accel=0.02,
     )
     executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: True,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="replan_minco", via_waypoints=via_waypoints,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: True,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="replan_minco",
+            via_waypoints=via_waypoints,
+        ),
     )
     assert np.allclose(captured["route_waypoints"], via_waypoints)
 
@@ -1009,11 +1106,17 @@ def test_execute_replan_minco_mode_passes_local_replan_params_to_the_tracker(mon
         target_speed=1.0, max_accel=0.02,
     )
     executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: True,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="replan_minco",
-        minco_local_replan_period=0.5, minco_planning_horizon_m=1.5,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: True,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="replan_minco",
+            minco_local_replan_period=0.5,
+            minco_planning_horizon_m=1.5,
+        ),
     )
     assert captured == {"local_replan_period": 0.5, "planning_horizon_m": 1.5}
 
@@ -1041,12 +1144,17 @@ def test_execute_replan_minco_mode_passes_face_travel_speed_cap_and_async_to_the
     )
     for face_travel in (True, False):
         executor.execute(
-            [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-            feedback_cb=lambda *a: None, is_cancel_requested=lambda: True,
-            face_travel=face_travel, align_at_arrival=False,
-            trajectory_tracking_mode="replan_minco",
-            minco_local_max_vel=0.15,
-            minco_async_replan=True,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            feedback_cb=lambda *a: None,
+            is_cancel_requested=lambda: True,
+            request=_legacy_request(
+                face_travel=face_travel,
+                align_at_arrival=False,
+                trajectory_tracking_mode="replan_minco",
+                minco_local_max_vel=0.15,
+                minco_async_replan=True,
+            ),
         )
     # face_travel comes directly from the unified attitude mode (minco_replan_face_travel removed).
     assert captured == [
@@ -1086,15 +1194,23 @@ def test_execute_replan_minco_with_production_settings_faces_travel_under_speed_
     )
     target, via = [3.0, 3.0, 0.0], [[3.0, 0.0, 0.0]]
     status = executor.execute(
-        target, [0.0, 0.0, 0.0, 1.0],
+        target,
+        [0.0, 0.0, 0.0, 1.0],
         feedback_cb=lambda *a: None,
         is_cancel_requested=lambda: clock_seconds_fn() > 300.0,
-        face_travel=True, align_at_arrival=False, via_waypoints=via,
-        trajectory_tracking_mode="replan_minco",
-        minco_via_half_width=0.0, minco_attitude_resample_spacing_m=0.3,
-        minco_wrench_safety_margin=0.7, minco_local_replan_period=1.0,
-        minco_planning_horizon_m=4.0,
-        minco_local_max_vel=0.15, minco_async_replan=True,
+        request=_legacy_request(
+            face_travel=True,
+            align_at_arrival=False,
+            via_waypoints=via,
+            trajectory_tracking_mode="replan_minco",
+            minco_via_half_width=0.0,
+            minco_attitude_resample_spacing_m=0.3,
+            minco_wrench_safety_margin=0.7,
+            minco_local_replan_period=1.0,
+            minco_planning_horizon_m=4.0,
+            minco_local_max_vel=0.15,
+            minco_async_replan=True,
+        ),
     )
     assert status == STATUS_SUCCESS
     assert logger.warnings == []
@@ -1121,11 +1237,16 @@ def test_execute_replan_minco_mode_falls_back_to_static_on_non_positive_horizon(
         target_speed=1.0, max_accel=0.02,
     )
     executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: True,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="replan_minco",
-        minco_planning_horizon_m=0.0,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: True,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="replan_minco",
+            minco_planning_horizon_m=0.0,
+        ),
     )
     assert any("falling back to 'static_minco'" in w for w in logger.warnings)
 
@@ -1149,10 +1270,15 @@ def test_execute_replan_minco_mode_republishes_speed_path_preview_on_replan():
         speed_path_publisher=speed_path_pub,
     )
     status = executor.execute(
-        [5.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="replan_minco",
+        [5.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="replan_minco",
+        ),
     )
     assert status == STATUS_SUCCESS
     assert not any("did not converge" in w for w in logger.warnings)
@@ -1174,20 +1300,27 @@ def test_execute_static_mode_publishes_speed_path_preview_only_once():
         speed_path_publisher=speed_path_pub,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=False),
     )
-    assert status == STATUS_SUCCESS
+    assert status == STATUS_ABORTED
     assert len(speed_path_pub.calls) == 1
 
 
 def _execute_planning(executor, trajectory_tracking_mode="static_minco"):
     return executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode=trajectory_tracking_mode,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode=trajectory_tracking_mode,
+        ),
     )
 
 
@@ -1220,12 +1353,19 @@ def test_execute_static_minco_with_production_settings_pins_via_and_faces_travel
     )
     target, via = [1.5, 1.5, 0.0], [1.5, 0.0, 0.0]
     status = executor.execute(
-        target, [0.0, 0.0, 0.0, 1.0],
+        target,
+        [0.0, 0.0, 0.0, 1.0],
         feedback_cb=lambda *a: None,
         is_cancel_requested=lambda: clock_seconds_fn() > 300.0,
-        face_travel=True, align_at_arrival=False, via_waypoints=[via],
-        trajectory_tracking_mode="static_minco", minco_via_half_width=0.0,
-        minco_attitude_resample_spacing_m=0.3, minco_wrench_safety_margin=0.7,
+        request=_legacy_request(
+            face_travel=True,
+            align_at_arrival=False,
+            via_waypoints=[via],
+            trajectory_tracking_mode="static_minco",
+            minco_via_half_width=0.0,
+            minco_attitude_resample_spacing_m=0.3,
+            minco_wrench_safety_margin=0.7,
+        ),
     )
     assert status == STATUS_SUCCESS
     assert logger.warnings == []
@@ -1269,12 +1409,17 @@ def test_execute_static_min_snap_passes_the_via_waypoint_with_a_fixed_attitude()
     )
     target, via = [1.0, 1.0, 0.0], [1.0, 0.0, 0.0]
     status = executor.execute(
-        target, q0,
+        target,
+        q0,
         feedback_cb=lambda *a: None,
         is_cancel_requested=lambda: clock_seconds_fn() > 600.0,
-        # face_travel is ignored by static_min_snap: the attitude stays at q0
-        face_travel=True, pre_align=False, align_at_arrival=False, via_waypoints=[via],
-        trajectory_tracking_mode="static_min_snap",
+        request=_legacy_request(
+            face_travel=True,
+            pre_align=False,
+            align_at_arrival=False,
+            via_waypoints=[via],
+            trajectory_tracking_mode="static_min_snap",
+        ),
     )
     assert status == STATUS_SUCCESS
     assert logger.warnings == []
@@ -1306,10 +1451,16 @@ def test_execute_static_min_snap_fails_planning_on_coincident_waypoints():
         max_accel=0.031,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False, via_waypoints=[[0.0, 0.0, 0.0]],
-        trajectory_tracking_mode="static_min_snap",
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            via_waypoints=[[0.0, 0.0, 0.0]],
+            trajectory_tracking_mode="static_min_snap",
+        ),
     )
     assert status == STATUS_PLANNING_FAILED
     assert any("minimum snap trajectory infeasible" in e for e in logger.errors)
@@ -1331,11 +1482,17 @@ def test_execute_static_min_snap_forwards_order_and_time_optimization(monkeypatc
         max_accel=0.02,
     )
     executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="static_min_snap",
-        min_snap_order=3, min_snap_optimize_segment_times=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="static_min_snap",
+            min_snap_order=3,
+            min_snap_optimize_segment_times=False,
+        ),
     )
     assert seen == {"max_vel": 0.4, "max_accel": 0.02, "order": 3,
                     "optimize_segment_times": False}
@@ -1362,11 +1519,16 @@ def test_execute_static_min_snap_applies_dynamic_target_speed_override(monkeypat
         max_accel=0.02,
     )
     executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False,
-        trajectory_tracking_mode="static_min_snap",
-        target_speed=0.15,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            trajectory_tracking_mode="static_min_snap",
+            target_speed=0.15,
+        ),
     )
     assert seen["max_vel"] == pytest.approx(0.15)
 
@@ -1408,7 +1570,7 @@ def test_execute_replan_minco_mode_without_max_accel_falls_back_to_static_minco(
         max_accel=None, wrench_envelope=None,
     )
     # static_minco needs no max_accel, so the fallback itself succeeds.
-    assert _execute_planning(executor, "replan_minco") == "success"
+    assert _execute_planning(executor, "replan_minco") == "aborted"
     assert any("falling back to 'static_minco'" in w for w in logger.warnings)
 
 
@@ -1442,9 +1604,11 @@ def test_align_to_ignores_stale_tf_attitude_for_convergence():
         align_pos_timeout=0.1,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True,
+        [1.0, 0.0, 0.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=True),
     )
     assert status == STATUS_SUCCESS
     assert any("alignment did not converge" in w for w in logger.warnings)
@@ -1469,12 +1633,18 @@ def test_execute_via_waypoints_routes_the_planned_curve_through_the_relay_points
         FakeLogger(), target_speed=1.0, align_pos_timeout=0.1,
     )
     status = executor.execute(
-        p_target, [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=False, pre_align=False,
-        via_waypoints=via_waypoints,
+        p_target,
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=False,
+            align_at_arrival=False,
+            pre_align=False,
+            via_waypoints=via_waypoints,
+        ),
     )
-    assert status == STATUS_SUCCESS
+    assert status == STATUS_ABORTED
     positions = np.array([p for p, _v, _a, _q in setpoint_pub.calls])
     min_dist_to_via = np.min(
         np.linalg.norm(positions - np.array(via_waypoints[0]), axis=1)
@@ -1495,12 +1665,19 @@ def test_execute_pre_aligns_toward_via_waypoint_not_final_target():
     executor = _make_executor(
         tf, FakeSetpointPublisher(), checkpoint_pub, *_make_clock(dt_per_spin=0.1),
         FakeLogger(), target_speed=1.0, align_tolerance_deg=3.0, align_timeout=0.2,
+        align_pos_tolerance_m=2.0, align_pos_settle_time=0.01,
         align_pos_timeout=0.1,
     )
     status = executor.execute(
-        p_target, [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=True, align_at_arrival=False, via_waypoints=via_waypoints,
+        p_target,
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            face_travel=True,
+            align_at_arrival=False,
+            via_waypoints=via_waypoints,
+        ),
     )
     assert status == STATUS_SUCCESS
     assert len(checkpoint_pub.published) == 1
@@ -1516,7 +1693,7 @@ def test_execute_pre_aligns_toward_via_waypoint_not_final_target():
 
 def _brake_executor(tf, setpoint_pub, checkpoint_pub, logger, allocator=True,
                     vel=(0.2, 0.0, 0.0), gyro=(0.0, 0.0, 0.0)):
-    from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+    from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
     return _make_executor(
         tf, setpoint_pub, checkpoint_pub, *_make_clock(dt_per_spin=0.05), logger,
         mass=3.216, inertia=0.0136,
@@ -1611,9 +1788,12 @@ def test_execute_aligns_at_arrival_on_the_trackers_moved_goal(monkeypatch):
                         lambda p, q, cancel: aligned_at.append(np.asarray(p)) or STATUS_SUCCESS)
     q_target = [0.0, 0.0, np.sin(np.pi / 4), np.cos(np.pi / 4)]
     status = executor.execute(
-        [1.0, 0.0, 0.0], q_target,
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        face_travel=False, align_at_arrival=True)
+        [1.0, 0.0, 0.0],
+        q_target,
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(face_travel=False, align_at_arrival=True),
+    )
     assert status == STATUS_SUCCESS
     assert len(aligned_at) == 1 and np.allclose(aligned_at[0], moved_goal)
 
@@ -1745,9 +1925,11 @@ def test_execute_look_at_aborts_when_neither_frame_nor_position_is_set():
         logger,
     )
     status = executor.execute(
-        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        attitude_mode="look_at", align_at_arrival=False,
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(attitude_mode="look_at", align_at_arrival=False),
     )
     assert status == STATUS_ABORTED
     assert any("look_at" in w for w in logger.warnings)
@@ -1786,14 +1968,18 @@ def test_execute_look_at_pre_aligns_to_target_and_passes_callback_to_tracker(mon
     executor._tracker_builder.register("spy_look_at", spy_builder)
 
     status = executor.execute(
-        [2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        attitude_mode="look_at",
-        look_at_target_position=[0.0, 3.0, 0.0],
-        look_at_camera="stereo",
-        pre_align=True,
-        align_at_arrival=False,
-        trajectory_tracking_mode="spy_look_at",
+        [2.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            attitude_mode="look_at",
+            look_at_target_position=[0.0, 3.0, 0.0],
+            look_at_camera="stereo",
+            pre_align=True,
+            align_at_arrival=False,
+            trajectory_tracking_mode="spy_look_at",
+        ),
     )
     assert status == STATUS_PLANNING_FAILED
     assert captured["attitude_mode"] == "look_at"
@@ -1833,14 +2019,18 @@ def test_execute_look_at_pre_align_rotates_toward_target_before_departure():
     executor._tracker_builder.register("spy_look_at_rot", spy_builder)
 
     status = executor.execute(
-        [2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
-        feedback_cb=lambda *a: None, is_cancel_requested=lambda: False,
-        attitude_mode="look_at",
-        look_at_target_position=[0.0, 0.0, 3.0],
-        look_at_camera="main",
-        pre_align=True,
-        align_at_arrival=False,
-        trajectory_tracking_mode="spy_look_at_rot",
+        [2.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+        request=_legacy_request(
+            attitude_mode="look_at",
+            look_at_target_position=[0.0, 0.0, 3.0],
+            look_at_camera="main",
+            pre_align=True,
+            align_at_arrival=False,
+            trajectory_tracking_mode="spy_look_at_rot",
+        ),
     )
     assert status == STATUS_PLANNING_FAILED
     assert len(checkpoint_pub.published) > 0
@@ -1870,12 +2060,184 @@ def test_execute_rejects_look_at_for_direct_force_modes_before_pre_align(df_mode
         [0.0, 0.0, 0.0, 1.0],
         feedback_cb=lambda *a: None,
         is_cancel_requested=lambda: False,
-        attitude_mode="look_at",
-        look_at_target_position=[0.0, 2.0, 0.0],
-        pre_align=True,
-        trajectory_tracking_mode=df_mode,
+        request=_legacy_request(
+            attitude_mode="look_at",
+            look_at_target_position=[0.0, 2.0, 0.0],
+            pre_align=True,
+            trajectory_tracking_mode=df_mode,
+        ),
     )
     assert status == STATUS_PLANNING_FAILED
     assert not pre_align_called
     assert len(sp.calls) == 0
     assert len(cp.published) == 0
+
+
+def test_run_trajectory_nonfinite_setpoint_falls_back_to_safe_hold_and_logs_error():
+    sp = FakeSetpointPublisher()
+    logger = FakeLogger()
+    executor = _make_executor(
+        FakeTf([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]),
+        sp,
+        FakeCheckpointPublisher(),
+        *_make_clock(dt_per_spin=0.05),
+        logger,
+    )
+
+    class _NanTracker:
+        total_duration = 0.05
+        last_body_angular = (np.zeros(3), np.zeros(3))
+
+        def sample(self, _t):
+            return (
+                np.array([float("nan"), 0.0, 0.0]),
+                np.array([0.1, 0.0, 0.0]),
+                np.zeros(3),
+                np.array([0.0, 0.0, 0.0, 1.0]),
+            )
+
+        def close(self):
+            pass
+
+    executor._run_trajectory(
+        _NanTracker(),
+        np.array([1.0, 2.0, 3.0]),
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: False,
+    )
+
+    assert len(sp.calls) >= 1
+    for call in sp.calls:
+        for arr in call[:6]:
+            assert np.all(np.isfinite(arr))
+    # Safe hold setpoint zeroes vel/acc/omega/alpha.
+    np.testing.assert_allclose(sp.calls[0][0], [1.0, 2.0, 3.0])
+    np.testing.assert_allclose(sp.calls[0][1], np.zeros(3))
+    np.testing.assert_allclose(sp.calls[0][2], np.zeros(3))
+    assert any("non-finite setpoint" in msg for msg in logger.errors)
+
+
+def test_run_trajectory_cancel_and_exception_publish_stop_setpoint():
+    sp_cancel = FakeSetpointPublisher()
+    exec_cancel = _make_executor(
+        FakeTf([0.5, -0.5, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        sp_cancel,
+        FakeCheckpointPublisher(),
+        *_make_clock(dt_per_spin=0.05),
+        FakeLogger(),
+    )
+
+    class _HoldTracker:
+        total_duration = 1.0
+        last_body_angular = (np.zeros(3), np.zeros(3))
+
+        def sample(self, _t):
+            return (
+                np.array([0.5, -0.5, 1.0]),
+                np.array([0.2, 0.0, 0.0]),
+                np.array([0.05, 0.0, 0.0]),
+                np.array([0.0, 0.0, 0.0, 1.0]),
+            )
+
+        def close(self):
+            pass
+
+    status = exec_cancel._run_trajectory(
+        _HoldTracker(),
+        np.array([1.0, 0.0, 0.0]),
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: True,
+    )
+    assert status == STATUS_CANCELED
+    assert len(sp_cancel.calls) == 1
+    np.testing.assert_allclose(sp_cancel.calls[0][0], [0.5, -0.5, 1.0])
+    np.testing.assert_allclose(sp_cancel.calls[0][1], np.zeros(3))
+    np.testing.assert_allclose(sp_cancel.calls[0][2], np.zeros(3))
+
+    sp_exc = FakeSetpointPublisher()
+    exec_exc = _make_executor(
+        FakeTf([0.2, 0.3, 0.4], [0.0, 0.0, 0.0, 1.0]),
+        sp_exc,
+        FakeCheckpointPublisher(),
+        *_make_clock(dt_per_spin=0.05),
+        FakeLogger(),
+    )
+
+    class _BoomTracker:
+        total_duration = 1.0
+        last_body_angular = (np.zeros(3), np.zeros(3))
+
+        def sample(self, _t):
+            raise RuntimeError("boom")
+
+        def close(self):
+            pass
+
+    with pytest.raises(RuntimeError, match="boom"):
+        exec_exc._run_trajectory(
+            _BoomTracker(),
+            np.array([1.0, 0.0, 0.0]),
+            feedback_cb=lambda *a: None,
+            is_cancel_requested=lambda: False,
+        )
+    assert len(sp_exc.calls) == 1
+    np.testing.assert_allclose(sp_exc.calls[0][0], [0.2, 0.3, 0.4])
+    np.testing.assert_allclose(sp_exc.calls[0][1], np.zeros(3))
+    np.testing.assert_allclose(sp_exc.calls[0][2], np.zeros(3))
+
+
+def test_execute_calls_tracker_close_exactly_once():
+    close_calls = []
+
+    class _CountingTracker:
+        total_duration = 0.05
+        last_body_angular = (np.zeros(3), np.zeros(3))
+
+        def sample(self, _t):
+            return (
+                np.array([0.0, 0.0, 0.0]),
+                np.zeros(3),
+                np.zeros(3),
+                np.array([0.0, 0.0, 0.0, 1.0]),
+            )
+
+        def close(self):
+            close_calls.append(1)
+
+    executor = _make_executor(
+        FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+        FakeSetpointPublisher(),
+        FakeCheckpointPublisher(),
+        *_make_clock(dt_per_spin=0.05),
+        FakeLogger(),
+    )
+    executor._tracker_builder.register("counting_once", lambda _ctx, _opt: (_CountingTracker(), None))
+
+    status = executor.execute(
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        feedback_cb=lambda *a: None,
+        is_cancel_requested=lambda: True,
+        request=_legacy_request(trajectory_tracking_mode="counting_once"),
+    )
+    assert status == STATUS_CANCELED
+    assert len(close_calls) == 1
+
+
+def test_tf_pose_fresh_handles_sim_time_rewind():
+    clock = {"t": 10.0}
+    tf = FakeTf([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+    executor = _make_executor(
+        tf,
+        FakeSetpointPublisher(),
+        FakeCheckpointPublisher(),
+        lambda: clock["t"],
+        lambda _dt: None,
+        FakeLogger(),
+    )
+    assert executor._tf_pose_fresh(10.0) is True
+    clock["t"] = 5.0  # simulated clock rewind
+    assert executor._tf_pose_fresh(11.0) is False
+    clock["t"] = 5.1
+    assert executor._tf_pose_fresh(12.0) is True
+

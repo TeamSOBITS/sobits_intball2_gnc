@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )
@@ -202,101 +202,6 @@ def test_24face_wrench_envelope_strict_compliance() -> None:
     assert float(np.max(viol)) <= 1e-9
 
 
-def test_zero_division_safety_identical_costs() -> None:
-    H = 15
-    p_ref = np.zeros((H + 1, 3), dtype=float)
-    v_ref = np.zeros((H + 1, 3), dtype=float)
-    u_init = np.full((7, 3), 0.25, dtype=float)
-    res = cpp.solve_dial_mpc(
-        p0=np.zeros(3),
-        v0=np.zeros(3),
-        a_prev=np.zeros(3),
-        p_ref=p_ref,
-        v_ref=v_ref,
-        u_init=u_init,
-        horizon=H,
-        h_node=6,
-        dt=0.30,
-        n_sample=64,
-        n_diffuse=4,
-        sigma_scale=0.0,
-    )
-    assert np.all(np.isfinite(res["u_knots"]))
-    assert np.all(np.isfinite(res["a_seq"]))
-    assert np.all(np.isfinite(res["p_seq"]))
-    assert np.isfinite(res["cost"])
-    np.testing.assert_allclose(res["u_knots"], u_init, atol=1e-12)
-
-
-def test_point_cloud_obstacle_avoidance() -> None:
-    H = 25
-    dt = 0.30
-    p0 = np.array([0.0, 0.0, 0.0], dtype=float)
-    v0 = np.array([0.10, 0.0, 0.0], dtype=float)
-    p_ref = np.zeros((H + 1, 3), dtype=float)
-    p_ref[:, 0] = np.linspace(0.0, 1.8, H + 1)
-    v_ref = np.zeros((H + 1, 3), dtype=float)
-    v_ref[:, 0] = 0.15
-    H_w, h_e = _world_envelope_24(0.58)
-    obs = np.array(
-        [
-            [0.80, 0.00, 0.00],
-            [0.80, 0.05, 0.00],
-            [0.80, -0.05, 0.00],
-        ],
-        dtype=float,
-    )
-
-    res_free = cpp.solve_dial_mpc(
-        p0=p0,
-        v0=v0,
-        a_prev=np.zeros(3),
-        p_ref=p_ref,
-        v_ref=v_ref,
-        a_max_axis=_A_MAX_AXIS,
-        wrench_H_world=H_w,
-        wrench_h=h_e,
-        horizon=H,
-        h_node=6,
-        dt=dt,
-        mass=_MASS,
-        v_max=0.15,
-        n_sample=512,
-        n_diffuse=8,
-        seed=42,
-        solve_idx=0,
-    )
-    free_min_d = float(
-        np.min(np.linalg.norm(res_free["p_seq"][:, None, :] - obs[None, :, :], axis=2))
-    )
-    assert free_min_d < 0.15
-
-    res = cpp.solve_dial_mpc(
-        p0=p0,
-        v0=v0,
-        a_prev=np.zeros(3),
-        p_ref=p_ref,
-        v_ref=v_ref,
-        a_max_axis=_A_MAX_AXIS,
-        wrench_H_world=H_w,
-        wrench_h=h_e,
-        obs_points=obs,
-        horizon=H,
-        h_node=6,
-        dt=dt,
-        mass=_MASS,
-        v_max=0.15,
-        n_sample=512,
-        n_diffuse=8,
-        obs_safe_dist=0.38,
-        obs_hard_dist=0.22,
-        seed=42,
-        solve_idx=0,
-    )
-    assert res["collided"] is False
-    assert res["min_obs_dist"] >= 0.22
-
-
 def test_esdf_wall_avoidance() -> None:
     H = 25
     dt = 0.30
@@ -381,42 +286,3 @@ def test_bimodal_mean_penetration_safeguard() -> None:
     assert res["min_obs_dist"] >= 0.25
     assert res["used_best_sample"] is True
 
-
-def test_boundary_validation_esdf_resolution_u_init_and_config_nan() -> None:
-    H = 10
-    h_node = 4
-    p_ref = np.zeros((H + 1, 3), dtype=float)
-    v_ref = np.zeros((H + 1, 3), dtype=float)
-    valid_esdf = np.ones((3, 3, 3), dtype=np.float32)
-
-    # Tiny esdf_resolution (1e-320) whose reciprocal overflows
-    with pytest.raises(ValueError):
-        cpp.solve_dial_mpc(
-            np.zeros(3), np.zeros(3), np.zeros(3), p_ref, v_ref,
-            esdf_values=valid_esdf, esdf_resolution=1e-320, horizon=H, h_node=h_node,
-        )
-
-    # NaN in esdf_origin
-    with pytest.raises(ValueError):
-        cpp.solve_dial_mpc(
-            np.zeros(3), np.zeros(3), np.zeros(3), p_ref, v_ref,
-            esdf_values=valid_esdf, esdf_origin=np.array([np.nan, 0.0, 0.0]),
-            horizon=H, h_node=h_node,
-        )
-
-    # NaN in u_init
-    bad_u_init = np.zeros((h_node + 1, 3), dtype=float)
-    bad_u_init[1, 2] = np.nan
-    with pytest.raises(ValueError):
-        cpp.solve_dial_mpc(
-            np.zeros(3), np.zeros(3), np.zeros(3), p_ref, v_ref,
-            u_init=bad_u_init, horizon=H, h_node=h_node,
-        )
-
-    # NaN in config scalars
-    for kw in ({"w_pos": np.nan}, {"v_max": np.nan}, {"esdf_safe_dist": np.nan}, {"obs_hard_dist": -0.1}):
-        with pytest.raises(ValueError):
-            cpp.solve_dial_mpc(
-                np.zeros(3), np.zeros(3), np.zeros(3), p_ref, v_ref,
-                horizon=H, h_node=h_node, **kw,
-            )

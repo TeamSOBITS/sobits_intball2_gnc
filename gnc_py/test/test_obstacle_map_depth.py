@@ -138,3 +138,50 @@ def test_boxes_mode_has_search_bounds_for_the_reference_route():
 
 def test_no_static_map_leaves_no_search_bounds():
     assert ObstacleMap(0.1, 0.2).depth_bounds is None
+
+
+def test_clear_depth_layer_bumps_epoch_and_clears_auxiliary_invalidated():
+    m = ObstacleMap(0.1, 0.2, MAP, DEPTH_PARAMS)
+    m.integrate_depth(
+        np.full((H, W), np.inf, np.float32), F, F, C, C, R_OPT, ORIGIN, stamp=10.0
+    )
+    assert m.last_depth_stamp == 10.0
+    m._auxiliary_invalidated.add("aux_cam")
+    epoch_before = m.clear_epoch
+
+    m.clear_depth_layer()
+
+    assert m.clear_epoch == epoch_before + 1
+    assert m.last_depth_stamp is None
+    assert m.last_valid_depth_stamp is None
+    assert len(m._auxiliary_invalidated) == 0
+
+
+def test_integrate_depth_discards_stale_metadata_on_concurrent_clear(renderer):
+    m = ObstacleMap(0.1, 0.2, MAP, DEPTH_PARAMS)
+    frame = _frame(renderer, [BOX])
+    orig_integrate = m.grid.integrate_depth
+
+    real_grid = m.grid
+
+    class _RacingGrid:
+        def __getattr__(self, name):
+            return getattr(real_grid, name)
+
+        def integrate_depth(self, *args, **kwargs):
+            stats = orig_integrate(*args, **kwargs)
+            m.clear_depth_layer()
+            return stats
+
+    racing_grid = _RacingGrid()
+    m.grid = racing_grid
+    try:
+        stats = m.integrate_depth(frame, F, F, C, C, R_OPT, ORIGIN, stamp=42.0)
+    finally:
+        m.grid = real_grid
+
+    assert stats == (0, 0, 0)
+    assert m.last_depth_stamp is None
+    assert m.last_valid_depth_stamp is None
+    assert not real_grid.depth_occupied([BOX[0][0], BOX[0][1] - BOX[1][1] + 0.01, BOX[0][2]])
+

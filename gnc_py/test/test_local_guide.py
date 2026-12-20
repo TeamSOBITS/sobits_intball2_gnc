@@ -230,3 +230,239 @@ def test_walked_goal_walks_past_occupied_lookahead_and_raises_if_blocked():
     )
     with pytest.raises(LocalPlanError, match="no grid-free local goal"):
         blocked_guide.walked_goal(np.zeros(3))
+
+
+def test_local_guide_uses_grid_snapshot_without_locking_live_grid():
+    import sobits_intball2_gnc_cpp as _cpp
+
+    live_grid = _cpp.OccupancyGrid(0.05, 0.15, 0.15)
+    live_grid.add_box([0.5, 0.0, 0.0], [0.1, 0.1, 0.1])
+    live_grid.enable_depth_layer([-1.0, -1.0, -1.0], [2.0, 1.0, 1.0], init_unknown=False)
+
+    snap_calls = {"count": 0}
+    real_snapshot = live_grid.snapshot
+
+    class _SpyGrid:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def snapshot(self):
+            snap_calls["count"] += 1
+            return real_snapshot()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    spy = _SpyGrid(live_grid)
+    route = PolylineRoute(np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]))
+    bounds = (np.array([-1.0, -1.0, -1.0]), np.array([2.0, 1.0, 1.0]))
+    guide = LocalGuide(route, spy, bounds)
+    wps = guide.guide_waypoints(np.array([0.0, 0.0, 0.0]), np.array([1.2, 0.0, 0.0]))
+    assert snap_calls["count"] == 1
+    assert len(wps) >= 2
+    # Snapshot must preserve static inflation & depth layer
+    snap = live_grid.snapshot()
+    assert snap.inflated_occupied([0.5, 0.0, 0.0]) is True
+    assert snap.depth_state([0.0, 0.0, 0.0]) == 0
+
+
+def test_guide_waypoints_clearance_preserving_shortcut_uses_resolve_depth_tree_on_snapshot(monkeypatch):
+    """Minor 6: clearance_preserving_shortcut=True resolves depth tree on snapshot once outside prune loop."""
+    import sobits_intball2_gnc_cpp as _cpp
+    from sobits_intball2_gnc.guidance.planners.common import local_guide as lg_mod
+
+    live_grid = _cpp.OccupancyGrid(0.05, 0.15, 0.15)
+    live_grid.add_box([0.6, 0.0, 0.0], [0.1, 0.1, 0.1])
+    live_grid.enable_depth_layer([-1.0, -1.0, -1.0], [2.0, 1.0, 1.0], init_unknown=False)
+
+    snaps = []
+    real_snapshot = live_grid.snapshot
+
+    class _SpyGrid:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def snapshot(self):
+            s = real_snapshot()
+            snaps.append(s)
+            return s
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    spy = _SpyGrid(live_grid)
+    route = PolylineRoute(np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]))
+    bounds = (np.array([-1.0, -1.0, -1.0]), np.array([2.0, 1.0, 1.0]))
+    guide = LocalGuide(
+        route,
+        spy,
+        bounds,
+        LocalGuideConfig(clearance_preserving_shortcut=True, min_seg_len_m=0.25),
+    )
+
+    seen_grids = []
+    real_resolve = lg_mod.resolve_depth_tree
+
+    def _spy_resolve(grid, depth_points=None):
+        seen_grids.append(grid)
+        return real_resolve(grid, depth_points)
+
+    monkeypatch.setattr(lg_mod, "resolve_depth_tree", _spy_resolve)
+
+    depth_pts = np.array([[0.6, 0.0, 0.0], [0.6, 0.05, 0.0]], dtype=float)
+    wps = guide.guide_waypoints(
+        np.array([0.0, 0.0, 0.0]),
+        np.array([1.2, 0.0, 0.0]),
+        depth_points=depth_pts,
+    )
+    assert len(snaps) == 1
+    assert len(wps) >= 2
+    # resolve_depth_tree in local_guide.guide_waypoints is called once (outside prune loop) on the snapshot.
+    assert len(seen_grids) == 1
+    assert seen_grids[0] is snaps[0]
+
+
+def test_p1_guide_hysteresis_suppresses_reverse_flip_and_replans_when_blocked(monkeypatch):
+    """P1: keep safe previous guide against reverse/marginal flips, replan immediately if blocked."""
+    import sobits_intball2_gnc_cpp as _cpp
+
+    class _BoxGrid:
+        def __init__(self, boxes=None):
+            self.resolution = 0.05
+            self._boxes = list(boxes or [])
+
+        def inflated_occupied(self, pt):
+            p = np.asarray(pt, dtype=float)
+            for lo, hi in self._boxes:
+                if np.all(p >= lo) and np.all(p <= hi):
+                    return True
+            return False
+
+        def depth_occupied_cells(self):
+            return []
+
+    route = PolylineRoute([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    bounds = (np.array([-1.0, -2.0, -1.0]), np.array([4.0, 2.0, 1.0]))
+    cfg = LocalGuideConfig(guide_hysteresis_enabled=True, guide_hysteresis_improve_ratio=0.18)
+    grid = _BoxGrid()
+    guide = LocalGuide(route, grid, bounds, cfg)
+
+    prev_wps = np.array([[0.0, 0.0, 0.0], [1.0, 0.6, 0.0], [2.0, 0.0, 0.0]])
+    p0 = np.array([0.2, 0.12, 0.0])
+    goal_pt = np.array([2.0, 0.0, 0.0])
+    v_fwd = np.array([0.12, 0.06, 0.0])
+
+    # Mock GlobalAStar returning a reverse-heading path (starts backward in -x)
+    class _ReverseAStar:
+        Result = _cpp.GlobalAStar.Result
+
+        def __init__(self, *args, **kwargs):
+            self.bias_calls = []
+
+        def set_start_heading_bias(self, velocity, **kwargs):
+            self.bias_calls.append((velocity, kwargs))
+
+        def search(self, start, goal):
+            return self.Result.Success, [
+                start,
+                [start[0] - 0.5, start[1] - 0.6, 0.0],
+                [1.0, -0.6, 0.0],
+                goal,
+            ]
+
+    monkeypatch.setattr(_cpp, "GlobalAStar", _ReverseAStar)
+    # 1. Previous path is clear -> reverse flip must be suppressed
+    wps_kept = guide.guide_waypoints(p0, goal_pt, velocity=v_fwd, prev_waypoints=prev_wps)
+    d_kept = wps_kept[1] - wps_kept[0]
+    assert float(np.dot(d_kept / np.linalg.norm(d_kept), v_fwd / np.linalg.norm(v_fwd))) > 0.5
+
+    # 2. Previous path is blocked by an obstacle -> must immediately adopt new path (not prev y=+0.6)
+    blocked_grid = _BoxGrid(boxes=[(np.array([0.8, -0.1, -0.5]), np.array([1.2, 0.8, 0.5]))])
+    guide_blocked = LocalGuide(route, blocked_grid, bounds, cfg)
+    wps_new = guide_blocked.guide_waypoints(p0, goal_pt, velocity=v_fwd, prev_waypoints=prev_wps)
+    assert wps_new[1][1] < 0.0  # switched to the new unblocked branch (-y)
+
+    # 3. nearest_free soft-prefers velocity direction when start is occupied
+    occ_center = _BoxGrid(boxes=[(np.array([-0.02, -0.02, -0.02]), np.array([0.02, 0.02, 0.02]))])
+    guide_nf = LocalGuide(route, occ_center, bounds, cfg)
+    snapped = guide_nf.nearest_free(np.array([0.0, 0.0, 0.0]), velocity=np.array([0.10, 0.0, 0.0]))
+    assert snapped is not None and snapped[0] > 0.0
+
+
+def test_opus_audit_m3_m6_m7_hysteresis_and_prev_remaining():
+    class _BoxGrid:
+        resolution = 0.05
+
+        def __init__(self, boxes=()):
+            self.boxes = list(boxes)
+
+        def inflated_occupied(self, pt):
+            p = np.asarray(pt, dtype=float)
+            return any(np.all(p >= lo) and np.all(p <= hi) for lo, hi in self.boxes)
+
+        def occupied(self, pt):
+            return self.inflated_occupied(pt)
+
+        def depth_occupied_cells(self):
+            return []
+
+    route = PolylineRoute([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    bounds = (np.array([-1.0, -2.0, -1.0]), np.array([4.0, 2.0, 1.0]))
+    cfg = LocalGuideConfig(
+        guide_hysteresis_enabled=True,
+        guide_hysteresis_improve_ratio=0.18,
+        reuse_static_clearance_m=0.10,
+        shortcut_clearance_tol_m=0.03,
+        guide_reverse_min_speed_mps=0.03,
+        guide_reverse_cos_threshold=0.0,
+    )
+    grid = _BoxGrid()
+    guide = LocalGuide(route, grid, bounds, cfg)
+
+    # m7: reject previous candidate whose tail-to-goal segment is blocked
+    wall_to_goal = _BoxGrid(boxes=[(np.array([1.4, -0.2, -0.5]), np.array([1.6, 0.2, 0.5]))])
+    guide_m7 = LocalGuide(route, wall_to_goal, bounds, cfg)
+    prev_short = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    assert guide_m7._extract_prev_remaining(
+        np.array([0.0, 0.0, 0.0]), np.array([2.0, 0.0, 0.0]), prev_short, wall_to_goal
+    ) is None
+
+    # M3: adopt new path when static clearance improves significantly even if longer
+    p0 = np.array([0.0, 0.0, 0.0])
+    goal = np.array([2.0, 0.0, 0.0])
+    prev_wps = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    new_wps = np.array([[0.0, 0.0, 0.0], [1.0, 0.8, 0.0], [2.0, 0.0, 0.0]])
+    # Static point near y=0 (distance ~0.12m from prev, far from new y=0.8)
+    static_pts = np.array([[1.0, -0.12, 0.0]])
+    res_m3 = guide._apply_guide_hysteresis(
+        p0, goal, new_wps, prev_wps, velocity=np.array([0.1, 0.0, 0.0]),
+        depth_tree=None, static_points=static_pts, static_esdf=None, grid=grid,
+    )
+    assert np.allclose(res_m3, new_wps)
+
+    # m6: adopt new path when drastically shorter (<= 0.5x) even if velocity aligns with prev
+    prev_detour = np.array([[0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [2.0, 2.0, 0.0], [2.0, 0.0, 0.0]])
+    new_direct = np.array([[0.0, 0.0, 0.0], [1.0, -0.1, 0.0], [2.0, 0.0, 0.0]])
+    v_along_prev = np.array([0.0, 0.15, 0.0])  # dot(v, u_prev)=1, dot(v, u_new)<0
+    res_m6 = guide._apply_guide_hysteresis(
+        p0, goal, new_direct, prev_detour, velocity=v_along_prev,
+        depth_tree=None, static_points=None, static_esdf=None, grid=grid,
+    )
+    assert np.allclose(res_m6, new_direct)
+
+
+def test_local_guide_allows_unknown_cells_when_init_unknown_true():
+    """Pillar 4a: LocalGuide must not block on unobserved UNKNOWN cells."""
+    import sobits_intball2_gnc_cpp as _cpp
+
+    grid = _cpp.OccupancyGrid(0.05, 0.15, 0.25)
+    grid.enable_depth_layer([-1.0, -1.0, -1.0], [2.0, 1.0, 1.0], init_unknown=True)
+    assert grid.depth_state([0.5, 0.0, 0.0]) == 1
+
+    route = PolylineRoute(np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]))
+    bounds = (np.array([-1.0, -1.0, -1.0]), np.array([2.0, 1.0, 1.0]))
+    guide = LocalGuide(route, grid, bounds)
+    wps = guide.guide_waypoints(np.array([0.0, 0.0, 0.0]), np.array([1.2, 0.0, 0.0]))
+    assert len(wps) >= 2
+    assert np.allclose(wps[0], [0.0, 0.0, 0.0])
+    assert np.allclose(wps[-1], [1.2, 0.0, 0.0])

@@ -5,7 +5,7 @@ import pytest
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import wrench_envelope_halfspaces
 from sobits_intball2_gnc.guidance.planners.scp_gusto.gusto_local_planner import (
     GustoConfig,
@@ -281,8 +281,8 @@ def test_gum3_planner_escapes_1mm_initial_intrusion():
     grid = cpp.OccupancyGrid(res, 0.2)
     planner = _make_planner([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], bounds, grid)
 
-    # wall_inflation_m=0.15, half_res=0.025 -> 0.174 m center dist gives 0.149 m (1 mm intrusion).
-    static_pts = np.array([[-0.174, 0.0, 0.0]], dtype=float)
+    # Pillar 1: wall_inflation_m=0.18, static continuous (no half_res) -> 0.179 m gives 1 mm intrusion.
+    static_pts = np.array([[-0.179, 0.0, 0.0]], dtype=float)
     empty_depth = np.zeros((0, 3), dtype=float)
 
     plan = planner.plan(np.zeros(3), np.zeros(3), static_pts, empty_depth)

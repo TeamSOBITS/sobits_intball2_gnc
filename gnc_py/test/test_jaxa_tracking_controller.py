@@ -4,13 +4,13 @@ import os
 import numpy as np
 import pytest
 
-from sobits_intball2_gnc.control.utils.jaxa_control_params import (
+from sobits_intball2_gnc.control.controllers.jaxa_control_params import (
     load_jaxa_control,
     make_attitude_controller,
     make_position_controller,
     unflatten,
 )
-from sobits_intball2_gnc.control.utils.tracking_controller import (
+from sobits_intball2_gnc.control.controllers.tracking_controller import (
     JaxaTrackingController,
     ema_alpha,
 )
@@ -126,7 +126,7 @@ def test_release_drops_old_target_and_holds_the_pose_seen_next():
 
 
 def test_direct_force_sim_time_rewind_does_not_return_stale_cached_wrench():
-    from sobits_intball2_gnc.control.utils.control_mode_manager import ControlMode
+    from sobits_intball2_gnc.control.controllers.control_mode_manager import ControlMode
 
     c = make()
     # Enter DIRECT_FORCE at t=10.0 with a nonzero direct-force command.

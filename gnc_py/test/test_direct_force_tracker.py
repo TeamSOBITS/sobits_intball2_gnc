@@ -12,6 +12,7 @@ from sobits_intball2_gnc.guidance.trajectory_tracking.direct_force_tracker impor
     DirectForcePlan,
     DirectForceTracker,
 )
+from sobits_intball2_gnc.guidance.params import ExecutionRequest
 
 
 def _const_accel_plan(p0, v0, accel, t_solve, dt=0.20, horizon=10, collided=False):
@@ -564,8 +565,11 @@ def test_guidance_executor_execute_calls_tracker_close_on_exit():
         [0.0, 0.0, 0.0, 1.0],
         feedback_cb=lambda *_: None,
         is_cancel_requested=lambda: True,
-        pre_align=False,
-        align_at_arrival=False,
+        request=ExecutionRequest.from_kwargs(
+            global_planner="straight",
+            pre_align=False,
+            align_at_arrival=False,
+        ),
     )
     assert status == "canceled"
     assert tracker.closed
@@ -972,7 +976,7 @@ def test_direct_force_tracker_single_worker_age_not_degraded_h1():
 
 
 def test_direct_force_tracker_h7_continuation_rechecks_clearance_and_timeout_h2():
-    from sobits_intball2_gnc.guidance.search.obstacle_map import ObstacleSnapshot
+    from sobits_intball2_gnc.guidance.search.obstacle_types import ObstacleSnapshot
 
     class _DynamicMap:
         def __init__(self):
@@ -1038,7 +1042,7 @@ def test_direct_force_tracker_h7_continuation_rechecks_clearance_and_timeout_h2(
 
 
 def test_direct_force_tracker_stale_only_hard_cap_and_periodic_recheck_m4():
-    from sobits_intball2_gnc.guidance.search.obstacle_map import ObstacleSnapshot
+    from sobits_intball2_gnc.guidance.search.obstacle_types import ObstacleSnapshot
 
     class _DynamicMap:
         def __init__(self):

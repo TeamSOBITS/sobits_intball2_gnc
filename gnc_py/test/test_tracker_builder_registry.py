@@ -53,6 +53,7 @@ def test_default_registry_matches_trajectory_tracking_modes():
         "replan_minco",
         "replan_rrt_star",
         "replan_gcopter",
+        "replan_space_gcopter",
         "replan_gusto",
         "replan_scvx",
         "direct_dial_mpc",
@@ -401,8 +402,11 @@ def test_tracker_builder_passes_sfc_backend_to_planner_configs(monkeypatch):
         def __init__(self, *args, **kwargs):
             gcopter_captured["config"] = kwargs.get("config")
 
-    monkeypatch.setattr(tb, "_load_gcopter_planner", lambda: _FakeGcopterPlanner)
-    tb._build_replan_gcopter(ctx, {"sfc_backend": "box"})
+    from sobits_intball2_gnc.guidance.executor import direct_mpc_builders as dmb
+    from sobits_intball2_gnc.guidance.executor import replan_local_builders as rlb
+
+    monkeypatch.setattr(rlb, "_load_gcopter_planner", lambda: _FakeGcopterPlanner)
+    rlb._build_replan_gcopter(ctx, {"sfc_backend": "box"})
     assert gcopter_captured["config"] is not None
     assert gcopter_captured["config"].sfc_backend == "box"
 
@@ -415,12 +419,12 @@ def test_tracker_builder_passes_sfc_backend_to_planner_configs(monkeypatch):
 
     monkeypatch.setattr(ipc_mod, "has_ipc_mpc", lambda: True)
     monkeypatch.setattr(ipc_mod, "IpcMpcLocalPlanner", _FakeIpcPlanner)
-    tb._build_direct_ipc(ctx, {"sfc_backend": "box"})
+    dmb._build_direct_ipc(ctx, {"sfc_backend": "box"})
     assert ipc_captured["config"] is not None
     assert ipc_captured["config"].sfc_backend == "box"
 
     # 3. Invalid sfc_backend raises TrajectoryBuildError in each builder
     with pytest.raises(TrajectoryBuildError, match="guidance.gcopter_sfc_backend"):
-        tb._build_replan_gcopter(ctx, {"sfc_backend": "bogus"})
+        rlb._build_replan_gcopter(ctx, {"sfc_backend": "bogus"})
     with pytest.raises(TrajectoryBuildError, match="guidance.ipc_mpc_sfc_backend"):
-        tb._build_direct_ipc(ctx, {"sfc_backend": "bogus"})
+        dmb._build_direct_ipc(ctx, {"sfc_backend": "bogus"})
