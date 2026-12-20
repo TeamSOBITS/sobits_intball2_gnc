@@ -2,7 +2,7 @@
 """Guidance-side TF velocity estimator (ROS-agnostic, pure).
 
 Finite-difference + EMA velocity estimate, independent of
-``control.utils.trajectory_controller.TrajectoryController``'s own estimator
+``control.controllers.tracking_controller.JaxaTrackingController``'s own estimator
 (same technique, but a separate instance) -- Guidance has no velocity source
 of its own (``TfClient.get_pose()`` returns position only) and the Control
 estimator can't be reused because the two packages only have a one-way
@@ -21,6 +21,9 @@ so ``get()`` never needs a lock or sees a partially-updated estimate.
 """
 
 
+import math
+
+
 class VelocityEstimate:
     """Immutable snapshot of the latest velocity estimate.
 
@@ -31,14 +34,41 @@ class VelocityEstimate:
             the first usable sample).
         stamp: the TF stamp ``pos`` was measured at, or ``None`` before the
             first ``update()``.
+        max_dt: optional default staleness timeout [s] (mirrors
+            ``VelocityEstimator.max_dt``).
     """
 
-    __slots__ = ("pos", "vel", "stamp")
+    __slots__ = ("pos", "vel", "stamp", "max_dt")
 
-    def __init__(self, pos, vel, stamp):
+    def __init__(self, pos, vel, stamp, max_dt=None):
         self.pos = pos
         self.vel = vel
         self.stamp = stamp
+        self.max_dt = None if max_dt is None else float(max_dt)
+
+    def is_stale(self, now, timeout=None) -> bool:
+        """Return True if this estimate is uninitialized or older than ``timeout``.
+
+        ``pos is None`` or ``stamp is None`` (or non-finite ``now`` / ``stamp``)
+        are always treated as stale.
+        """
+        if self.pos is None or self.stamp is None:
+            return True
+        if now is None:
+            return True
+        try:
+            now_f = float(now)
+            stamp_f = float(self.stamp)
+        except (TypeError, ValueError):
+            return True
+        if not (math.isfinite(now_f) and math.isfinite(stamp_f)):
+            return True
+        eff_timeout = self.max_dt if timeout is None else float(timeout)
+        if eff_timeout is None:
+            return False
+        if not math.isfinite(eff_timeout) or eff_timeout < 0.0:
+            return True
+        return (now_f - stamp_f) > eff_timeout
 
 
 class VelocityEstimator:
@@ -62,7 +92,9 @@ class VelocityEstimator:
     def __init__(self, alpha=0.3, max_dt=1.0):
         self.alpha = float(alpha)
         self.max_dt = float(max_dt)
-        self._latest = VelocityEstimate(pos=None, vel=[0.0, 0.0, 0.0], stamp=None)
+        self._latest = VelocityEstimate(
+            pos=None, vel=[0.0, 0.0, 0.0], stamp=None, max_dt=self.max_dt
+        )
 
     def update(self, pos, stamp):
         """Feed one new TF sample; recompute and store the filtered estimate.
@@ -90,11 +122,18 @@ class VelocityEstimator:
                 # re-baseline on this sample and hold the last velocity.
                 vel = prev.vel
 
-        self._latest = VelocityEstimate(pos=pos, vel=vel, stamp=stamp)
+        self._latest = VelocityEstimate(
+            pos=pos, vel=vel, stamp=stamp, max_dt=self.max_dt
+        )
 
     def get(self):
         """Return the latest :class:`VelocityEstimate`. Safe from any thread."""
         return self._latest
+
+    def is_stale(self, now, timeout=None) -> bool:
+        """Return True if the latest estimate is missing or older than ``timeout``."""
+        eff_timeout = self.max_dt if timeout is None else float(timeout)
+        return self._latest.is_stale(now, timeout=eff_timeout)
 
     def set_gains(self, alpha=None, max_dt=None):
         """Update filter gains in place (Category A, see ``docs/archive/

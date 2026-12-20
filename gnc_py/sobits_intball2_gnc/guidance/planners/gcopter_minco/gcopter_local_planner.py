@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 import logging
+import math
 import time
 from typing import Any, Optional
 
@@ -30,8 +31,15 @@ from sobits_intball2_gnc.guidance.planners.gcopter_minco.gcopter_trajectory impo
 _logger = logging.getLogger(__name__)
 
 
+HOLD_CLEARANCE_VIOLATED = "HOLD_CLEARANCE_VIOLATED"
+
+
 class GcopterPlanError(LocalPlanError):
     """Raised when local GCOPTER planning fails without a reusable fallback tail."""
+
+
+class _HoldClearanceViolated(GcopterPlanError):
+    """Internal signal to return trajectory=None, failure_kind=HOLD_CLEARANCE_VIOLATED."""
 
 
 _VALID_SFC_BACKENDS = ("box", "emvp", "firi")
@@ -62,7 +70,7 @@ class GcopterConfig:
 
     # Corridor construction
     sfc_backend: str = "box"
-    wall_inflation_m: float = 0.15
+    wall_inflation_m: float = 0.18
     corridor_expand_m: float = 0.35
     influence_m: float = 0.9
     max_planes: int = 32
@@ -72,6 +80,10 @@ class GcopterConfig:
     max_iter: int = 30
     weight_scales: tuple[float, ...] = (10.0, 100.0)
     reject_colliding_plan: bool = True
+    post_check_tol_m: float = 0.001
+    allow_uninflated_start_escape: bool = True
+    start_escape_max_m: float = 0.25
+    start_escape_robot_radius_m: float = 0.10
     v_tail_ratio: float = 0.50
     dt_out: float = 0.02
     lbfgs_ftol: float = 1e-8
@@ -94,11 +106,73 @@ class GcopterConfig:
         0.122 / 3.216,
     )
 
+    # Phase 1B toggles (all default OFF to preserve v1.0 replan_gcopter bit-for-bit)
+    use_physical_stop_envelope: bool = False
+    rho_stop: float = 0.88
+    strict_hold_clearance: bool = False
+
+    # Phase 2B toggles (all default OFF to preserve v1.0 replan_gcopter bit-for-bit)
+    sfc_fallback_to_box: bool = False
+    human_hard_floor_m: float = 0.0
+    clearance_aware_astar: bool = False
+    astar_static_weight: float = 1.0
+    astar_static_radius_m: float = 0.50
+    astar_dynamic_weight: float = 4.0
+    astar_dynamic_radius_m: float = 0.80
+    clearance_preserving_shortcut: bool = False
+    shortcut_dynamic_margin_m: float = 0.40
+    shortcut_static_margin_m: float = 0.30
+    truncate_fix_stub: bool = False
+    truncate_min_stub_len_m: float = 0.10
+
+    # Phase 3B toggles (all default OFF to preserve v1.0 replan_gcopter bit-for-bit)
+    low_speed_stretch_guard: bool = False
+    guide_hysteresis_enabled: bool = False
+    guide_hysteresis_improve_ratio: float = 0.18
+    guide_reverse_cos_threshold: float = 0.0
+    guide_reverse_penalty_weight: float = 1.5
+    guide_reverse_penalty_radius_m: float = 0.60
+    guide_reverse_min_speed_mps: float = 0.03
+
+    # B1 overextension & goal overshoot guard (default OFF for v1.0 replan_gcopter bit-compatibility)
+    overextension_guard: bool = False
+    overext_time_ratio: float = 3.0
+    overext_time_floor_s: float = 25.0
+    overext_overshoot_final_m: float = 0.35
+    overext_overshoot_mid_m: float = 0.50
+    overext_min_chord_m: float = 0.30
+
     def __post_init__(self) -> None:
         if self.sfc_backend not in _VALID_SFC_BACKENDS:
             raise ValueError(
                 f"sfc_backend must be one of {_VALID_SFC_BACKENDS}, got {self.sfc_backend!r}"
             )
+        if not np.isfinite(self.rho_stop) or not (0.0 < float(self.rho_stop) <= 1.0):
+            raise ValueError(
+                f"rho_stop must be finite and in (0, 1], got {self.rho_stop!r}"
+            )
+        for name in (
+            "overext_time_ratio",
+            "overext_time_floor_s",
+            "overext_overshoot_final_m",
+            "overext_overshoot_mid_m",
+            "overext_min_chord_m",
+        ):
+            val = float(getattr(self, name))
+            if not math.isfinite(val):
+                raise ValueError(f"{name} must be finite, got {getattr(self, name)!r}")
+        if float(self.overext_time_ratio) < 1.0:
+            raise ValueError(
+                f"overext_time_ratio must be >= 1.0, got {self.overext_time_ratio!r}"
+            )
+        for name in (
+            "overext_time_floor_s",
+            "overext_overshoot_final_m",
+            "overext_overshoot_mid_m",
+            "overext_min_chord_m",
+        ):
+            if float(getattr(self, name)) <= 0.0:
+                raise ValueError(f"{name} must be > 0.0, got {getattr(self, name)!r}")
 
 
 GcopterPlan = LocalPlan
@@ -202,6 +276,8 @@ class GcopterLocalPlanner:
         v_max: float,
         depth_inflation: float,
         config: Optional[GcopterConfig] = None,
+        physical_wrench_envelope: Optional[Any] = None,
+        static_esdf: Optional[Any] = None,
     ):
         self.config = GcopterConfig() if config is None else config
         cfg = self.config
@@ -209,6 +285,9 @@ class GcopterLocalPlanner:
             raise ValueError(
                 f"sfc_backend must be one of {_VALID_SFC_BACKENDS}, got {cfg.sfc_backend!r}"
             )
+        self._static_esdf = static_esdf
+        self._last_sfc_backend = str(cfg.sfc_backend)
+        self._last_sfc_fallback_used = False
         guide_cfg = LocalGuideConfig(
             lookahead_m=cfg.lookahead_m,
             horizon_m=cfg.horizon_m,
@@ -223,6 +302,22 @@ class GcopterLocalPlanner:
             reuse_static_clearance_m=cfg.reuse_static_clearance_m,
             regen_remaining_m=cfg.regen_remaining_m,
             regen_remaining_s=cfg.regen_remaining_s,
+            clearance_aware_astar=bool(cfg.clearance_aware_astar),
+            astar_static_weight=float(cfg.astar_static_weight),
+            astar_static_radius_m=float(cfg.astar_static_radius_m),
+            astar_dynamic_weight=float(cfg.astar_dynamic_weight),
+            astar_dynamic_radius_m=float(cfg.astar_dynamic_radius_m),
+            clearance_preserving_shortcut=bool(cfg.clearance_preserving_shortcut),
+            shortcut_dynamic_margin_m=float(cfg.shortcut_dynamic_margin_m),
+            shortcut_static_margin_m=float(cfg.shortcut_static_margin_m),
+            truncate_fix_stub=bool(cfg.truncate_fix_stub),
+            truncate_min_stub_len_m=float(cfg.truncate_min_stub_len_m),
+            guide_hysteresis_enabled=bool(cfg.guide_hysteresis_enabled),
+            guide_hysteresis_improve_ratio=float(cfg.guide_hysteresis_improve_ratio),
+            guide_reverse_cos_threshold=float(cfg.guide_reverse_cos_threshold),
+            guide_reverse_penalty_weight=float(cfg.guide_reverse_penalty_weight),
+            guide_reverse_penalty_radius_m=float(cfg.guide_reverse_penalty_radius_m),
+            guide_reverse_min_speed_mps=float(cfg.guide_reverse_min_speed_mps),
         )
         self._guide = LocalGuide(route, grid, bounds, guide_cfg)
         self.route = self._guide.route
@@ -241,6 +336,26 @@ class GcopterLocalPlanner:
         ):
             raise ValueError("wrench_envelope must be finite (F (M, 6), g (M,)) with M > 0")
 
+        self._phys_env_F: Optional[np.ndarray] = None
+        self._phys_env_g: Optional[np.ndarray] = None
+        if physical_wrench_envelope is not None:
+            phys_F, phys_g = physical_wrench_envelope
+            phys_F_arr = np.asarray(phys_F, dtype=float)
+            phys_g_arr = np.asarray(phys_g, dtype=float)
+            if (
+                phys_F_arr.ndim != 2
+                or phys_F_arr.shape[1] != 6
+                or phys_g_arr.ndim != 1
+                or phys_F_arr.shape[0] != phys_g_arr.shape[0]
+                or phys_F_arr.shape[0] == 0
+                or not (np.all(np.isfinite(phys_F_arr)) and np.all(np.isfinite(phys_g_arr)))
+            ):
+                raise ValueError(
+                    "physical_wrench_envelope must be finite (F (M, 6), g (M,)) with M > 0"
+                )
+            self._phys_env_F = phys_F_arr
+            self._phys_env_g = phys_g_arr
+
         self.mass = float(mass)
         self.inertia = float(inertia)
         self.v_max = float(v_max)
@@ -249,6 +364,12 @@ class GcopterLocalPlanner:
             raise ValueError("mass, inertia, v_max must be > 0 and depth_inflation >= 0")
 
         self._a_max_axis = np.asarray(cfg.a_max_axis, dtype=float)
+
+    def _active_grid(self, grid: Any = None):
+        if grid is not None:
+            return grid
+        solve_grid = getattr(self, "_solve_grid", None)
+        return self.grid if solve_grid is None else solve_grid
 
     @property
     def grid(self):
@@ -269,31 +390,82 @@ class GcopterLocalPlanner:
         d, _ = cKDTree(static_pts).query(depth_pts)
         return depth_pts[d > tol]
 
-    def _build_polys(self, waypoints: np.ndarray, point_sets):
+    def _build_polys(self, waypoints: np.ndarray, point_sets, *, grid: Any = None):
         cfg = self.config
+        g = self._active_grid(grid)
         ps = [(np.asarray(item[0], dtype=float).reshape(-1, 3), float(item[1])) for item in point_sets]
         trees = [
             (cKDTree(pts), pts, infl, item[2] if len(item) > 2 else "")
             for (pts, infl), item in zip(ps, point_sets)
             if len(pts)
         ]
-        half_res = 0.5 * float(self.grid.resolution)
+        half_res = 0.5 * float(g.resolution)
         world_lo, world_hi = self.bounds
-        ok, err, segs, n_planes, n_relaxed = _cpp.build_corridor_planes(
-            np.asarray(waypoints, dtype=float),
-            ps,
-            float(cfg.corridor_expand_m),
-            float(cfg.influence_m),
-            int(cfg.max_planes),
-            float(cfg.plane_spacing_m),
-            "relax_skip",
-            sfc_backend=str(cfg.sfc_backend),
-            voxel_half_res_m=half_res,
-            world_lo=np.asarray(world_lo, dtype=float),
-            world_hi=np.asarray(world_hi, dtype=float),
-        )
+        def _call_corridor(backend: str):
+            kwargs = {
+                "sfc_backend": str(backend),
+                "voxel_half_res_m": half_res,
+                "world_lo": np.asarray(world_lo, dtype=float),
+                "world_hi": np.asarray(world_hi, dtype=float),
+            }
+            if float(cfg.human_hard_floor_m) > 0.0:
+                kwargs["human_hard_floor_m"] = float(cfg.human_hard_floor_m)
+                depth_indices = [
+                    i for i, item in enumerate(point_sets)
+                    if len(item) > 2 and item[2] == "depth"
+                ]
+                kwargs["human_layer_index"] = depth_indices[0] if depth_indices else -1
+            static_indices = [
+                i for i, item in enumerate(point_sets)
+                if len(item) > 2 and item[2] == "static"
+            ]
+            if static_indices:
+                kwargs["static_layer_index"] = static_indices[0]
+                if bool(getattr(cfg, "allow_uninflated_start_escape", True)) and len(waypoints) >= 2:
+                    robot_r = float(getattr(cfg, "start_escape_robot_radius_m", 0.10))
+                    escape_max = float(getattr(cfg, "start_escape_max_m", 0.25))
+                    tol = float(getattr(cfg, "post_check_tol_m", 0.001))
+                    for tree, _pts, _infl, name in trees:
+                        if name == "static":
+                            d_p0, _ = tree.query(np.asarray(waypoints[0], dtype=float).reshape(3))
+                            d_p0_f = float(d_p0)
+                            if (robot_r - tol) <= d_p0_f <= (0.125 + 1e-6):
+                                kwargs["start_escape_static_floor_m"] = robot_r
+                                kwargs["start_escape_max_m"] = escape_max
+                            break
+            return _cpp.build_corridor_planes(
+                np.asarray(waypoints, dtype=float),
+                ps,
+                float(cfg.corridor_expand_m),
+                float(cfg.influence_m),
+                int(cfg.max_planes),
+                float(cfg.plane_spacing_m),
+                "relax_skip",
+                **kwargs,
+            )
+
+        used_backend = str(cfg.sfc_backend)
+        fallback_used = False
+        try:
+            ok, err, segs, n_planes, n_relaxed = _call_corridor(used_backend)
+        except RuntimeError as exc:
+            if used_backend == "firi" and cfg.sfc_fallback_to_box:
+                _logger.warning("FIRI corridor build raised (%s); falling back to box", exc)
+                used_backend = "box"
+                fallback_used = True
+                ok, err, segs, n_planes, n_relaxed = _call_corridor("box")
+            else:
+                raise
         if not ok:
-            raise GcopterPlanError(err)
+            if used_backend == "firi" and cfg.sfc_fallback_to_box:
+                _logger.warning("FIRI corridor build failed (%s); falling back to box", err)
+                used_backend = "box"
+                fallback_used = True
+                ok, err, segs, n_planes, n_relaxed = _call_corridor("box")
+            if not ok:
+                raise GcopterPlanError(err)
+        self._last_sfc_backend = used_backend
+        self._last_sfc_fallback_used = fallback_used
 
         corridors = []
         for lo, hi, pls in segs:
@@ -337,8 +509,10 @@ class GcopterLocalPlanner:
         ez = np.cross(ex, ey)
         return np.column_stack([ex, ey, ez])
 
-    def _clamp_initial_acc(self, v0: np.ndarray, a0: np.ndarray) -> np.ndarray:
-        """Clamp world-frame initial acceleration a0 to the body-frame wrench envelope."""
+    def _clamp_acc_to_envelope(
+        self, v0: np.ndarray, a0: np.ndarray, env_F: np.ndarray, env_g: np.ndarray
+    ) -> np.ndarray:
+        """Clamp world-frame acceleration a0 to the given body-frame wrench envelope."""
         a0_arr = np.asarray(a0, dtype=float)
         if a0_arr.shape != (3,) or not np.all(np.isfinite(a0_arr)):
             return np.zeros(3, dtype=float)
@@ -349,13 +523,69 @@ class GcopterLocalPlanner:
         f_proj = project_force_to_wrench_envelope(
             f_body,
             np.zeros(3, dtype=float),
-            self._env_F,
-            self._env_g,
+            env_F,
+            env_g,
         )
         return (R @ f_proj) / self.mass
 
+    def _clamp_initial_acc(self, v0: np.ndarray, a0: np.ndarray) -> np.ndarray:
+        """Clamp world-frame initial acceleration a0 to the body-frame wrench envelope."""
+        return self._clamp_acc_to_envelope(v0, a0, self._env_F, self._env_g)
+
+    def _check_overextension(
+        self,
+        pos: np.ndarray,
+        duration: float,
+        t0_sum: float,
+        wps: np.ndarray,
+        p0: np.ndarray,
+        v0: np.ndarray,
+        plan_end: np.ndarray,
+        is_final: bool,
+    ) -> None:
+        """Reject trajectories with excessive time stretch or braking-compensated overshoot."""
+        cfg = self.config
+        t_budget = max(cfg.overext_time_floor_s, cfg.overext_time_ratio * t0_sum)
+        if duration > t_budget:
+            raise GcopterPlanError(
+                f"gcopter overextension: time {duration:.2f}s > {t_budget:.2f}s "
+                f"(t0_sum={t0_sum:.2f}s)"
+            )
+
+        seg_vec = plan_end - p0
+        chord = float(np.linalg.norm(seg_vec))
+        if chord < cfg.overext_min_chord_m:
+            return
+
+        axes = [("seg", seg_vec / chord)]
+        if len(wps) >= 2:
+            last_vec = wps[-1] - wps[-2]
+            n_last = float(np.linalg.norm(last_vec))
+            if n_last > 1e-6:
+                axes.append(("last", last_vec / n_last))
+
+        base = cfg.overext_overshoot_final_m if is_final else cfg.overext_overshoot_mid_m
+        for axis_name, u in axes:
+            os_m = max(0.0, float(np.max((pos - plan_end) @ u)))
+            v_along = max(0.0, float(v0 @ u))
+            a_brk = float(np.linalg.norm(self._clamp_initial_acc(v0, -u)))
+            if a_brk <= 1e-4:
+                a_brk = float(np.min(self._a_max_axis))
+            allow = base + (v_along ** 2) / (2.0 * max(a_brk, 1e-6))
+            if os_m > allow:
+                raise GcopterPlanError(
+                    f"gcopter overextension: overshoot axis={axis_name} "
+                    f"{os_m:.3f}m > {allow:.3f}m "
+                    f"(base={base:.3f}m, v_along={v_along:.3f}m/s, a_brk={a_brk:.4f}m/s^2)"
+                )
+
     def _face_travel_wrench6(
-        self, vel: np.ndarray, acc: np.ndarray, jrk: np.ndarray, v_eps: float = 0.05
+        self,
+        vel: np.ndarray,
+        acc: np.ndarray,
+        jrk: np.ndarray,
+        v_eps: float = 0.05,
+        low_speed_taper: bool = False,
     ) -> np.ndarray:
         # Vectorized form of minco_utils.hpp computeFaceTravelWrench6 (a per-sample
         # loop made each dense check cost ~0.2 s).
@@ -379,23 +609,92 @@ class GcopterLocalPlanner:
         v_dot_a = np.einsum("ij,ij->i", vel, acc)
         alpha_w = vxj / vr2[:, None] - (2.0 * v_dot_a / (vr2 * vr2))[:, None] * vxa
         tau_body = self.inertia * np.einsum("nji,nj->ni", R, alpha_w)
+        if low_speed_taper:
+            # Below attitude_speed_threshold (~0.015-0.02 m/s), face_travel holds
+            # attitude instead of tracking singular (v x j)/(v^2 + v_eps^2).
+            # C^1 smoothstep taper over [0.015, 0.06] m/s prevents low-speed
+            # angular-acceleration spikes during time stretching.
+            spd = np.sqrt(np.maximum(v2, 0.0))
+            v_lo = 0.015
+            v_hi = max(float(v_eps), 0.06)
+            u = np.clip((spd - v_lo) / max(v_hi - v_lo, 1e-6), 0.0, 1.0)
+            taper = u * u * (3.0 - 2.0 * u)
+            tau_body = tau_body * taper[:, None]
         return np.hstack([f_body, tau_body])
 
-    def _check_trees_clearance(self, pos: np.ndarray, trees) -> bool:
+    def _check_trees_clearance(self, pos: np.ndarray, trees, *, grid: Any = None) -> bool:
         if not trees or len(pos) == 0:
             return True
-        half_res = 0.5 * float(self.grid.resolution)
-        pos_check = pos[1:] if len(pos) > 1 else pos
-        for tree, _pts, infl, _name in trees:
-            d, _ = tree.query(pos_check)
-            if float(np.min(d)) - half_res < infl - 0.02:
+        pos_arr = np.asarray(pos, dtype=float).reshape(-1, 3)
+        g = self._active_grid(grid)
+        half_res = 0.5 * float(g.resolution)
+        tol = float(getattr(self.config, "post_check_tol_m", 0.001))
+        allow_escape = bool(getattr(self.config, "allow_uninflated_start_escape", True))
+        escape_limit = float(getattr(self.config, "start_escape_max_m", 0.25))
+        robot_r = float(getattr(self.config, "start_escape_robot_radius_m", 0.10))
+        human_floor = max(0.0, float(getattr(self.config, "human_hard_floor_m", 0.0)))
+
+        tree_evals = []
+        p0_in_inflated = False
+        for tree, _pts, infl, name in trees:
+            d, _ = tree.query(pos_arr)
+            hr = 0.0 if name == "static" else half_res
+            d_eff = np.asarray(d, dtype=float) - hr
+            infl_f = float(infl)
+            if name == "static":
+                hard_floor = min(infl_f, robot_r)
+            else:
+                hard_floor = min(infl_f, robot_r + human_floor)
+            if float(d_eff[0]) < infl_f - tol:
+                p0_in_inflated = True
+            tree_evals.append((d_eff, infl_f, hard_floor, name))
+
+        # Normal start (or escape disabled): preserve strict clearance check on pos[1:] verbatim.
+        if (not p0_in_inflated) or (not allow_escape):
+            start_idx = 1 if len(pos_arr) > 1 else 0
+            for d_eff, infl_f, _hf, _name in tree_evals:
+                if float(np.min(d_eff[start_idx:])) < infl_f - tol:
+                    return False
+            return True
+
+        # Start-escape prefix exception (mirroring reference_route.py):
+        # pos[0] is inside the inflated band; allow monotonic escape within start_escape_max_m
+        # while staying above the uninflated hard floor, then enforce strict clearance.
+        for d_eff, _infl_f, hard_floor, _name in tree_evals:
+            if float(d_eff[0]) < hard_floor - tol:
                 return False
-        return True
+        if len(pos_arr) == 1:
+            return False
+
+        escaping = True
+        s_curr = 0.0
+        for k in range(1, len(pos_arr)):
+            s_curr += float(np.linalg.norm(pos_arr[k] - pos_arr[k - 1]))
+            if escaping:
+                if all(float(d_eff[k]) >= infl_f - tol for d_eff, infl_f, _hf, _name in tree_evals):
+                    escaping = False
+                else:
+                    if s_curr > escape_limit + 1e-9:
+                        return False
+                    for d_eff, infl_f, hard_floor, _name in tree_evals:
+                        dk = float(d_eff[k])
+                        if dk < hard_floor - tol:
+                            return False
+                        d_prev = float(d_eff[k - 1])
+                        if (d_prev < infl_f - tol or dk < infl_f - tol) and dk < d_prev - tol:
+                            return False
+            else:
+                for d_eff, infl_f, _hf, _name in tree_evals:
+                    if float(d_eff[k]) < infl_f - tol:
+                        return False
+
+        return not escaping
 
     def _build_clearance_trees(
-        self, p0_arr: np.ndarray, walls: np.ndarray, depth_arr: np.ndarray
+        self, p0_arr: np.ndarray, walls: np.ndarray, depth_arr: np.ndarray, *, grid: Any = None
     ):
         cfg = self.config
+        g = self._active_grid(grid)
         lo_w = p0_arr - 3.0
         hi_w = p0_arr + 3.0
         static_near = (
@@ -404,7 +703,7 @@ class GcopterLocalPlanner:
             else walls
         )
         depth_filtered = self._filter_depth_from_static(
-            depth_arr, static_near, float(self.grid.resolution)
+            depth_arr, static_near, float(g.resolution)
         )
         point_sets = [
             (depth_filtered, self.depth_inflation, "depth"),
@@ -418,7 +717,7 @@ class GcopterLocalPlanner:
         ]
 
     def _build_hold_trajectory(
-        self, p0_arr: np.ndarray, v0_arr: np.ndarray, trees
+        self, p0_arr: np.ndarray, v0_arr: np.ndarray, trees, *, grid: Any = None
     ) -> tuple[GcopterTrajectory, np.ndarray]:
         cfg = self.config
         v_norm = float(np.linalg.norm(v0_arr))
@@ -429,7 +728,16 @@ class GcopterLocalPlanner:
             return GcopterTrajectory(hold_coeffs, np.array([hold_dur], dtype=float)), p0_arr
 
         a_dir = -v0_arr / v_norm
-        a_env_max = float(np.linalg.norm(self._clamp_initial_acc(v0_arr, a_dir)))
+        if cfg.use_physical_stop_envelope and self._phys_env_F is not None and self._phys_env_g is not None:
+            a_env_max = float(
+                np.linalg.norm(
+                    self._clamp_acc_to_envelope(
+                        v0_arr, a_dir, self._phys_env_F, self._phys_env_g * float(cfg.rho_stop)
+                    )
+                )
+            )
+        else:
+            a_env_max = float(np.linalg.norm(self._clamp_initial_acc(v0_arr, a_dir)))
         if a_env_max <= 1e-4:
             denom = float(np.max(np.abs(a_dir) / np.maximum(self._a_max_axis, 1e-9)))
             a_env_max = (1.0 / denom) if denom > 1e-9 else float(min(cfg.a_max_axis))
@@ -448,11 +756,16 @@ class GcopterLocalPlanner:
         hold_traj, p_stop = _make_brake(0.8 * a_env_max)
         t_samp = _sample_times(hold_traj.duration, 0.05)
         pos_samp, _, _ = hold_traj.sample_many(t_samp)
-        if not self._check_trees_clearance(pos_samp, trees):
+        if not self._check_trees_clearance(pos_samp, trees, grid=grid):
             hold_traj, p_stop = _make_brake(a_env_max)
             t_samp_max = _sample_times(hold_traj.duration, 0.05)
             pos_samp_max, _, _ = hold_traj.sample_many(t_samp_max)
-            if not self._check_trees_clearance(pos_samp_max, trees):
+            if not self._check_trees_clearance(pos_samp_max, trees, grid=grid):
+                if cfg.strict_hold_clearance:
+                    raise _HoldClearanceViolated(
+                        "gcopter hold brake trajectory violates obstacle clearance even at max deceleration "
+                        f"(a_env_max={a_env_max:.4f} m/s^2, v0={v_norm:.4f} m/s)"
+                    )
                 _logger.warning(
                     "gcopter hold brake trajectory violates obstacle clearance even at max deceleration "
                     "(a_env_max=%.4f m/s^2, v0=%.4f m/s)",
@@ -475,7 +788,10 @@ class GcopterLocalPlanner:
         max_spd = float(np.linalg.norm(vel_m, axis=1).max())
         acc_ratio = float(np.max(np.abs(acc_m) / self._a_max_axis))
 
-        w6 = self._face_travel_wrench6(vel_m, acc_m, jrk_m)
+        if self.config.low_speed_stretch_guard:
+            w6 = self._face_travel_wrench6(vel_m, acc_m, jrk_m, low_speed_taper=True)
+        else:
+            w6 = self._face_travel_wrench6(vel_m, acc_m, jrk_m)
         env_ratio = float(np.max(wrench_usage(self._env_F, self._env_g, w6)))
 
         # UNIFY_BODY_ENVELOPE=True: per-axis acc box does not gate dyn_ok.
@@ -484,7 +800,7 @@ class GcopterLocalPlanner:
 
     def _tail_plan(
         self,
-        tail_traj: GcopterTrajectory,
+        tail_traj: Optional[GcopterTrajectory],
         active: Optional[GcopterPlan],
         goal_point: np.ndarray,
         reaches_goal: bool,
@@ -496,6 +812,7 @@ class GcopterLocalPlanner:
         t_solve: float,
         error: Optional[str] = None,
         has_valid_tail: Optional[bool] = None,
+        failure_kind: Optional[str] = None,
     ) -> GcopterPlan:
         cfg = self.config
         info = {
@@ -503,12 +820,14 @@ class GcopterLocalPlanner:
             "status": status,
             "sfc_backend": str(cfg.sfc_backend),
             "solve_s": float(time.perf_counter() - t_solve),
-            "plan_duration_s": float(tail_traj.duration),
+            "plan_duration_s": 0.0 if tail_traj is None else float(tail_traj.duration),
             "n_depth_points": int(n_depth_points),
             "goal_point": [float(x) for x in goal_point],
             "n_waypoints": int(len(waypoints)),
             "n_planes": int(active.info.get("n_planes", 0)) if active is not None else 0,
-            "n_relaxed": int(active.info.get("n_relaxed", 0)) if active is not None else 0,
+            # Tail/fallback plans perform no new corridor relaxation; do not
+            # inherit active.info["n_relaxed"] (or per-layer counts) to avoid double-counting.
+            "n_relaxed": 0,
             "weight_scale": active.info.get("weight_scale") if active is not None else None,
             "stretch_count": 0,
             "regen_remaining_m": float(
@@ -524,6 +843,7 @@ class GcopterLocalPlanner:
             "error": error,
             **({"primary_failure": error} if error else {}),
             **({"has_valid_tail": bool(has_valid_tail)} if has_valid_tail is not None else {}),
+            **({"failure_kind": str(failure_kind)} if failure_kind else {}),
         }
         return GcopterPlan(
             trajectory=tail_traj,
@@ -534,6 +854,7 @@ class GcopterLocalPlanner:
             replan_failure=mode == "fallback",
             info=info,
             sfc_halfspaces=getattr(active, "sfc_halfspaces", None),
+            failure_kind=failure_kind,
         )
 
     def plan(
@@ -569,11 +890,15 @@ class GcopterLocalPlanner:
         depth_arr = np.asarray(depth_points, dtype=float).reshape(-1, 3)
         cfg = self.config
         t_solve = time.perf_counter()
+        snap_fn = getattr(self._guide.grid, "snapshot", None)
+        grid_snap = snap_fn() if callable(snap_fn) else self._guide.grid
+        self._solve_grid = grid_snap
 
         tail_traj, reuse_reason = self._guide.reuse_tail(
-            p0_arr, v0_arr, static_points, depth_arr, active, t_act
+            p0_arr, v0_arr, static_points, depth_arr, active, t_act, grid=grid_snap
         )
         if tail_traj is not None and active is not None:
+            self._solve_grid = None
             return self._tail_plan(
                 tail_traj,
                 active,
@@ -592,6 +917,7 @@ class GcopterLocalPlanner:
             hold_coeffs = np.zeros((1, 3, 6), dtype=float)
             hold_coeffs[0, :, 0] = p0_arr
             hold_traj = GcopterTrajectory(hold_coeffs, np.array([cfg.dt_out], dtype=float))
+            self._solve_grid = None
             return self._tail_plan(
                 hold_traj,
                 None,
@@ -607,9 +933,23 @@ class GcopterLocalPlanner:
 
         trees = None
         try:
-            goal_pt, is_final = self._guide.walked_goal(p0_arr)
-            wps = self._guide.guide_waypoints(p0_arr, goal_pt)
-            wps, truncated = self._guide.truncate_waypoints(wps)
+            goal_pt, is_final = self._guide.walked_goal(p0_arr, grid=grid_snap)
+            prev_wps = active.waypoints if (cfg.guide_hysteresis_enabled and active is not None) else None
+            guide_vel = v0_arr if cfg.guide_hysteresis_enabled else None
+            if cfg.clearance_aware_astar or cfg.clearance_preserving_shortcut or cfg.guide_hysteresis_enabled:
+                wps = self._guide.guide_waypoints(
+                    p0_arr,
+                    goal_pt,
+                    depth_points=depth_arr,
+                    static_points=walls,
+                    static_esdf=self._static_esdf,
+                    grid=grid_snap,
+                    velocity=guide_vel,
+                    prev_waypoints=prev_wps,
+                )
+            else:
+                wps = self._guide.guide_waypoints(p0_arr, goal_pt, grid=grid_snap)
+            wps, truncated = self._guide.truncate_waypoints(wps, grid=grid_snap)
             if truncated:
                 is_final = False
             plan_end = np.asarray(wps[-1], dtype=float)
@@ -636,17 +976,20 @@ class GcopterLocalPlanner:
                 else walls
             )
             depth_filtered = self._filter_depth_from_static(
-                depth_arr, static_near, float(self.grid.resolution)
+                depth_arr, static_near, float(grid_snap.resolution)
             )
             point_sets = [
                 (depth_filtered, self.depth_inflation, "depth"),
                 (static_near, cfg.wall_inflation_m, "static"),
             ]
-            corridors, n_planes, n_relaxed, trees = self._build_polys(wps, point_sets)
+            corridors, n_planes, n_relaxed, trees = self._build_polys(
+                wps, point_sets, grid=grid_snap
+            )
 
             n = len(wps) - 1
             lens = np.linalg.norm(np.diff(wps, axis=0), axis=1)
             T0 = np.maximum(2.0, lens / max(0.55 * self.v_max, 0.03))
+            t0_sum = float(np.sum(T0))
             head_pva = np.zeros((3, 3), dtype=float)
             head_pva[:, 0] = p0_arr
             head_pva[:, 1] = v0_arr
@@ -700,7 +1043,7 @@ class GcopterLocalPlanner:
                     float(self.mass),
                     float(self.inertia),
                     True,
-                    str(cfg.sfc_backend),
+                    str(self._last_sfc_backend),
                 )
                 last_status = str(st_g)
                 if not ok_g:
@@ -738,6 +1081,8 @@ class GcopterLocalPlanner:
             v_denom = max(float(self.v_max), float(np.linalg.norm(v0_arr)))
             stretch_count = 0
             prev_violation: Optional[float] = None
+            prev_T: Optional[np.ndarray] = None
+            prev_factor: float = 1.0
             for _ in range(15):
                 clear_ok, dyn_ok, max_spd, acc_r, env_r = self._dense_check(
                     coeffs, T, trees, v0_arr
@@ -750,12 +1095,54 @@ class GcopterLocalPlanner:
                     )
                 violation = max(max(0.0, max_spd / v_denom - 1.0), max(0.0, env_r - 1.0))
                 if prev_violation is not None and violation > prev_violation * 1.05 + 1e-3:
-                    raise GcopterPlanError(
-                        "gcopter time stretch diverged: violation worsened"
-                    )
+                    recovered = False
+                    if cfg.low_speed_stretch_guard and prev_T is not None:
+                        # Low-speed boundary-condition overshoot guard: retry with
+                        # damped uniform stretch and (for multi-segment plans)
+                        # tail-only stretch keeping T[0] fixed to avoid v0 jerk spikes.
+                        damped_f = 1.0 + 0.35 * max(prev_factor - 1.0, 0.05)
+                        candidates = [prev_T * damped_f]
+                        if len(prev_T) > 1:
+                            t_tail_only = prev_T.copy()
+                            t_tail_only[1:] = t_tail_only[1:] * damped_f
+                            candidates.append(t_tail_only)
+                        best_cand = None
+                        for t_try in candidates:
+                            if (
+                                not (np.all(np.isfinite(t_try)) and np.all(t_try > 0.0))
+                                or bool(np.any(t_try > cfg.t_max_s))
+                                or float(np.sum(t_try)) > cfg.t_max_s
+                            ):
+                                continue
+                            c_try = _minco_coeffs_vtail(
+                                points, t_try, v0=v0_arr, v_tail=v_tail, a0=a0_arr
+                            )
+                            if not np.all(np.isfinite(c_try)):
+                                continue
+                            cl_t, dy_t, ms_t, ar_t, er_t = self._dense_check(
+                                c_try, t_try, trees, v0_arr
+                            )
+                            if not (np.isfinite(ms_t) and np.isfinite(er_t)):
+                                continue
+                            v_t = max(max(0.0, ms_t / v_denom - 1.0), max(0.0, er_t - 1.0))
+                            if best_cand is None or v_t < best_cand[0]:
+                                best_cand = (v_t, t_try, c_try, cl_t, dy_t, ms_t, ar_t, er_t)
+                        if best_cand is not None and best_cand[0] <= prev_violation * 1.05 + 1e-3:
+                            violation, T, coeffs, clear_ok, dyn_ok, max_spd, acc_r, env_r = best_cand
+                            recovered = True
+                            if dyn_ok:
+                                break
+                    if not recovered:
+                        raise GcopterPlanError(
+                            "gcopter time stretch diverged: violation worsened"
+                        )
                 prev_violation = violation
 
                 factor = max(1.0, max_spd / v_denom, np.sqrt(max(env_r, 0.0))) * 1.03
+                if cfg.low_speed_stretch_guard:
+                    factor = min(factor, 1.35)
+                prev_T = T.copy()
+                prev_factor = float(factor)
                 T = T * factor
                 if (
                     not (np.all(np.isfinite(T)) and np.all(T > 0.0))
@@ -831,7 +1218,7 @@ class GcopterLocalPlanner:
                     float(self.mass),
                     float(self.inertia),
                     True,
-                    str(cfg.sfc_backend),
+                    str(self._last_sfc_backend),
                 )
                 if ok_r:
                     T_r = np.asarray(opt_T_r, dtype=float)
@@ -855,6 +1242,8 @@ class GcopterLocalPlanner:
                         )
                         if not dyn_ok:
                             reopt_prev_violation: Optional[float] = None
+                            reopt_prev_T: Optional[np.ndarray] = None
+                            reopt_prev_factor: float = 1.0
                             for _ in range(5):
                                 if dyn_ok:
                                     break
@@ -871,10 +1260,64 @@ class GcopterLocalPlanner:
                                     reopt_prev_violation is not None
                                     and violation > reopt_prev_violation * 1.05 + 1e-3
                                 ):
-                                    break
+                                    recovered = False
+                                    if cfg.low_speed_stretch_guard and reopt_prev_T is not None:
+                                        damped_f = 1.0 + 0.35 * max(reopt_prev_factor - 1.0, 0.05)
+                                        candidates = [reopt_prev_T * damped_f]
+                                        if len(reopt_prev_T) > 1:
+                                            t_tail_only = reopt_prev_T.copy()
+                                            t_tail_only[1:] = t_tail_only[1:] * damped_f
+                                            candidates.append(t_tail_only)
+                                        best_cand = None
+                                        for t_try in candidates:
+                                            if (
+                                                not (np.all(np.isfinite(t_try)) and np.all(t_try > 0.0))
+                                                or bool(np.any(t_try > cfg.t_max_s))
+                                                or float(np.sum(t_try)) > cfg.t_max_s
+                                            ):
+                                                continue
+                                            c_try = _minco_coeffs_vtail(
+                                                points, t_try, v0=v0_arr, v_tail=v_tail, a0=a0_arr
+                                            )
+                                            if not np.all(np.isfinite(c_try)):
+                                                continue
+                                            cl_t, dy_t, ms_t, ar_t, er_t = self._dense_check(
+                                                c_try, t_try, trees, v0_arr
+                                            )
+                                            if not (np.isfinite(ms_t) and np.isfinite(er_t)):
+                                                continue
+                                            v_t = max(
+                                                max(0.0, ms_t / v_denom - 1.0),
+                                                max(0.0, er_t - 1.0),
+                                            )
+                                            if best_cand is None or v_t < best_cand[0]:
+                                                best_cand = (
+                                                    v_t, t_try, c_try, cl_t, dy_t, ms_t, ar_t, er_t
+                                                )
+                                        if (
+                                            best_cand is not None
+                                            and best_cand[0] <= reopt_prev_violation * 1.05 + 1e-3
+                                        ):
+                                            (
+                                                violation, T, coeffs, clear_ok, dyn_ok,
+                                                max_spd, acc_r, env_r,
+                                            ) = best_cand
+                                            recovered = True
+                                            if dyn_ok:
+                                                stretch_count += 1
+                                                break
+                                    if not recovered:
+                                        raise GcopterPlanError(
+                                            "gcopter time stretch diverged: violation worsened during post-reopt stretch "
+                                            f"(max_spd={max_spd:.4f}, v_denom={v_denom:.4f}, env_r={env_r:.4f})"
+                                        )
                                 reopt_prev_violation = violation
 
                                 factor = max(1.0, max_spd / v_denom, np.sqrt(max(env_r, 0.0))) * 1.03
+                                if cfg.low_speed_stretch_guard:
+                                    factor = min(factor, 1.35)
+                                reopt_prev_T = T.copy()
+                                reopt_prev_factor = float(factor)
                                 T_next = T * factor
                                 if (
                                     not (np.all(np.isfinite(T_next)) and np.all(T_next > 0.0))
@@ -919,6 +1362,17 @@ class GcopterLocalPlanner:
             pos_out, _, _ = traj.sample_many(_sample_times(traj.duration, cfg.dt_out))
             if not np.all(np.isfinite(pos_out)):
                 raise GcopterPlanError("gcopter plan produced non-finite samples")
+            if cfg.overextension_guard:
+                self._check_overextension(
+                    pos_out,
+                    float(traj.duration),
+                    t0_sum,
+                    wps,
+                    p0_arr,
+                    v0_arr,
+                    plan_end,
+                    bool(is_final),
+                )
 
             solve_s = time.perf_counter() - t_solve
             plan_len_m = float(np.sum(np.linalg.norm(np.diff(pos_out, axis=0), axis=1)))
@@ -926,7 +1380,8 @@ class GcopterLocalPlanner:
                 "mode": "generate",
                 "regen_reason": reuse_reason,
                 "status": last_status,
-                "sfc_backend": str(cfg.sfc_backend),
+                "sfc_backend": str(self._last_sfc_backend),
+                **({"sfc_fallback_used": True} if self._last_sfc_fallback_used else {}),
                 "n_depth_points": int(len(depth_arr)),
                 "goal_point": [float(x) for x in plan_end],
                 "n_waypoints": int(len(wps)),
@@ -961,7 +1416,8 @@ class GcopterLocalPlanner:
                 raise GcopterPlanError(str(exc)) from exc
             err_msg = f"{type(exc).__name__}: {exc}"
             tail_fb, _ = self._guide.reuse_tail(
-                p0_arr, v0_arr, static_points, depth_arr, active, t_act, ignore_ending=True
+                p0_arr, v0_arr, static_points, depth_arr, active, t_act,
+                ignore_ending=True, grid=grid_snap,
             )
             if tail_fb is not None:
                 return self._tail_plan(
@@ -981,8 +1437,26 @@ class GcopterLocalPlanner:
             # H-4 / M-3: No reusable tail on replan error -> return a constant-deceleration
             # brake trajectory from v0 (or stationary hold if already at rest) with replan_failure=True.
             if trees is None:
-                trees = self._build_clearance_trees(p0_arr, walls, depth_arr)
-            hold_traj, p_stop = self._build_hold_trajectory(p0_arr, v0_arr, trees)
+                trees = self._build_clearance_trees(p0_arr, walls, depth_arr, grid=grid_snap)
+            try:
+                hold_traj, p_stop = self._build_hold_trajectory(p0_arr, v0_arr, trees, grid=grid_snap)
+            except _HoldClearanceViolated as hc_exc:
+                # Delegate emergency braking to Gatekeeper rather than escaping with an exception.
+                return self._tail_plan(
+                    None,
+                    active,
+                    p0_arr,
+                    False,
+                    np.array([p0_arr], dtype=float),
+                    np.zeros(3, dtype=float),
+                    len(depth_arr),
+                    mode="fallback",
+                    status=str(hc_exc),
+                    t_solve=t_solve,
+                    error=str(hc_exc),
+                    has_valid_tail=False,
+                    failure_kind=HOLD_CLEARANCE_VIOLATED,
+                )
             return self._tail_plan(
                 hold_traj,
                 active,
@@ -997,3 +1471,5 @@ class GcopterLocalPlanner:
                 error=err_msg,
                 has_valid_tail=False,
             )
+        finally:
+            self._solve_grid = None

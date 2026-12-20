@@ -1,0 +1,49 @@
+# v1.0 baseline parameter override layered on top of Stage C gnc_params.yaml.
+# Restores v1.0 defaults (Phase 1/2/3 features OFF, depth max_range=3.0m / ttl_s=0.0,
+# JAXA fsm /ctl/wrench thrust allocation) for baseline comparisons.
+/**:
+  ros__parameters:
+    guidance:
+      motion_profile: fast
+      trajectory_tracking_mode: static_minco
+      global_planner: straight
+      attitude_reference_mode: fixed
+      gcopter_sfc_backend: box
+      gcopter_use_physical_stop_envelope: false
+      gcopter_rho_stop: 0.88
+      gcopter_strict_hold_clearance: false
+      gcopter_sfc_fallback_to_box: false
+      gcopter_human_hard_floor_m: 0.0
+      gcopter_clearance_aware_astar: false
+      gcopter_clearance_preserving_shortcut: false
+      gcopter_truncate_fix_stub: false
+      gcopter_low_speed_stretch_guard: false
+      gcopter_overextension_guard: false
+      smooth_low_speed_heading: false
+      fov_alignment_enabled: false
+      braking_cap_enabled: false
+      static_escape_enabled: false
+      safety_gatekeeper_enabled: false
+      safety_progress_hard_window_s: 0.0
+      esdf_startup_load: false
+      obstacle_grid_separate_inflation: false
+      obstacle_grid_sphere_inflation: false
+      obstacle_grid_static_inflation: 0.15
+      obstacle_grid_depth_inflation: 0.25
+      depth:
+        max_range: 3.0
+        ttl_s: 0.0
+        init_unknown: false
+        near_out_of_fov_keep_radius_m: 0.0
+        near_out_of_fov_max_ttl_s: 0.0
+        wall_gate_enabled: false
+        wall_gate_tol_hard: 0.12
+        wall_gate_tol_soft: 0.20
+        wall_gate_anchor_radius: 0.15
+    control:
+      optimal_thrust_allocation_enabled: false
+    trajectory_controller:
+      trajectory_envelope_projection: false
+      trajectory_envelope_rho: 0.98
+      trajectory_envelope_torque_rho: 0.0
+      trajectory_envelope_allocator_aware: false

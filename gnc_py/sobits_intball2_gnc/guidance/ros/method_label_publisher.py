@@ -52,7 +52,7 @@ class MethodLabelPublisher:
         m = OverlayText()
         m.action = OverlayText.ADD
         m.width = 760
-        m.height = 100
+        m.height = 130
         m.horizontal_distance = 10
         m.vertical_distance = 10
         m.horizontal_alignment = OverlayText.LEFT

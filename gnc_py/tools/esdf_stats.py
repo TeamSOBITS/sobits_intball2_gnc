@@ -15,7 +15,7 @@ _GNC_PY_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _GNC_PY_ROOT not in sys.path:
     sys.path.insert(0, _GNC_PY_ROOT)
 
-from sobits_intball2_gnc.guidance.search.obstacle_map import (  # noqa: E402
+from sobits_intball2_gnc.guidance.search.static_esdf_map import (  # noqa: E402
     DEFAULT_PRECOMPUTED_ESDF_NAME,
     StaticEsdfMap,
 )

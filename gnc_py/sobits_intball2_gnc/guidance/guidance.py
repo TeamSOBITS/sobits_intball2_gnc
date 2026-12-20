@@ -12,16 +12,20 @@ Configuration comes from ``config/gnc_params.yaml`` (loaded by
 """
 import os
 import threading
+from typing import TYPE_CHECKING
 
 import numpy as np
 import rclpy
-from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+
+if TYPE_CHECKING:
+    from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy
+from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker
 from ament_index_python.packages import get_package_share_directory
 
@@ -31,7 +35,7 @@ from sobits_intball2_gnc.control.utils.singleton_lock import (
     SingletonLockError,
     acquire_singleton_lock,
 )
-from sobits_intball2_gnc.control.utils.thrust_allocator import ThrustAllocator
+from sobits_intball2_gnc.control.allocators.thrust_allocator import ThrustAllocator
 from sobits_intball2_gnc.common.dynamics.wrench_envelope import (
     wrench_envelope_halfspaces,
 )
@@ -48,9 +52,14 @@ from sobits_intball2_gnc.guidance.guidance_params import (
     declare_guidance_params,
     goal_motion_profile,
     goal_sfc_backends,
+    parse_extra_depth_sources,
+    resolve_depth_source_defaults,
+    resolve_depth_timeout,
+    resolve_unknown_gap_tolerance_cells,
     validate_look_at_target_position,
     validate_sfc_backend,
 )
+from sobits_intball2_gnc.guidance.params import ExecutionRequest
 from sobits_intball2_gnc.guidance.search.obstacle_map import ObstacleMap
 from sobits_intball2_gnc.guidance.ros.checkpoint_publisher import CheckpointPublisher
 from sobits_intball2_gnc.guidance.ros.ctl_command_action_server import (
@@ -67,7 +76,14 @@ from sobits_intball2_gnc.guidance.ros.multi_dof_joint_trajectory_publisher impor
 from sobits_intball2_gnc.guidance.ros.marker_array_publisher import MarkerArrayPublisher
 from sobits_intball2_gnc.guidance.ros.marker_array_subscriber import MarkerArraySubscriber
 from sobits_intball2_gnc.guidance.ros.marker_publisher import MarkerPublisher
+from sobits_intball2_gnc.guidance.ros import depth_pipeline as _depth_pipeline
+from sobits_intball2_gnc.guidance.ros import param_updates as _param_updates
 from sobits_intball2_gnc.guidance.ros.depth_image_subscriber import DepthImageSubscriber
+from sobits_intball2_gnc.guidance.ros.depth_pipeline import (
+    DEPTH_LOCK_WAIT_WARN_S,
+    DEPTH_TIMING_LOG_PERIOD_S,
+)
+from sobits_intball2_gnc.guidance.ros.param_updates import CONTROL_MODE_STALE_S
 from sobits_intball2_gnc.guidance.ros.look_at_marker_publisher import (
     LOOK_AT_MARKERS_TOPIC,
     LookAtMarkerPublisher,
@@ -79,12 +95,17 @@ from sobits_intball2_gnc.guidance.ros.sfc_marker_publisher import (
     SFC_MARKERS_TOPIC,
     SfcMarkerPublisher,
 )
+from sobits_intball2_gnc.guidance.ros.backup_trajectory_marker_publisher import (
+    BACKUP_TRAJECTORY_TOPIC,
+    BackupTrajectoryMarkerPublisher,
+)
 from sobits_intball2_gnc.guidance.ros.speed_path_publisher import SpeedPathPublisher
 from sobits_intball2_gnc.guidance.planners.min_snap.min_snap_trajectory import MIN_SNAP_ORDERS
 from sobits_intball2_gnc.guidance.executor.tracker_builder import (
     TRAJECTORY_TRACKING_MODES,
 )
 from sobits_intball2_gnc.guidance.executor.guidance_executor import (
+    STATUS_ABORTED,
     STATUS_CANCELED,
     STATUS_PLANNING_FAILED,
     STATUS_SUCCESS,
@@ -106,14 +127,12 @@ TRACKING_POINT_TOPIC = "/gnc/tracking_point"
 METHOD_LABEL_TOPIC = "/gnc/guidance_method_label"
 METHOD_LABEL_PERIOD_S = 0.2
 CONTROL_STATUS_MARKER_TOPIC = "/gnc/control_status_marker"
-CONTROL_MODE_STALE_S = 2.0
+RESET_DEPTH_LAYER_SERVICE = "/gnc/reset_depth_layer"
 TF_STARTUP_TIMEOUT = 5.0
 # Separate lock file from control_node's: a leftover process once survived
 # kill as a child and answered /gnc/move_to alongside the new one,
 # corrupting goal feedback.
 GUIDANCE_LOCK_PATH = "/tmp/intball2_guidance_node.lock"
-DEPTH_LOCK_WAIT_WARN_S = 0.2
-DEPTH_TIMING_LOG_PERIOD_S = 10.0
 
 class GuidanceNode(Node):
     """Single orchestrator node: wire wrappers to logic and serve the action."""
@@ -128,6 +147,8 @@ class GuidanceNode(Node):
             "guidance_node",
             parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)],
         )
+
+        from rcl_interfaces.msg import ParameterDescriptor
 
         static_descriptor = ParameterDescriptor(read_only=True)
         dynamic_descriptor = ParameterDescriptor(dynamic_typing=True)
@@ -174,9 +195,13 @@ class GuidanceNode(Node):
         wrench_envelope_safety_margin = float(
             self.get_parameter("guidance.wrench_envelope_safety_margin").value
         )
-        wrench_envelope = wrench_envelope_halfspaces(
+        physical_wrench_envelope = wrench_envelope_halfspaces(
             thrust_allocator.A, thrust_allocator.fj_max,
-            safety_margin=wrench_envelope_safety_margin,
+            safety_margin=1.0,
+        )
+        wrench_envelope = (
+            physical_wrench_envelope[0],
+            physical_wrench_envelope[1] * wrench_envelope_safety_margin,
         )
         # control_node's per-axis output clamp; the brake must stay under it.
         self.declare_parameter("hover_control.max_force", 0.1, static_descriptor)
@@ -225,6 +250,9 @@ class GuidanceNode(Node):
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT),
             callback_group=status_group)
         sim_clock_fn = lambda: self.get_clock().now().nanoseconds * 1e-9  # noqa: E731
+        self._sim_clock_fn = sim_clock_fn
+        self._param_lock = threading.Lock()
+        self._depth_timing_lock = threading.Lock()
         self._method_label_monitor = TimerJitterMonitor(
             "method_label_timer",
             nominal_period_s=METHOD_LABEL_PERIOD_S,
@@ -239,6 +267,8 @@ class GuidanceNode(Node):
             self, SFC_MARKERS_TOPIC, reference_frame=reference_frame)
         self._look_at_marker_pub = LookAtMarkerPublisher(
             self, LOOK_AT_MARKERS_TOPIC, reference_frame=reference_frame)
+        self._backup_trajectory_pub = BackupTrajectoryMarkerPublisher(
+            self, BACKUP_TRAJECTORY_TOPIC, reference_frame=reference_frame)
 
         # Guidance-side TF velocity estimate (docs/
         # guidance_velocity_estimator_design.md): driven by its own low-rate
@@ -265,6 +295,7 @@ class GuidanceNode(Node):
             vel_period_s, self._on_velocity_timer, callback_group=vel_group)
 
         self._imu = ImuSubscriber(self)
+        self._braking_lock = threading.Lock()
         self._braking = False
 
         obstacle_source = str(g("obstacle_source"))
@@ -272,14 +303,96 @@ class GuidanceNode(Node):
             self.get_logger().error(
                 "[GuidanceNode] unknown obstacle_source '%s' -- using 'boxes'" % obstacle_source)
             obstacle_source = "boxes"
+        depth_source = str(g("depth.source"))
+        try:
+            depth_src_defaults = resolve_depth_source_defaults(depth_source)
+        except ValueError:
+            self.get_logger().error(
+                "[GuidanceNode] unknown depth.source '%s' -- using 'gt'" % depth_source)
+            depth_src_defaults = resolve_depth_source_defaults("gt")
         depth_params = None
         if obstacle_source == "depth":
             depth_params = {name: float(g("depth." + name)) for name in (
                 "p_hit", "p_miss", "p_min", "p_max", "p_occ", "min_range", "max_range")}
             depth_params["skip_pixel"] = int(g("depth.skip_pixel"))
+            depth_ttl_s = float(g("depth.ttl_s"))
+            if depth_ttl_s > 0.0:
+                depth_params["depth_ttl_s"] = depth_ttl_s
+            depth_params["depth_max_range_m"] = float(g("depth.max_range"))
+            depth_params["near_out_of_fov_keep_radius_m"] = float(g("depth.near_out_of_fov_keep_radius_m"))
+            depth_params["near_out_of_fov_max_ttl_s"] = float(g("depth.near_out_of_fov_max_ttl_s"))
+            depth_params["init_unknown"] = bool(g("depth.init_unknown"))
+            depth_params["depth_source"] = depth_src_defaults["profile"]
+        eager_esdf = bool(g("esdf_startup_load"))
+        separate_inflation = bool(g("obstacle_grid_separate_inflation"))
+        static_inflation = (
+            float(g("obstacle_grid_static_inflation")) if separate_inflation else None
+        )
+        depth_inflation = (
+            float(g("obstacle_grid_depth_inflation")) if separate_inflation else None
+        )
+        wall_gate_config = None
+        if obstacle_source == "depth" and bool(g("depth.wall_gate_enabled")):
+            wall_gate_config = {
+                "enabled": True,
+                "tol_hard_m": float(g("depth.wall_gate_tol_hard")),
+                "tol_soft_m": float(g("depth.wall_gate_tol_soft")),
+                "keep_cell_m": float(g("depth.wall_gate_anchor_radius")),
+            }
+        sphere_inflation = bool(g("obstacle_grid_sphere_inflation"))
         self._obstacle_map = self._load_obstacle_map(
             str(g("obstacle_map_file")), float(g("obstacle_grid_resolution")),
-            float(g("obstacle_grid_inflation")), depth_params)
+            float(g("obstacle_grid_inflation")), depth_params,
+            eager_esdf=eager_esdf,
+            esdf_file=str(g("esdf_file")),
+            static_inflation=static_inflation,
+            depth_inflation=depth_inflation,
+            wall_gate_config=wall_gate_config,
+            sphere_inflation=sphere_inflation)
+        extra_sources = []
+        if obstacle_source == "depth":
+            extra_sources = parse_extra_depth_sources(
+                str(g("depth.extra_sources")),
+                default_min_range=float(g("depth.min_range")),
+                default_max_range=float(g("depth.max_range")),
+            )
+        if bool(g("safety_gatekeeper_enabled")):
+            from sobits_intball2_gnc.guidance.safety import (
+                SafetyGatekeeperConfig,
+                validate_clearance_contract,
+            )
+            eff_static_infl = (
+                static_inflation if static_inflation is not None
+                else float(g("obstacle_grid_inflation"))
+            )
+            eff_depth_infl = (
+                depth_inflation if depth_inflation is not None
+                else float(g("obstacle_grid_inflation"))
+            )
+            validate_clearance_contract(
+                SafetyGatekeeperConfig(
+                    enabled=True,
+                    robot_radius_m=float(g("safety_robot_radius_m")),
+                    monitor_rate_hz=float(g("safety_monitor_rate_hz")),
+                    lookahead_s=float(g("safety_lookahead_s")),
+                    human_hard_floor_m=float(g("safety_human_hard_floor_m")),
+                    safe_hold_resume_m=float(g("safety_safe_hold_resume_m")),
+                    static_hard_floor_m=float(g("safety_static_hard_floor_m")),
+                    static_resume_margin_m=float(g("safety_static_resume_margin_m")),
+                    backup_stop_resume_s=float(g("safety_backup_stop_resume_s")),
+                    stop_max_duration_s=float(g("safety_stop_max_duration_s")),
+                    backup_require_known_free=bool(g("safety_backup_require_known_free")),
+                    unknown_gap_tolerance_cells=resolve_unknown_gap_tolerance_cells(
+                        int(g("safety_unknown_gap_tolerance_cells")),
+                        depth_source,
+                        extra_sources,
+                    ),
+                    max_safe_hold_entries=int(g("safety_max_safe_hold_entries")),
+                    voxel_half_res_m=0.5 * float(g("obstacle_grid_resolution")),
+                ),
+                static_inflation_m=eff_static_infl,
+                depth_inflation_m=eff_depth_infl,
+            )
 
         self._executor_logic = GuidanceExecutor(
             self._tf, self._setpoint_pub, self._checkpoint_pub,
@@ -321,8 +434,11 @@ class GuidanceNode(Node):
             tracking_point_publisher=self._tracking_point_pub,
             sfc_marker_publisher=self._sfc_marker_pub,
             look_at_marker_publisher=self._look_at_marker_pub,
+            backup_trajectory_publisher=self._backup_trajectory_pub,
             max_accel=trajectory_max_force / trajectory_mass,
             wrench_envelope=wrench_envelope,
+            physical_wrench_envelope=physical_wrench_envelope,
+            wrench_envelope_safety_margin=wrench_envelope_safety_margin,
             mass=trajectory_mass,
             inertia=trajectory_inertia,
             velocity_fn=self._vel_estimator.get,
@@ -350,9 +466,11 @@ class GuidanceNode(Node):
             stamp_fn=lambda: self.get_clock().now().to_msg(),
         )
         if self._obstacle_map is not None and self._obstacle_map.uses_depth:
-            self._depth_timeout = float(g("depth.timeout"))
+            self._depth_timeout = resolve_depth_timeout(
+                float(g("depth.timeout")), depth_src_defaults["profile"]
+            )
             self._depth_frames = 0
-            self._depth_timing_max = (0.0, 0.0)
+            self._depth_timing_max = {}
             self._obstacle_map.sensor_fresh_fn = self._depth_fresh
             depth_group = MutuallyExclusiveCallbackGroup()
             depth_marker_group = MutuallyExclusiveCallbackGroup()
@@ -360,14 +478,64 @@ class GuidanceNode(Node):
                 DEPTH_TIMING_LOG_PERIOD_S, self._log_depth_timing,
                 callback_group=depth_marker_group)
             self._depth_cb_monitor = TimerJitterMonitor(
-                "depth_callback",
+                "depth_callback[primary]",
                 nominal_period_s=None,
                 warn_threshold_s=CALLBACK_WARN_THRESHOLD_S,
+                period_clock_fn=sim_clock_fn,
                 logger=self.get_logger(),
             )
+            self._depth_cb_monitors = {"primary": self._depth_cb_monitor}
             self._depth_sub = DepthImageSubscriber(
                 self, self._tf, self._on_depth, depth_topic=str(g("depth.topic")),
-                callback_group=depth_group)
+                callback_group=depth_group,
+                source_name=depth_src_defaults["profile"],
+                pose_wait_s=float(depth_src_defaults["pose_wait_s"]),
+                max_pending=int(depth_src_defaults["max_pending"]))
+            self._obstacle_map.register_depth_source(
+                "primary",
+                role="required",
+                timeout=self._depth_timeout,
+                profile=depth_src_defaults["profile"],
+            )
+            self._extra_depth_subs = []
+            self._depth_source_names = ("primary",) + tuple(cfg.name for cfg in extra_sources)
+            for cfg in extra_sources:
+                self._obstacle_map.register_depth_source(
+                    cfg.name,
+                    role=cfg.role,
+                    timeout=cfg.timeout,
+                    profile=cfg.profile,
+                )
+                self._depth_cb_monitors[cfg.name] = TimerJitterMonitor(
+                    f"depth_callback[{cfg.name}]",
+                    nominal_period_s=None,
+                    warn_threshold_s=CALLBACK_WARN_THRESHOLD_S,
+                    period_clock_fn=sim_clock_fn,
+                    logger=self.get_logger(),
+                )
+                extra_group = MutuallyExclusiveCallbackGroup()
+
+                def _make_extra_cb(source_cfg):
+                    return lambda depth, fx, fy, cx, cy, rotation, origin, stamp: self._on_depth(
+                        depth, fx, fy, cx, cy, rotation, origin, stamp,
+                        source_id=source_cfg.name,
+                        allow_free_clear=source_cfg.allow_free_clear,
+                        min_range=source_cfg.min_range,
+                        max_range=source_cfg.max_range,
+                        skip_pixel=source_cfg.skip_pixel,
+                    )
+
+                self._extra_depth_subs.append(
+                    DepthImageSubscriber(
+                        self, self._tf, _make_extra_cb(cfg),
+                        depth_topic=cfg.topic,
+                        callback_group=extra_group,
+                        camera_info_topic=cfg.camera_info_topic,
+                        source_name=cfg.name,
+                        pose_wait_s=cfg.pose_wait_s,
+                        max_pending=cfg.max_pending,
+                    )
+                )
             depth_marker_period = float(g("depth.marker_period"))
             self._depth_marker_monitor = TimerJitterMonitor(
                 "depth_marker_timer",
@@ -382,6 +550,12 @@ class GuidanceNode(Node):
                 depth_marker_period,
                 self._on_depth_marker_timer,
                 callback_group=depth_marker_group)
+            depth_expire_period = max(0.05, float(g("depth.expire_period")))
+            depth_expire_group = MutuallyExclusiveCallbackGroup()
+            self._depth_expire_timer = self.create_timer(
+                depth_expire_period,
+                self._expire_depth_tick,
+                callback_group=depth_expire_group)
             self.get_logger().info(
                 "[GuidanceNode] obstacles from depth '%s' (layer %s..%s, timeout %.1fs); "
                 "/guidance/virtual_obstacles is ignored"
@@ -400,9 +574,15 @@ class GuidanceNode(Node):
             self, ACTION_NAME, self._execute_fn,
             expected_frame=reference_frame,
             callback_group=ReentrantCallbackGroup(),
-            busy_fn=lambda: self._braking,
+            busy_fn=self._is_braking,
             relative_frame=str(self.get_parameter("tf_correction.target_frame").value),
             max_relative_distance=float(g("relative_move_max_distance")),
+        )
+        self._reset_depth_service = self.create_service(
+            Trigger,
+            RESET_DEPTH_LAYER_SERVICE,
+            self._on_reset_depth_layer,
+            callback_group=ReentrantCallbackGroup(),
         )
         # Effective use_sim_time, logged at startup (same reasoning as
         # control.py's equivalent log): this node's default-True
@@ -431,7 +611,8 @@ class GuidanceNode(Node):
         # construction, so it's read-only (declared with static_descriptor
         # above) rather than handled here.
         self._sfc_backends = goal_sfc_backends(self)
-        self._executor_logic._tracker_builder.set_sfc_backends(**self._sfc_backends)
+        self._executor_logic.set_sfc_backends(**self._sfc_backends)
+        self._executor_logic.set_event_logger(str(g("events_jsonl_path") or ""))
         self._motion_profile_overrides = frozenset()
         self.add_on_set_parameters_callback(self._on_set_parameters)
 
@@ -454,61 +635,67 @@ class GuidanceNode(Node):
                 return
             self._depth_marker_pub.publish(self._obstacle_map.depth_occupied_cells())
 
-    def _on_depth(self, depth, fx, fy, cx, cy, rotation, origin, stamp) -> None:
-        with self._depth_cb_monitor.track():
-            points, cells_updated, _flipped = self._obstacle_map.integrate_depth(
-                depth, fx, fy, cx, cy, rotation, origin, stamp)
-            lock_wait, integrate = self._obstacle_map.grid.last_integration_timing()
-            self._depth_timing_max = (max(self._depth_timing_max[0], lock_wait),
-                                      max(self._depth_timing_max[1], integrate))
-            if lock_wait > DEPTH_LOCK_WAIT_WARN_S:
-                self.get_logger().warn(
-                    "[GuidanceNode] depth frame stamp=%.3f waited %.3fs for the grid lock"
-                    % (stamp, lock_wait))
-            self._depth_frames += 1
-            if self._depth_frames == 1:
-                self.get_logger().info(
-                    "[GuidanceNode] first depth frame integrated (%dx%d, %d points, %d cells updated)"
-                    % (depth.shape[1], depth.shape[0], points, cells_updated))
+    def _on_depth(
+        self,
+        depth,
+        fx,
+        fy,
+        cx,
+        cy,
+        rotation,
+        origin,
+        stamp,
+        *,
+        source_id: str = "primary",
+        allow_free_clear: bool = True,
+        min_range=None,
+        max_range=None,
+        skip_pixel=None,
+    ) -> None:
+        return _depth_pipeline.on_depth(
+            self, depth, fx, fy, cx, cy, rotation, origin, stamp,
+            source_id=source_id,
+            allow_free_clear=allow_free_clear,
+            min_range=min_range,
+            max_range=max_range,
+            skip_pixel=skip_pixel,
+        )
 
     def _log_depth_timing(self) -> None:
-        self.get_logger().info(
-            "[GuidanceNode] last %.0fs: grid lock wait max %.3fs, integrate max %.3fs"
-            % ((DEPTH_TIMING_LOG_PERIOD_S,) + self._depth_timing_max))
-        self._depth_timing_max = (0.0, 0.0)
+        return _depth_pipeline.log_depth_timing(self)
 
     def _depth_fresh(self) -> bool:
-        pose = self._tf.get_pose()
-        fresh = pose is not None and self._obstacle_map.depth_fresh(pose[2], self._depth_timeout)
-        if not fresh:
-            reason = "no vehicle pose from TF" if pose is None else "depth map stale"
-            drop_summary = (
-                self._depth_sub.drop_summary()
-                if hasattr(self, "_depth_sub") and hasattr(self._depth_sub, "drop_summary")
-                else ""
-            )
-            suffix = " (%s; %s)" % (reason, drop_summary) if drop_summary else " (%s)" % reason
-            self.get_logger().warn(
-                "[GuidanceNode] no depth frame within %.1fs -- holding%s"
-                % (self._depth_timeout, suffix),
-                throttle_duration_sec=2.0)
-        return fresh
+        return _depth_pipeline.depth_fresh(self)
 
-    def _load_obstacle_map(self, map_file, resolution, inflation, depth_params=None):
-        if map_file and not os.path.isabs(map_file):
-            map_file = os.path.join(
-                get_package_share_directory("sobits_intball2_gnc"), "maps", map_file)
-        try:
-            obstacle_map = ObstacleMap(resolution, inflation, map_file or None, depth_params)
-        except Exception as exc:  # noqa: BLE001 -- guidance must still serve goals without it
-            self.get_logger().error(
-                "[GuidanceNode] obstacle map '%s' failed to load (%r) -- obstacle "
-                "avoidance unavailable" % (map_file, exc))
-            return None
-        self.get_logger().info(
-            "[GuidanceNode] obstacle map: %d static points from '%s', resolution %.2fm, "
-            "inflation %.2fm" % (obstacle_map.static_point_count, map_file, resolution, inflation))
-        return obstacle_map
+    def _expire_depth_tick(self) -> None:
+        return _depth_pipeline.expire_depth_tick(self)
+
+    def _on_reset_depth_layer(self, _request, response):
+        return _depth_pipeline.on_reset_depth_layer(self, _request, response)
+
+    def _load_obstacle_map(
+        self,
+        map_file,
+        resolution,
+        inflation,
+        depth_params=None,
+        *,
+        eager_esdf: bool = False,
+        esdf_file=None,
+        static_inflation=None,
+        depth_inflation=None,
+        wall_gate_config=None,
+        sphere_inflation: bool = False,
+    ):
+        return _depth_pipeline.load_obstacle_map(
+            self, map_file, resolution, inflation, depth_params,
+            eager_esdf=eager_esdf,
+            esdf_file=esdf_file,
+            static_inflation=static_inflation,
+            depth_inflation=depth_inflation,
+            wall_gate_config=wall_gate_config,
+            sphere_inflation=sphere_inflation,
+        )
 
     def _on_velocity_timer(self) -> None:
         """Feed the latest TF pose into ``VelocityEstimator`` (docs/
@@ -532,163 +719,10 @@ class GuidanceNode(Node):
         self._control_mode_rx = self.get_clock().now().nanoseconds * 1e-9
 
     def _publish_method_label(self) -> None:
-        """Show the effective method and speeds on the RViz overlay.
+        return _param_updates.publish_method_label(self)
 
-        The method applies from the next goal; the speed is the filtered TF estimate.
-        """
-        with self._method_label_monitor.track():
-            try:
-                profile, attitude, kwargs = goal_motion_profile(
-                    self, self._motion_profile_overrides
-                )
-                mode = str(kwargs["trajectory_tracking_mode"])
-            except ValueError:
-                mode = str(self.get_parameter("guidance.trajectory_tracking_mode").value)
-                profile = str(self.get_parameter("guidance.motion_profile").value)
-                attitude = str(self.get_parameter("guidance.attitude_reference_mode").value)
-                kwargs = {}
-            key = mode.split("_", 1)[1] if mode.startswith(("replan_", "direct_")) else None
-            cap_kw = "%s_local_max_vel" % key if key else None
-            if cap_kw and cap_kw in kwargs and kwargs[cap_kw] is not None:
-                cap = float(kwargs[cap_kw])
-            else:
-                cap_name = "guidance.%s" % cap_kw if cap_kw else "guidance.target_speed"
-                if not self.has_parameter(cap_name):
-                    cap_name = "guidance.target_speed"
-                cap = float(self.get_parameter(cap_name).value)
-            est = self._vel_estimator.get()
-            speed = float(np.linalg.norm(est.vel)) if est is not None else float("nan")
-            lag = self._executor_logic.last_replan_lag_s
-            lag_text = "-" if lag is None else "%.3f s" % float(lag)
-            age = self.get_clock().now().nanoseconds * 1e-9 - self._control_mode_rx
-            control = (
-                self._control_mode_text
-                if self._control_mode_text is not None and age < CONTROL_MODE_STALE_S
-                else "?"
-            )
-            rows = (
-                (("control", control), (mode, "(%s)" % profile)),
-                (("attitude", attitude), ("replan lag", lag_text)),
-                (
-                    ("est speed", "%.1f cm/s" % (speed * 100.0)),
-                    ("speed cap", "%.1f cm/s" % (cap * 100.0)),
-                ),
-            )
-            self._method_label_pub.publish(rows)
-
-    def _on_set_parameters(self, params) -> SetParametersResult:
-        """Route the align-loop's Category-A parameters to GuidanceExecutor.
-
-        ``execute()`` runs inside the action server's execute_callback under
-        a ``ReentrantCallbackGroup`` on ``main()``'s ``MultiThreadedExecutor``,
-        so this callback can run concurrently with an in-progress align-wait
-        on a different thread. Each affected attribute is a single float,
-        reassigned atomically under the GIL, so no lock is needed here.
-        """
-        pending_sfc_backends = {}
-        for p in params:
-            if p.name == "guidance.align_tolerance_deg":
-                self._executor_logic.set_gains(align_tolerance_deg=float(p.value))
-            elif p.name == "guidance.align_timeout":
-                self._executor_logic.set_gains(align_timeout=float(p.value))
-            elif p.name == "guidance.align_settle_time":
-                self._executor_logic.set_gains(align_settle_time=float(p.value))
-            elif p.name == "guidance.align_pos_tolerance_m":
-                self._executor_logic.set_gains(align_pos_tolerance_m=float(p.value))
-            elif p.name == "guidance.align_pos_settle_time":
-                self._executor_logic.set_gains(align_pos_settle_time=float(p.value))
-            elif p.name == "guidance.align_pos_timeout":
-                self._executor_logic.set_gains(align_pos_timeout=float(p.value))
-            elif p.name == "guidance.tf_staleness_timeout":
-                self._executor_logic.set_gains(tf_staleness_timeout=float(p.value))
-                # Also VelocityEstimator's max_dt: this param doubles as its
-                # stale-gap threshold too (docs/
-                # guidance_velocity_estimator_design.md 5 節), so both
-                # consumers must stay in sync.
-                self._vel_estimator.set_gains(max_dt=float(p.value))
-            elif p.name == "guidance.velocity_estimate_alpha":
-                self._vel_estimator.set_gains(alpha=float(p.value))
-            elif p.name == "guidance.target_speed":
-                try:
-                    val = float(p.value)
-                except (TypeError, ValueError):
-                    val = float("nan")
-                if not np.isfinite(val) or val <= 0.0:
-                    return SetParametersResult(
-                        successful=False,
-                        reason="guidance.target_speed must be > 0.0 (got %r)" % (p.value,),
-                    )
-            elif p.name == "guidance.motion_profile":
-                if str(p.value) not in MOTION_PROFILES:
-                    return SetParametersResult(
-                        successful=False,
-                        reason="guidance.motion_profile must be one of %s"
-                        % sorted(MOTION_PROFILES),
-                    )
-            elif p.name == "guidance.attitude_reference_mode":
-                if str(p.value) not in ATTITUDE_REFERENCE_MODES:
-                    return SetParametersResult(
-                        successful=False,
-                        reason="guidance.attitude_reference_mode must be one "
-                        "of %s" % sorted(ATTITUDE_REFERENCE_MODES),
-                    )
-            elif p.name in ("guidance.look_at_camera",
-                             "guidance.align_at_arrival_camera"):
-                if str(p.value) not in CAMERA_NAMES:
-                    return SetParametersResult(
-                        successful=False,
-                        reason="%s must be one of %s"
-                        % (p.name, sorted(CAMERA_NAMES)),
-                    )
-            elif p.name == "guidance.look_at_target_position":
-                try:
-                    validate_look_at_target_position(p.value)
-                except ValueError as exc:
-                    return SetParametersResult(
-                        successful=False,
-                        reason=str(exc),
-                    )
-            elif p.name == "guidance.trajectory_tracking_mode":
-                if str(p.value) not in TRAJECTORY_TRACKING_MODES:
-                    return SetParametersResult(
-                        successful=False,
-                        reason="guidance.trajectory_tracking_mode must be "
-                        "one of %s" % sorted(TRAJECTORY_TRACKING_MODES),
-                    )
-            elif p.name == "guidance.min_snap_order":
-                if p.value not in MIN_SNAP_ORDERS:
-                    return SetParametersResult(
-                        successful=False,
-                        reason="guidance.min_snap_order must be one of %s"
-                        % sorted(MIN_SNAP_ORDERS),
-                    )
-            elif p.name in SFC_BACKEND_PARAMS:
-                try:
-                    pending_sfc_backends[SFC_BACKEND_PARAM_KEYS[p.name]] = (
-                        validate_sfc_backend(p.name, p.value)
-                    )
-                except ValueError as exc:
-                    return SetParametersResult(
-                        successful=False,
-                        reason=str(exc),
-                    )
-            # Any other declared parameter is Category B/C (latched or
-            # static) -- accepted but intentionally not applied at runtime.
-        if pending_sfc_backends:
-            if not hasattr(self, "_sfc_backends"):
-                self._sfc_backends = {}
-            self._sfc_backends.update(pending_sfc_backends)
-        has_profile_change = any(p.name == "guidance.motion_profile" for p in params)
-        overrides = frozenset() if has_profile_change else self._motion_profile_overrides
-        new_fields = []
-        for p in params:
-            if p.name.startswith("guidance."):
-                field = p.name.removeprefix("guidance.")
-                if field in MOTION_PROFILE_FIELDS and field != "motion_profile":
-                    new_fields.append(field)
-        if has_profile_change or new_fields:
-            self._motion_profile_overrides = overrides | frozenset(new_fields)
-        return SetParametersResult(successful=True)
+    def _on_set_parameters(self, params) -> "SetParametersResult":
+        return _param_updates.on_set_parameters(self, params)
 
     def _execute_fn(self, p_target, q_target, feedback_cb, is_cancel_requested,
                     relative=False):
@@ -705,7 +739,7 @@ class GuidanceNode(Node):
         for pub in (self._speed_path_pub, self._local_speed_path_pub,
                     self._astar_path_pub, self._local_plan_path_pub,
                     self._tracking_point_pub, self._sfc_marker_pub,
-                    self._look_at_marker_pub):
+                    self._look_at_marker_pub, self._backup_trajectory_pub):
             pub.clear()
 
     def _execute_goal(self, p_target, q_target, feedback_cb, is_cancel_requested,
@@ -719,15 +753,17 @@ class GuidanceNode(Node):
         rather than reacting to a change mid-trajectory.
         """
         try:
-            profile, mode, execute_kwargs = goal_motion_profile(
-                self, self._motion_profile_overrides
-            )
+            with self._param_lock:
+                overrides = self._motion_profile_overrides
+            profile, mode, execute_kwargs = goal_motion_profile(self, overrides)
             sfc_backends = goal_sfc_backends(self)
         except ValueError as exc:
             self.get_logger().error("[GuidanceNode] %s" % exc)
             return TERMINATE_ABORTED
-        self._sfc_backends.update(sfc_backends)
-        self._executor_logic._tracker_builder.set_sfc_backends(**sfc_backends)
+        with self._param_lock:
+            self._sfc_backends.update(sfc_backends)
+            merged_sfc = dict(self._sfc_backends)
+        self._executor_logic.set_sfc_backends(**merged_sfc)
         if profile == "avoidance" and not relative:
             if self._obstacle_map is None:
                 self.get_logger().error(
@@ -805,24 +841,32 @@ class GuidanceNode(Node):
             execute_kwargs.update(RELATIVE_GOAL_OVERRIDES)
             mode = "fixed"
             look_at_target_fn = None
+        execute_kwargs["face_travel"] = mode == "face_travel"
+        execute_kwargs["attitude_mode"] = mode
+        execute_kwargs["look_at_target_fn"] = look_at_target_fn
+        execute_kwargs["via_waypoints"] = tuple(via_waypoints)
+        request = ExecutionRequest.from_kwargs(**execute_kwargs)
         status = self._executor_logic.execute(
             p_target, q_target, feedback_cb, is_cancel_requested,
-            via_waypoints=via_waypoints,
-            face_travel=(mode == "face_travel"),
-            attitude_mode=mode,
-            look_at_target_fn=look_at_target_fn,
-            **execute_kwargs,
+            request=request,
         )
         if status == STATUS_SUCCESS:
             return TERMINATE_SUCCESS
-        if status in (STATUS_CANCELED, STATUS_PLANNING_FAILED):
+        if status in (STATUS_CANCELED, STATUS_PLANNING_FAILED, STATUS_ABORTED):
             self._start_braking()
         return TERMINATE_ABORTED
+
+    def _is_braking(self) -> bool:
+        with self._braking_lock:
+            return self._braking
 
     def _start_braking(self) -> None:
         """Brake after the cancel result is sent, like JAXA (setPreempted, then
         cancelTarget): rclpy only sends the result once execute returns."""
-        self._braking = True
+        with self._braking_lock:
+            if self._braking:
+                return
+            self._braking = True
         threading.Thread(target=self._run_braking, daemon=True).start()
 
     def _run_braking(self) -> None:
@@ -831,7 +875,16 @@ class GuidanceNode(Node):
         except Exception as exc:  # noqa: BLE001 -- must clear _braking regardless
             self.get_logger().error("[GuidanceNode] brake failed: %r" % exc)
         finally:
-            self._braking = False
+            with self._braking_lock:
+                self._braking = False
+
+    def destroy_node(self):
+        executor_logic = getattr(self, "_executor_logic", None)
+        if executor_logic is not None:
+            close_fn = getattr(executor_logic, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return super().destroy_node()
 
 
 def main(args=None) -> None:

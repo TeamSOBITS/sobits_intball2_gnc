@@ -1,0 +1,62 @@
+# replan_space_gcopter (v2.0 Phase 1 + Phase 2 + Phase 3) parameter override layered on top of gnc_params.yaml.
+# gnc_params.yaml defaults motion_profile to fast while pre-configuring replan_space_gcopter (WLS-QP path, allocator_aware=false);
+# this override explicitly pins all replan_space_gcopter parameters (and enables allocator_aware=true for non-WLS runs).
+/**:
+  ros__parameters:
+    guidance:
+      motion_profile: custom
+      trajectory_tracking_mode: replan_space_gcopter
+      global_planner: astar
+      attitude_reference_mode: face_travel
+      gcopter_sfc_backend: box
+      gcopter_sfc_fallback_to_box: true
+      gcopter_human_hard_floor_m: 0.25
+      gcopter_clearance_aware_astar: true
+      gcopter_clearance_preserving_shortcut: true
+      gcopter_truncate_fix_stub: true
+      gcopter_low_speed_stretch_guard: true
+      gcopter_overextension_guard: true
+      smooth_low_speed_heading: true
+      safety_gatekeeper_enabled: true
+      safety_monitor_rate_hz: 10.0
+      safety_lookahead_s: 2.0
+      safety_robot_radius_m: 0.10
+      safety_human_hard_floor_m: 0.09
+      safety_safe_hold_resume_m: 0.145
+      safety_static_hard_floor_m: 0.04
+      safety_static_resume_margin_m: 0.02
+      safety_backup_stop_resume_s: 0.5
+      safety_stop_max_duration_s: 12.0
+      safety_backup_require_known_free: true
+      safety_progress_hard_window_s: 60.0
+      fov_alignment_enabled: true
+      fov_alignment_max_angle_deg: 35.0
+      fov_alignment_min_speed_mps: 0.02
+      fov_alignment_retreat_max_speed_mps: 0.05
+      braking_cap_enabled: true
+      braking_tau_gk_s: 0.50
+      braking_c_poly: 1.875
+      braking_margin_m: 0.120
+      braking_rho_stop: 0.88
+      static_escape_enabled: true
+      gcopter_use_physical_stop_envelope: true
+      gcopter_rho_stop: 0.88
+      gcopter_strict_hold_clearance: true
+      esdf_startup_load: true
+      obstacle_grid_separate_inflation: true
+      obstacle_grid_static_inflation: 0.18
+      obstacle_grid_depth_inflation: 0.25
+      obstacle_grid_sphere_inflation: true
+      depth:
+        max_range: 2.5
+        ttl_s: 4.5
+        init_unknown: true
+        wall_gate_enabled: true
+        wall_gate_tol_hard: 0.12
+        wall_gate_tol_soft: 0.20
+        wall_gate_anchor_radius: 0.15
+    trajectory_controller:
+      trajectory_envelope_projection: true
+      trajectory_envelope_rho: 0.98
+      trajectory_envelope_torque_rho: 0.72
+      trajectory_envelope_allocator_aware: true

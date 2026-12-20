@@ -119,3 +119,4 @@ class LocalPlan:
     info: dict[str, Any]
     sample_quat: Optional[Callable[[float], np.ndarray]] = None
     sfc_halfspaces: Optional[List[Tuple[np.ndarray, np.ndarray]]] = None
+    failure_kind: Optional[str] = None

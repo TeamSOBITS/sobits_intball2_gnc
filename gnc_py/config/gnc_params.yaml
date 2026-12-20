@@ -149,7 +149,11 @@
       look_at_target_position: []   # fixed [x, y, z] in reference frame when attitude_reference_mode=look_at (used if frame is empty)
       look_at_camera: main          # camera axis pointed toward travel (face_travel) or target (look_at): main / stereo
       align_at_arrival_camera: main # camera aligned to q_target on arrival
-      trajectory_tracking_mode: static_minco
+      trajectory_tracking_mode: replan_space_gcopter
+      via_waypoints: [""]           # ordered interior TF relay frames; [""] = none
+      minco_via_half_width: 0.0     # [m] via-point box half-width (0.0 = exact pass-through)
+      minco_attitude_resample_spacing_m: 0.3  # [m] attitude seeding spacing along legs (0.0 = off)
+      minco_freetime: false         # true -> replan_minco global build uses free-time plan_minco
       relative_move_max_distance: 10.0  # [m] MOVE_TO_RELATIVE_TARGET typo guard (not a collision check)
       minco_local_replan_period: 1.0  # [s] replan_minco local replan period
       minco_planning_horizon_m: 4.0   # [m] replan_minco local look-ahead (face travel needs ~4m)
@@ -163,7 +167,7 @@
       min_snap_optimize_segment_times: true  # optimize the segment-time ratio (paper V-C (14)) before scaling to the limits
       # replan_minco obstacle avoidance
       minco_obstacle_avoidance: false        # avoid the obstacle map (needs face travel); latched per goal
-      global_planner: straight               # straight | astar; astar plans one shared A*6 route before departure (avoidance profile)
+      global_planner: astar                  # straight | astar; astar plans one shared A*6 route before departure (avoidance profile)
       minco_local_piece_length_m: 1.5        # [m] local piece length when avoiding (EGO v2 polyTraj_piece_length)
       minco_obstacle_clearance_soft: 0.2     # [m] soft clearance from collided obstacles
       minco_obstacle_clearance: 0.1          # [m] hard clearance, the enforced floor; must stay below _soft
@@ -186,18 +190,88 @@
       gcopter_goal_facing_hold_m: 0.3            # [m] hold attitude this close to the goal
       gcopter_path_facing_max_rate_deg: 20.0     # [deg/s] turn rate limit
       gcopter_sfc_backend: box                   # box | emvp | firi; latched per goal
+      # Phase 1B (v2.0 replan_space_gcopter) GCOPTER controls; default OFF for v1.0 parity.
+      gcopter_use_physical_stop_envelope: true   # true -> use unshrunk physical envelope * gcopter_rho_stop in hold/brake
+      gcopter_rho_stop: 0.88                     # fraction of physical envelope for emergency stop (active when enabled)
+      gcopter_strict_hold_clearance: true        # true -> fail _build_hold_trajectory on clearance violation instead of warning
+      # Phase 2B (v2.0 replan_space_gcopter) GCOPTER controls; default OFF for v1.0 parity.
+      gcopter_sfc_fallback_to_box: true          # true -> fall back to box SFC if firi fails
+      gcopter_human_hard_floor_m: 0.25           # [m] > 0 -> enforce human-layer hard floor in corridor_builder (r + plan_hard_depth)
+      gcopter_clearance_aware_astar: true        # true -> 26-conn clearance-aware A* soft cost
+      gcopter_clearance_preserving_shortcut: true   # true -> reject shortcuts that degrade obstacle clearance
+      gcopter_truncate_fix_stub: true            # true -> merge/drop < 0.10 m final stub in truncate_waypoints
+      # Phase 3B (v2.0 replan_space_gcopter) low-speed stability & 10 Hz safety gatekeeper; default OFF for v1.0 parity.
+      gcopter_low_speed_stretch_guard: true      # true -> guard low-speed time-stretch divergence & attitude torque taper
+      gcopter_overextension_guard: true          # true -> reject overextended or goal-overshooting GCOPTER plans
+      smooth_low_speed_heading: true             # true -> smooth face_travel heading blend & rate scale near speed_threshold
+      safety_gatekeeper_enabled: true            # true -> 10 Hz safety monitor + lightweight Gatekeeper FSM (BACKUP_STOP/EMERGENCY_BRAKE/SAFE_HOLD/ABORT)
+      safety_monitor_rate_hz: 10.0               # [Hz] safety monitor check cadence
+      safety_lookahead_s: 2.0                    # [s] active-trajectory lookahead horizon for safety monitor
+      safety_robot_radius_m: 0.10                # [m] vehicle enclosing sphere radius
+      safety_human_hard_floor_m: 0.09            # [m] depth surface-to-surface hard floor (gk_floor_depth)
+      safety_safe_hold_resume_m: 0.145           # [m] dynamic obstacle clearance required for resume/SAFE_HOLD release (<= plan_hard_depth)
+      safety_static_hard_floor_m: 0.04           # [m] static wall surface-to-surface hard floor (gk_floor_static)
+      safety_static_resume_margin_m: 0.02        # [m] static resume hysteresis margin above static_hard_floor_m
+      safety_backup_stop_resume_s: 0.5           # [s] stopped + clear dwell time before resuming from BACKUP_STOP
+      safety_stop_max_duration_s: 12.0           # [s] max pi_stop duration (C2: >= 8.62s for 0.24 m/s on X-axis)
+      safety_backup_require_known_free: true   # Pillar 4b-1: true with occupancy/ESDF fallback
+      safety_unknown_gap_tolerance_cells: -1   # Pillar 4b-1: -1 auto (0 GT/DA3, 1 Stereo); >=0 explicit override
+      # Pillar 3: finite escalation, cluster tracking, 3D ProgressChecker, SUPER solve-overrun guard
+      replan_forward_dt: 1.0                     # [s] SUPER forward integration dt
+      replan_solve_overrun_s: 3.0                # [s] async replan solve-overrun reject threshold
+      safety_cluster_radius_m: 0.35              # [m] obstacle cluster spatial radius
+      safety_cluster_reappear_window_s: 10.0     # [s] reappear window for moving-obstacle cluster continuity
+      safety_cluster_move_range_m: 0.60          # [m] max predicted move distance within reappear window
+      safety_retreat_min_dist_m: 0.05            # [m] Level 2 RetreatAlongHistory min retreat distance
+      safety_retreat_max_dist_m: 0.15            # [m] Level 2 RetreatAlongHistory max retreat distance
+      safety_retreat_max_speed_mps: 0.05         # [m/s] Level 2 RetreatAlongHistory low-speed cap
+      safety_max_retreat_attempts: 2             # [-] max Level 2 RetreatAlongHistory attempts before Level 3 SAFE_HOLD
+      safety_safe_hold_max_duration_s: 10.0      # [s] Level 3 SAFE_HOLD max wait before ABORT
+      safety_max_safe_hold_entries: 3            # [-] max cumulative SAFE_HOLD entries per goal before ABORT (0=disable)
+      safety_progress_check_enabled: true        # true -> 3D ProgressChecker enabled
+      safety_progress_window_s: 18.0             # [s] sliding window for 3D ProgressChecker (15-20s)
+      safety_progress_min_net_dist_m: 0.08       # [m] min net goal-distance reduction in window
+      safety_progress_min_angle_deg: 15.0        # [deg] min attitude change in window
+      safety_progress_hard_window_s: 60.0        # [s] 2nd-stage net-progress stall window (0 disables)
+      safety_depth_delay_margin_gt_m: 0.13       # [m] GT perception delay margin for dynamic resume lookahead
+      safety_depth_delay_margin_stereo_m: 0.31   # [m] Stereo perception delay margin for dynamic resume lookahead
+      safety_depth_delay_margin_da3_m: 0.22      # [m] DA3 perception delay margin for dynamic resume lookahead
+      # Pillar 2 (FOV alignment & axis-aware braking speed cap); enabled for v2.0 replan_space_gcopter SSOT.
+      fov_alignment_enabled: true                # true -> enforce angle(v, cam_axis) <= max_angle_deg & in-place turn
+      fov_alignment_max_angle_deg: 35.0          # [deg] max allowed angle between travel velocity and camera optical axis
+      fov_alignment_min_speed_mps: 0.02          # [m/s] speed threshold for normal travel FOV alignment
+      fov_alignment_retreat_max_speed_mps: 0.05  # [m/s] max retreat speed during gaze-preserving retreat exception
+      braking_cap_enabled: true                  # true -> enforce axis-aware polynomial braking speed cap
+      braking_tau_gk_s: 0.50                     # [s] GK reaction delay budget (0.70s under 0.2s depth delay)
+      braking_c_poly: 1.875                      # [-] quintic Hermite polynomial braking factor (15/8)
+      braking_margin_m: 0.120                    # [m] stop margin (gk_floor_depth 0.090 + e_track 0.030)
+      braking_rho_stop: 0.88                     # [-] thrust envelope stop fraction for braking speed cap
+      # Trial 2 two-phase static wall escape; enabled for v2.0 replan_space_gcopter SSOT.
+      static_escape_enabled: true                # true -> enable two-phase static wall escape pre-stage
+      static_escape_speed_mps: 0.04              # [m/s] linear push speed during static escape
+      static_escape_max_dist_m: 0.25             # [m] max push distance per escape attempt
+      static_escape_look_timeout_s: 6.0          # [s] max wait in LOOK for rotation + new depth frame
+      static_escape_push_timeout_s: 9.25         # [s] max duration in PUSH (default max_dist/speed + 3.0)
+      static_escape_max_attempts: 2              # [-] max static escape attempts per goal
+      static_escape_align_tol_deg: 15.0          # [deg] camera alignment tolerance in LOOK
       # replan_gusto (GuSTO SCP, 1 Hz replan); requires optional OSQP (install_scripts/osqp.sh).
       # Same conditions as replan_gcopter.
       gusto_local_max_vel: 0.15                  # [m/s] local speed cap
       gusto_replan_period: 1.0                   # [s]
       gusto_goal_facing_hold_m: 0.3              # [m] hold attitude this close to the goal
       gusto_path_facing_max_rate_deg: 20.0       # [deg/s] turn rate limit
+      # v2.0 common platform toggles for replan_gusto; default OFF for v1.0 parity.
+      gusto_clearance_aware_astar: false         # true -> 26-conn clearance-aware A* soft cost
+      gusto_clearance_preserving_shortcut: false # true -> reject shortcuts that degrade obstacle clearance
       # replan_scvx (FOH-SCvx, Malyuta et al. 2022, 1 Hz replan); requires optional OSQP (install_scripts/osqp.sh).
       # Same conditions as replan_gcopter.
       scvx_local_max_vel: 0.15                   # [m/s] local speed cap
       scvx_replan_period: 1.0                    # [s]
       scvx_goal_facing_hold_m: 0.3               # [m] hold attitude this close to the goal
       scvx_path_facing_max_rate_deg: 20.0        # [deg/s] turn rate limit
+      # v2.0 common platform toggles for replan_scvx; default OFF for v1.0 parity.
+      scvx_clearance_aware_astar: false          # true -> 26-conn clearance-aware A* soft cost
+      scvx_clearance_preserving_shortcut: false  # true -> reject shortcuts that degrade obstacle clearance
       # direct_dial_mpc (10 Hz diffusion-annealed sampling MPC, direct translational force)
       dial_mpc_local_max_vel: 0.15               # [m/s] local speed cap
       dial_mpc_control_dt: 0.10                  # [s] 10 Hz MPC update period
@@ -216,24 +290,51 @@
       ipc_path_facing_max_rate_deg: 18.0         # [deg/s] turn rate limit
       ipc_stale_timeout: 0.80                    # [s] suppress direct_force_cmd above this solve age
       ipc_mpc_sfc_backend: firi                  # box | emvp | firi; latched per goal
+      # v2.0 common platform toggles for direct_ipc; default OFF for v1.0 parity.
+      ipc_human_hard_floor_m: 0.0                # [m] > 0 -> enforce human-layer hard floor in corridor_builder (e.g. 0.22)
+      ipc_clearance_aware_astar: false           # true -> 26-conn clearance-aware A* soft cost
+      ipc_clearance_preserving_shortcut: false   # true -> reject shortcuts that degrade obstacle clearance
       obstacle_map_file: jem_octomap.bt      # static map, relative = share/maps/; "" = boxes only (read-only)
       obstacle_grid_resolution: 0.05         # [m] = jem_octomap.bt; 0.1 closed gaps in JAXA layout1 (read-only)
       obstacle_grid_inflation: 0.2           # [m] robot radius 0.1 + 0.1 margin, whole cells (read-only)
+      # Phase 1A (v2.0 replan_space_gcopter) static ESDF & separate inflation; default OFF for v1.0 parity (read-only).
+      esdf_startup_load: true                # true -> load precomputed static ESDF at startup
+      esdf_file: jem_esdf.npy                # static ESDF filename under share/maps/
+      obstacle_grid_separate_inflation: true  # true -> separate static wall vs depth obstacle inflation
+      obstacle_grid_static_inflation: 0.18   # [m] static map inflation (r=0.10 + plan_hard_static=0.08)
+      obstacle_grid_depth_inflation: 0.25    # [m] depth obstacle inflation (r=0.10 + plan_hard_depth=0.15)
+      obstacle_grid_sphere_inflation: true   # true -> Euclidean sphere inflation for depth layer (+half_res)
+      # Pillar 5 (pre-departure verification convergence)
+      reference_route_visible_free_prefix_m: 1.5  # [m] <= 0.0 checks full route; applies to replan_* modes only (static modes check full route)
+      reference_route_allow_start_escape: true    # allow short uninflated-free escape from inflated start
+      reference_route_start_escape_max_m: 0.25    # [m] max uninflated start escape distance
       # boxes = /guidance/virtual_obstacles, depth = depth camera log-odds layer
       # (docs/archive/2026-09-28_virtual_camera_depth_mapping_plan.md); read-only
       obstacle_source: depth
       depth:
+        source: gt                           # gt/virtual | stereo | da3 (wires DepthSourceModel, pose_wait_s, max_pending, timeout, gap tolerance)
         topic: /virtual_camera/main/depth
-        timeout: 1.0                         # [s] no frame this long (TF stamp clock) -> stop and hold
+        extra_sources: ""                    # JSON list of extra depth sources ("" = single primary camera)
+        timeout: -1.0                        # [s] <= 0 auto (1.0 GT/DA3, 1.8 Stereo); > 0 explicit override -> pi_stop + release TTL hold
+        expire_period: 0.2                   # [s] independent periodic expire_depth(now) timer period
         skip_pixel: 1
         min_range: 0.25                      # [m] same as virtual_camera.yaml
-        max_range: 3.0                       # [m]
+        max_range: 2.5                       # [m]
+        ttl_s: 4.5                           # [s] Phase 2A/2B depth TTL (<= 0 disables decay for v1.0 parity)
+        init_unknown: true                   # Pillar 4a: unobserved cells start UNKNOWN (not KNOWN_FREE)
+        near_out_of_fov_keep_radius_m: 2.5   # [m] P2 near-body out-of-FOV TTL retention radius (JEM 断面・閉塞箱の対角 ~2.2 m を被覆; <= 0 disables)
+        near_out_of_fov_max_ttl_s: 30.0      # [s] P2 near-body out-of-FOV max TTL cap (<= 0 disables)
         p_hit: 0.65
         p_miss: 0.35
         p_min: 0.12
         p_max: 0.90
         p_occ: 0.80
         marker_period: 1.0                   # [s] /guidance/depth_occupied for RViz
+        # Phase 1A (v2.0 replan_space_gcopter) depth wall-gate; default OFF for v1.0 parity (read-only).
+        wall_gate_enabled: true              # true -> reject depth returns near static JEM walls
+        wall_gate_tol_hard: 0.12             # [m] hard static-wall rejection band
+        wall_gate_tol_soft: 0.20             # [m] soft static-wall band (requires dynamic anchor)
+        wall_gate_anchor_radius: 0.15        # [m] neighbor search radius for dynamic anchor in soft band
       max_angular_rate_deg: 90.0    # q_des rate limit, untuned guess
       # Wrench-constrained trajectories (e.g. MincoTrajectory): shrink wrench_envelope_halfspaces'
       # g vector by this factor (homothety about the origin, so it stays exact)
@@ -254,6 +355,7 @@
         tolerance_att: 1.0                  # [rad] ... and this of the stop attitude ...
         duration_goal: 3.0                  # [s] ... for this long
         wait_cancel: 10.0                   # [s] or at profile duration + this
+      events_jsonl_path: ""                 # structured telemetry events.jsonl path (empty disables)
 
     # Direct-force control mode parameters read by jaxa_control_node
     direct_force:
@@ -263,98 +365,26 @@
       hold_latch_speed: 0.005      # [m/s] speed threshold to latch stationary hold
 
     control:
-      # Period of the periodic "who owns the fans" status log [s]. 0.0 disables.
-      status_log_period: 2.0
-      # Legacy thrust-allocation selector (jaxa_control_node publishes /ctl/wrench to JAXA fsm).
-      thrust_allocation: builtin
-
-    # Translation-only direction-vector control (control/utils/translation_direction_controller.py).
-    # Not yet wired to any node -- future teleoperation building block.
-    translation_direction_control:
-      control_rate: 50.0       # publish rate [Hz]
-      force_magnitude: 0.02    # commanded force per direction cmd [N]
-      max_force: 0.1           # clamp on commanded force magnitude [N]
+      # IDEA-C4 (Step 1): GNC-side WLS-QP optimal thrust allocator + direct 8-fan duty output.
+      # Default OFF for bit-for-bit parity with the existing JAXA fsm (/ctl/wrench) path.
+      # When enabled, trajectory_controller.trajectory_envelope_allocator_aware should remain
+      # false so 24-facet physical wrench projection is used without Wp/Wm shrinkage.
+      optimal_thrust_allocation_enabled: true
+      optimal_thrust_force_weight: 1.0          # W_w translational force weight
+      optimal_thrust_torque_weight: 100.0       # W_w attitude torque weight (prioritizes torque over force)
+      optimal_thrust_reg_lambda: 1.0e-4         # L2 thrust regularization lambda (minimum-power nullspace tie-break)
+      direct_fan_duty_topic: /ctl/duty          # Float64MultiArray 8-fan duty output topic
 
     hover_control:
-      # imu = IMU only (no TF), tf_imu = TF self-position + IMU (TF correction
-      # layered on the IMU law). Unrecognized value fails at startup.
-      mode: tf_imu
       control_rate: 50.0       # [Hz]
-      # Damps IMU's ABSOLUTE angular rate toward zero -- NOT the attitude D
-      # term (that's tf_correction.kd_att). Reusing it as the attitude D term
-      # made hold worse: iss_body itself rotates in world, so holding a fixed
-      # relative attitude needs nonzero absolute rate (docs/archive/achieved/2026-08-19_phase0_5_findings.md).
-      # Untuned guess; mainly an anti-tumble term for imu-only mode.
-      kd_w: [0.02, 0.02, 0.02]  # angular-rate damping gain (torque per rad/s)
-      kp_a: [0.5, 0.5, 0.5]    # accel disturbance rejection gain (force per m/s^2)
-      deadband_w: 0.01         # gyro deadband [rad/s]
-      deadband_a: 0.02         # acc residual deadband [m/s^2]
-      acc_bias_alpha: 0.01     # EMA coefficient for accelerometer bias estimate
       max_force: 0.1           # output force clamp per axis [N]
-      max_torque: 0.02         # output torque clamp per axis [Nm]
 
-    # TF-pose correction layered on the IMU hover law (mode: tf_imu). IMU stays
-    # primary; this correction is independently clamped so it can never
-    # dominate. TF is a near-truth ~300Hz pull source (unlike the old, noisy
-    # 200Hz nav_correction stream), so no decimation/heavy smoothing here.
     tf_correction:
       reference_frame: iss_body  # parent frame (self-position expressed here)
       target_frame: body         # vehicle frame
-      poll_rate: 50.0           # TF lookup rate [Hz] (measured /tf rate ~300Hz)
       # Liveness: stamp stalled this long -> pure IMU. Stamps compared to
       # other stamps, never this process's clock (sim has no /clock).
       timeout: 1.0              # [s]
-      smooth_window: 5          # Gaussian smoothing window [samples]; 1 disables
-      smooth_sigma: 2.0         # Gaussian weight sigma [samples]
-      # kp_pos/kd_pos: mass-spring-damper design, m*x_ddot = kp_pos*(target-x) -
-      # kd_pos*x_dot, wn=sqrt(kp_pos/m), zeta=kd_pos/(2*sqrt(kp_pos*m)).
-      # zeta=0.9, ts=10s -> wn=4/(zeta*ts)=0.444 rad/s -> kp_pos=m*wn^2,
-      # kd_pos=2*zeta*m*wn. 2026-08-27: recomputed with the sim's ground-truth
-      # mass 3.216kg (docs/arch/2026-08-27_sim_ground_truth_params.md), replacing
-      # the prior measured-but-wrong m=4.5kg estimate (docs/archive/achieved/2026-08-19_phase0_findings.md
-      # despin+force-step). NOT YET re-verified live -- re-check via move_to
-      # round trips before treating as final.
-      kp_pos: [0.635, 0.635, 0.635]   # position error -> force gain [N/m]
-      # kp_att/kd_att: same zeta=0.9 mass-spring-damper design as kp_pos/kd_pos,
-      # kp_att fixed at 0.20 + kd_att at 3x the theoretical zeta=0.9 value
-      # (beat every angle-dependent gain map tried, docs/archive/achieved/2026-08-21_tf_correction_align_optimization.md).
-      # Live-verified via real move_to round trips (docs/archive/achieved/2026-08-21_align_torque_budget_crush_hypothesis.md):
-      # always `ros2 param get` before trusting a result -- a stale live gain
-      # once caused an oscillation false-alarm.
-      # 2026-08-27: recomputed kd_att_align/hold below using the sim's
-      # ground-truth inertia (isotropic 0.0136 kg*m^2, docs/arch/2026-08-27_sim_ground_truth_params.md
-      # /ctl_body/Is) in place of the prior measured-but-wrong anisotropic
-      # estimate [0.0470, 0.0375, 0.0179] kg*m^2 (docs/archive/achieved/2026-08-19_phase0_5_findings.md).
-      # NOT YET re-verified live -- re-check via move_to round trips before
-      # treating as final.
-      # Split into align/hold variants (docs/archive/achieved/2026-08-21_tf_correction_align_optimization.md
-      # 5節 / docs/archive/achieved/2026-08-21_tf_correction_align_hold_gain_split_design.md):
-      # PoseCorrector switches align->hold gain once align_tolerance_deg/
-      # align_settle_time convergence holds (align_gain_max_duration is the backstop).
-      kp_att_align: [0.20, 0.20, 0.20]   # attitude quaternion error -> torque gain [Nm], align phase
-      kp_att_hold: [0.20, 0.20, 0.20]    # same, hold phase
-      kd_att_align: [0.2816, 0.2816, 0.2816]   # relative angular-rate error -> torque gain [Nm/(rad/s)], align phase (recomputed 2026-08-27, see note above)
-      # 2026-08-24: halved from align. At the align-phase gain, steady hover
-      # showed ~0.7deg p-p jitter traced to finite-difference omega_err noise
-      # amplification (not real angular-rate error) -- half the gain cut it
-      # to ~0.06deg p-p. align phase keeps the higher gain (tracking bandwidth
-      # matters more there than hold-stillness).
-      kd_att_hold: [0.1408, 0.1408, 0.1408]  # relative angular-rate error -> torque gain [Nm/(rad/s)], hold phase (recomputed 2026-08-27, see note above)
-      align_tolerance_deg: 3.0      # angle threshold [deg] to switch align->hold gain (independent of guidance.align_tolerance_deg)
-      align_settle_time: 0.5        # min unbroken in-tolerance time [s] before switching, mirrors guidance.align_settle_time hysteresis
-      align_gain_max_duration: 30.0 # safety-net cap [s] on align-gain duration if convergence never reports (TF noise/loss)
-      att_filter_alpha: 0.3         # EMA low-pass on finite-difference omega_err fed to kd_att (docs/archive/achieved/2026-08-21_align_torque_budget_crush_hypothesis.md)
-      kd_pos: [2.573, 2.573, 2.573]  # velocity -> force gain [N/(m/s)], derived alongside kp_pos above (2*zeta*m*wn); see kp_pos note re: mass
-      vel_filter_alpha: 0.3         # EMA blend weight for finite-difference velocity feeding kd_pos; raw signal suspected main gap to JAXA-level (mm) hold precision (docs/archive/achieved/2026-08-19_phase0_findings.md)
-      max_corr_force: 0.05      # correction force clamp, independent of IMU term [N]
-      max_corr_torque: 0.3      # correction torque clamp [Nm]
-      # Off by default (matches prior per-axis-independent clamp). Multi-axis
-      # (composite) large-angle corrections were found to wander off the
-      # commanded rotation axis under saturation because each axis has very
-      # different real torque headroom (0.003/0.0045/0.0082 Nm x/y/z) and gets
-      # clamped independently -- toggle live via `ros2 param set` to A/B test.
-      torque_direction_preserving: false
-      checkpoint_topic: /gnc/checkpoints   # PoseArray (reference frame) path interface
 
     # Trajectory tracking controller:
     # follows a moving p_des/v_des/a_des setpoint on /gnc/trajectory_setpoint.
@@ -375,54 +405,24 @@
       # guidance's TOPP-RA time-parameterization (torque/inertia ->
       # angular-acceleration limit).
       inertia: 0.0136           # vehicle inertia, isotropic [kg*m^2]
-      # kp_pos/kd_pos: same mass-spring-damper design as tf_correction.kp_pos/kd_pos (zeta=0.9, ts=10s), m=3.216kg. Previously undeclared here -> was silently using trajectory_controller.py's stale hardcoded defaults (0.89/3.6, tuned for the old m=4.5kg).
-      kp_pos: [0.635, 0.635, 0.635]   # position error -> force gain [N/m]
-      kd_pos: [2.573, 2.573, 2.573]   # velocity error -> force gain [N/(m/s)]
-      # max_force/kp_att/kd_att/max_torque below were originally tuned
-      # through many sim round trips against increasingly sharp curves (peak
-      # 144.7deg hairpin) -- full history in docs/
-      # trajectory_force_duration_investigation.md. Key findings from that
-      # round: (1) the clamp was acting as implicit damping -- raising it
-      # without retuning kp/kd destabilizes tracking rather than helping;
-      # (2) the fan hardware's real torque ceiling (0.0030-0.0082 Nm) is the
-      # true bottleneck for large errors, not this software clamp.
-      # Per-axis theoretical max from the fan model,
-      # replacing the prior uniform 0.1N clamp. Independent of tf_correction.max_corr_force.
+      # Per-axis theoretical max from the fan model.
       max_force: [0.181, 0.0996, 0.122]   # output force clamp [N] (x,y,z)
       # Shorter than tf_correction.timeout (1.0s): a moving setpoint carries
       # active feedforward (a_des), so a stale one is riskier than a stale
       # static hold target -- fall back to checkpoint hold quickly (~10 missed
       # messages at rate=50Hz).
       timeout: 0.2               # [s]
-      # 2026-08-28: lowered from 0.60 to match tf_correction.kp_att_align/
-      # hold's live-verified 0.20 (docs/
-      # 2026-08-28_toppra_static_path_attitude_overshoot_incident.md "追記
-      # （2026-08-28 その3）"). The old 0.60 -- 3x tf_correction's value,
-      # chosen independently/empirically rather than from the zeta formula
-      # below -- combined with a lower kd_att than even tf_correction's hold
-      # gain to demand torque tens of times the physical ceiling
-      # (0.0030-0.0082 Nm) for errors of only a few degrees, which the
-      # actuation-envelope fix (guidance-side) alone doesn't address: a
-      # feasible planned trajectory still needs some feedback authority to
-      # counter real disturbance (e.g. the sim's own per-fan thrust noise,
-      # stddev 0.012N per docs/arch/2026-08-27_sim_ground_truth_params.md --
-      # ~20% of fj_max), and 0.60 asks for far more correction than that
-      # disturbance scale, or the physical torque budget, can support.
-      kp_att: [0.20, 0.20, 0.20]   # attitude quaternion error -> torque gain [Nm]
-      # kd_att = 2*zeta*sqrt(kp_att*I), zeta=0.6 (unchanged design formula,
-      # recomputed 2026-08-28 for the new kp_att=0.20 above -- same ground-
-      # truth isotropic inertia 0.0136 kg*m^2, docs/arch/2026-08-27_sim_ground_truth_params.md
-      # /ctl_body/Is). NOT YET re-verified live -- re-check via move_to
-      # round trips (straight + curved) before treating as final.
-      kd_att: [0.0626, 0.0626, 0.0626]   # relative angular-rate error -> torque gain [Nm/(rad/s)] (recomputed 2026-08-28, see note above)
-      att_filter_alpha: 1.0        # EMA blend weight for finite-difference omega_err (1.0 = no filtering)
       max_torque: 0.32             # output torque clamp per axis [Nm]
-      # Off by default (matches prior per-axis-independent clamp). See
-      # tf_correction.torque_direction_preserving above and
-      torque_direction_preserving: false
-      # Adds inertia * alpha_des (from /gnc/trajectory_setpoint's angular
-      # acceleration) to the attitude torque. Off until A/B-verified live.
-      attitude_feedforward: false
+      # Phase 1B (v2.0 replan_space_gcopter) 24-facet wrench envelope projection + PID integrator freeze
+      # on TRAJECTORY and HOLD modes; default OFF for v1.0 parity.
+      trajectory_envelope_projection: true
+      trajectory_envelope_rho: 0.98          # fraction of unshrunk physical wrench envelope
+      trajectory_envelope_torque_rho: 0.72   # 0.0 disables torque radial cap
+      trajectory_envelope_allocator_aware: false  # true -> refine alpha against JaxaThrustAllocator Wp/Wm
+      # Independent control upgrades; all default OFF for v1.0/v2.0 bit-for-bit parity.
+      so3_attitude_enabled: false            # true -> geometric SO(3) attitude controller (no quaternion double-cover flip)
+      so3_max_torque: 0.0                    # [Nm] optional SO(3) torque norm cap (0.0 disables; physical axis ceiling ~0.0030-0.0082 Nm)
+      delay_compensation_s: 0.0              # [s] Smith-predictor actuation latency compensation in [0.0, 0.25] (0.0 disables)
 
     # Keyboard teleoperation (docs/archive/achieved/2026-10-01_teleop_keyboard_design.md). The reference moves with the held keys
     # and is published on /gnc/trajectory_setpoint; accelerations are fractions of what the fans can do

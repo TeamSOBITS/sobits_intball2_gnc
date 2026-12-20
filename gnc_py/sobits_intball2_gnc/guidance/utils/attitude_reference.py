@@ -43,7 +43,10 @@ def _hold_quat(prev_q_des):
 
 
 def _align_axis_q_des(direction, threshold, prev_q_des, forward_axis=(1.0, 0.0, 0.0),
-                      dt=None, max_angular_rate=None):
+                      dt=None, max_angular_rate=None,
+                      smooth_low_speed_heading=False,
+                      heading_blend_upper_speed=None,
+                      low_speed_full_rate=False):
     """Point ``forward_axis`` along ``direction`` with hold, roll preservation, and rate limit."""
     direction = np.asarray(direction, dtype=float)
     if direction.shape != (3,) or not np.all(np.isfinite(direction)):
@@ -65,6 +68,27 @@ def _align_axis_q_des(direction, threshold, prev_q_des, forward_axis=(1.0, 0.0, 
     prev_q_des = np.asarray(prev_q_des, dtype=float)
     target = _preserve_roll(target, forward_axis, prev_q_des)
 
+    if smooth_low_speed_heading and not low_speed_full_rate:
+        v_lo = max(float(threshold), 1e-6)
+        v_hi_default = max(3.0 * v_lo, 0.06)
+        v_hi = (
+            max(float(heading_blend_upper_speed), v_lo + 1e-3)
+            if heading_blend_upper_speed is not None
+            else v_hi_default
+        )
+        u = float(np.clip((norm - v_lo) / max(v_hi - v_lo, 1e-6), 0.0, 1.0))
+        blend = u * u * (3.0 - 2.0 * u)
+        if blend <= 0.0:
+            return _hold_quat(prev_q_des)
+        if blend < 1.0:
+            t_q = -target if float(np.dot(prev_q_des, target)) < 0.0 else target
+            target = _slerp(prev_q_des, t_q, blend)
+        if dt is None or max_angular_rate is None:
+            return target
+        return _rate_limited_step(
+            prev_q_des, target, float(max_angular_rate) * float(dt) * blend
+        )
+
     if dt is None or max_angular_rate is None:
         return target
 
@@ -72,7 +96,10 @@ def _align_axis_q_des(direction, threshold, prev_q_des, forward_axis=(1.0, 0.0, 
 
 
 def compute_q_des(v_des, prev_q_des, speed_threshold, forward_axis=(1.0, 0.0, 0.0),
-                  dt=None, max_angular_rate=None):
+                  dt=None, max_angular_rate=None,
+                  smooth_low_speed_heading=False,
+                  heading_blend_upper_speed=None,
+                  low_speed_full_rate=False):
     """Return ``q_des`` that points ``forward_axis`` (body frame) along ``v_des``.
 
     ``v_des`` is a reference-frame velocity vector. If its norm is below
@@ -91,6 +118,9 @@ def compute_q_des(v_des, prev_q_des, speed_threshold, forward_axis=(1.0, 0.0, 0.
         forward_axis=forward_axis,
         dt=dt,
         max_angular_rate=max_angular_rate,
+        smooth_low_speed_heading=smooth_low_speed_heading,
+        heading_blend_upper_speed=heading_blend_upper_speed,
+        low_speed_full_rate=low_speed_full_rate,
     )
 
 
@@ -186,7 +216,9 @@ def compute_attitude_q_des(attitude_mode, *, prev_q_des, v_des=None, own_pos=Non
                            forward_axis=(1.0, 0.0, 0.0),
                            min_distance=DEFAULT_LOOK_AT_MIN_DISTANCE,
                            dt=None, max_angular_rate=None,
-                           camera_offset_body=(0.0, 0.0, 0.0)):
+                           camera_offset_body=(0.0, 0.0, 0.0),
+                           smooth_low_speed_heading=False,
+                           heading_blend_upper_speed=None):
     """Dispatch ``q_des`` computation for ``fixed``, ``face_travel``, or ``look_at``."""
     mode = resolve_attitude_mode(attitude_mode)
     if mode == "fixed":
@@ -201,6 +233,8 @@ def compute_attitude_q_des(attitude_mode, *, prev_q_des, v_des=None, own_pos=Non
             forward_axis=forward_axis,
             dt=dt,
             max_angular_rate=max_angular_rate,
+            smooth_low_speed_heading=smooth_low_speed_heading,
+            heading_blend_upper_speed=heading_blend_upper_speed,
         )
     return compute_look_at_q_des(
         own_pos,

@@ -209,20 +209,29 @@ def evaluate_control(
     window_wall_sec,
     ctl_status_type,
     observable=True,
+    duty_count=0,
+    expect_direct_duty=False,
 ):
-    """Who controls the vehicle, from the observed /ctl/wrench and /ctl/status.
-
-    ``observable`` is False when the observation itself is unreliable (no bridge,
-    sim clock stopped): a silent /ctl/wrench then says nothing about the vehicle.
-    """
+    """Who controls the vehicle, from the observed /ctl/wrench, /ctl/duty, and /ctl/status."""
     rate_hz = (
         (wrench_count / window_wall_sec) if observable and window_wall_sec > 0.0 else None
     )
-    verdict = judge_control_authority(control_node_present, rate_hz, ctl_status_type)
+    duty_hz = (
+        (duty_count / window_wall_sec) if observable and window_wall_sec > 0.0 else 0.0
+    )
+    verdict = judge_control_authority(
+        control_node_present,
+        rate_hz,
+        ctl_status_type,
+        duty_hz=duty_hz,
+        expect_direct_duty=bool(expect_direct_duty),
+    )
     return {
         "authority": verdict.authority,
         "detail": verdict.detail,
         "wrench_rate_hz": rate_hz,
+        "duty_rate_hz": duty_hz,
+        "expect_direct_duty": bool(expect_direct_duty),
         "ctl_status_type": ctl_status_type,
     }
 
@@ -546,6 +555,31 @@ def format_report(status) -> str:
     return "\n".join(lines)
 
 
+def _query_optimal_alloc_enabled(node, timeout_sec: float) -> bool:
+    """Query control.optimal_thrust_allocation_enabled from /jaxa_control_node."""
+    from rcl_interfaces.srv import GetParameters
+    import rclpy
+    client = node.create_client(GetParameters, "/jaxa_control_node/get_parameters")
+    deadline = time.monotonic() + timeout_sec
+    try:
+        while time.monotonic() < deadline and not client.service_is_ready():
+            rclpy.spin_once(node, timeout_sec=min(0.05, max(0.0, deadline - time.monotonic())))
+        if not client.service_is_ready():
+            return False
+        req = GetParameters.Request()
+        req.names = ["control.optimal_thrust_allocation_enabled"]
+        fut = client.call_async(req)
+        while time.monotonic() < deadline and not fut.done():
+            rclpy.spin_once(node, timeout_sec=min(0.05, max(0.0, deadline - time.monotonic())))
+        if not fut.done() or fut.result() is None or not fut.result().values:
+            return False
+        return bool(fut.result().values[0].bool_value)
+    except Exception:
+        return False
+    finally:
+        node.destroy_client(client)
+
+
 def _query_guidance_parameters(node, timeout_sec: float):
     """Query GUIDANCE_PARAM_NAMES from /guidance_node via GetParameters."""
     from rcl_interfaces.srv import GetParameters
@@ -771,6 +805,11 @@ def collect_sim_status(
             last_wall_sec=last_clock_wall,
             window_wall_sec=window_wall_sec,
         )
+        expect_direct_duty = (
+            _query_optimal_alloc_enabled(node, min(timeout_sec, 1.5))
+            if nodes_status["control_node_present"]
+            else False
+        )
         control_status = evaluate_control(
             nodes_status["control_node_present"],
             authority_probe.wrench_count,
@@ -779,6 +818,8 @@ def collect_sim_status(
             observable=bool(nodes_status["present"].get("/ros_bridge"))
             and clock_status["available"]
             and not clock_status["stalled"],
+            duty_count=topic_counts.get("/ctl/duty", 0),
+            expect_direct_duty=expect_direct_duty,
         )
         topic_rows = compute_topic_rates(
             topic_counts=topic_counts,

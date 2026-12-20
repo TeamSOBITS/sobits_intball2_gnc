@@ -116,7 +116,7 @@ STATIC_QOS = QoSProfile(
 )
 TARGET_FRAME = "body"
 GUIDANCE_NODE = "guidance_node"
-DUTY_SATURATION_THRESHOLD = 0.99
+DUTY_SATURATION_THRESHOLD = 0.989
 PHASE_TRAJECTORY = "trajectory"
 PHASE_ALIGN = "align"
 DEFAULT_SNAPSHOT_TOPICS = {
@@ -894,7 +894,7 @@ def main(argv=None):
         max_duty_per_sample = [max(row) for row in duty_values]
         n_saturated = sum(1 for m in max_duty_per_sample if m >= DUTY_SATURATION_THRESHOLD)
         sat_pct = 100.0 * n_saturated / len(max_duty_per_sample)
-        print("fan duty (%d fans, saturation threshold=%.2f):" % (n_fans, DUTY_SATURATION_THRESHOLD))
+        print("fan duty (%d fans, saturation threshold=%.3f):" % (n_fans, DUTY_SATURATION_THRESHOLD))
         print("  max duty overall=%.3f, samples saturated=%d/%d (%.1f%%)"
               % (max(max_duty_per_sample), n_saturated, len(max_duty_per_sample), sat_pct))
         duty_summary = {

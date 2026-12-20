@@ -102,6 +102,10 @@ class IpcMpcConfig:
     clearance_substep_m: float = 0.02
     # H-7: Subdivide each mpc_dt step into sub-knots for OSQP corridor enforcement.
     corridor_substeps: int = 2
+    # v2.0 common platform toggles (all default OFF to preserve v1.0 direct_ipc bit-for-bit)
+    clearance_aware_astar: bool = False
+    clearance_preserving_shortcut: bool = False
+    human_hard_floor_m: float = 0.0
 
 
 def _default_box_force_envelope(
@@ -213,6 +217,7 @@ class IpcMpcLocalPlanner:
         grid=None,
         bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
         require_guide: bool = False,
+        static_esdf: Any = None,
     ) -> None:
         import sobits_intball2_gnc_cpp as _cpp
 
@@ -224,6 +229,7 @@ class IpcMpcLocalPlanner:
 
         self._cpp = _cpp
         self._cfg = config if config is not None else IpcMpcConfig()
+        self._static_esdf = static_esdf
         if self._cfg.sfc_backend not in VALID_SFC_BACKENDS:
             raise ValueError(
                 "sfc_backend must be one of %s, got %r"
@@ -247,6 +253,20 @@ class IpcMpcLocalPlanner:
         ):
             raise ValueError(
                 "min_depth_clearance_m and min_static_clearance_m must be finite and non-negative"
+            )
+        if (
+            not np.isfinite(self._cfg.human_hard_floor_m)
+            or self._cfg.human_hard_floor_m < 0.0
+        ):
+            raise ValueError("human_hard_floor_m must be finite and non-negative")
+        if (
+            not np.isfinite(self._cfg.static_inflation_m)
+            or self._cfg.static_inflation_m < 0.0
+            or not np.isfinite(self._cfg.depth_inflation_m)
+            or self._cfg.depth_inflation_m < 0.0
+        ):
+            raise ValueError(
+                "static_inflation_m and depth_inflation_m must be finite and non-negative"
             )
         if (
             not np.isfinite(self._cfg.clearance_substep_m)
@@ -328,7 +348,11 @@ class IpcMpcLocalPlanner:
                 self._route_pts,
                 grid,
                 bounds,
-                LocalGuideConfig(lookahead_m=float(self._cfg.horizon_guide_m)),
+                LocalGuideConfig(
+                    lookahead_m=float(self._cfg.horizon_guide_m),
+                    clearance_aware_astar=bool(self._cfg.clearance_aware_astar),
+                    clearance_preserving_shortcut=bool(self._cfg.clearance_preserving_shortcut),
+                ),
             )
 
         # Planning wrench envelope: production wrench_envelope is pre-scaled by
@@ -650,17 +674,77 @@ class IpcMpcLocalPlanner:
         return False
 
     def _detour_if_blocked(
-        self, p0: np.ndarray, wps: np.ndarray, is_final: bool
+        self,
+        p0: np.ndarray,
+        wps: np.ndarray,
+        is_final: bool,
+        obs_snapshot: Any = None,
     ) -> Tuple[np.ndarray, bool]:
-        """Replace ``wps`` by a local A* detour when it crosses inflated occupancy."""
+        """Replace ``wps`` by a local A* detour when it crosses inflated occupancy or lacks clearance."""
         guide = self._guide
-        if all(
+        clearance_mode = bool(
+            self._cfg.clearance_aware_astar or self._cfg.clearance_preserving_shortcut
+        )
+        all_free = all(
             segment_is_free(a, b, guide.grid, guide.bounds)
             for a, b in zip(wps[:-1], wps[1:])
-        ):
-            return wps, is_final
-        goal_pt, goal_is_final = guide.walked_goal(p0)
-        detour = np.asarray(guide.guide_waypoints(p0, goal_pt), dtype=float)
+        )
+        if all_free:
+            if not clearance_mode:
+                return wps, is_final
+            depth_pts = getattr(obs_snapshot, "depth_points", None)
+            static_pts = getattr(obs_snapshot, "static_points", None)
+            depth_tree = guide._resolve_depth_tree(depth_pts)
+            req_dyn = max(
+                float(guide.config.shortcut_dynamic_margin_m),
+                float(self._cfg.human_hard_floor_m),
+                float(self._cfg.min_depth_clearance_m),
+            )
+            req_static = max(
+                float(guide.config.shortcut_static_margin_m),
+                float(self._cfg.min_static_clearance_m),
+            )
+            has_static = self._static_esdf is not None or (
+                static_pts is not None
+                and len(np.asarray(static_pts, dtype=float).reshape(-1, 3)) > 0
+            )
+            sufficient_clearance = True
+            for a, b in zip(wps[:-1], wps[1:]):
+                if depth_tree is not None:
+                    if guide._segment_dynamic_clearance(a, b, depth_tree) < req_dyn - 1e-9:
+                        sufficient_clearance = False
+                        break
+                if has_static:
+                    if (
+                        guide._segment_static_clearance(
+                            a, b, static_points=static_pts, static_esdf=self._static_esdf
+                        )
+                        < req_static - 1e-9
+                    ):
+                        sufficient_clearance = False
+                        break
+            if sufficient_clearance:
+                return wps, is_final
+        if clearance_mode:
+            try:
+                goal_pt, goal_is_final = guide.walked_goal(p0)
+                depth_pts = getattr(obs_snapshot, "depth_points", None)
+                static_pts = getattr(obs_snapshot, "static_points", None)
+                detour = np.asarray(
+                    guide.guide_waypoints(
+                        p0,
+                        goal_pt,
+                        depth_points=depth_pts,
+                        static_points=static_pts,
+                        static_esdf=self._static_esdf,
+                    ),
+                    dtype=float,
+                )
+            except Exception:
+                return wps, is_final
+        else:
+            goal_pt, goal_is_final = guide.walked_goal(p0)
+            detour = np.asarray(guide.guide_waypoints(p0, goal_pt), dtype=float)
         cut = _truncate_polyline(detour, float(self._cfg.horizon_guide_m))
         full_len = float(np.sum(np.linalg.norm(np.diff(detour, axis=0), axis=1)))
         cut_len = float(np.sum(np.linalg.norm(np.diff(cut, axis=0), axis=1)))
@@ -798,20 +882,42 @@ class IpcMpcLocalPlanner:
         return point_sets, n_depth_used, n_static_used, used_inflations
 
     def _build_corridor_via_cpp(
-        self, wps: np.ndarray, point_sets: List[Tuple[np.ndarray, float]]
+        self,
+        wps: np.ndarray,
+        point_sets: List[Tuple[np.ndarray, float]],
+        *,
+        has_depth_layer: bool = False,
     ) -> List[Any]:
-        ok, _err, segs, _n_pl, _n_rel = self._cpp.build_ipc_corridor_planes(
-            wps,
-            point_sets,
-            corridor_expand_m=float(self._cfg.sfc_expand_m),
-            influence_m=float(self._cfg.sfc_influence_m),
-            max_planes=int(self._cfg.sfc_max_planes),
-            plane_spacing_m=float(self._cfg.sfc_plane_spacing_m),
-            inside_policy="relax_skip",
-            sfc_backend=str(self._cfg.sfc_backend),
-            voxel_half_res_m=float(self._cfg.sfc_voxel_half_res_m),
-            min_safe_clearance_m=float(self._cfg.min_static_clearance_m),
-        )
+        if float(self._cfg.human_hard_floor_m) > 0.0 and hasattr(
+            self._cpp, "build_corridor_planes"
+        ):
+            ok, _err, segs, _n_pl, _n_rel = self._cpp.build_corridor_planes(
+                wps,
+                point_sets,
+                corridor_expand_m=float(self._cfg.sfc_expand_m),
+                influence_m=float(self._cfg.sfc_influence_m),
+                max_planes=int(self._cfg.sfc_max_planes),
+                plane_spacing_m=float(self._cfg.sfc_plane_spacing_m),
+                inside_policy="relax_skip",
+                sfc_backend=str(self._cfg.sfc_backend),
+                voxel_half_res_m=float(self._cfg.sfc_voxel_half_res_m),
+                human_hard_floor_m=float(self._cfg.human_hard_floor_m),
+                human_layer_index=(0 if has_depth_layer else -1),
+                min_safe_clearance_m=float(self._cfg.min_static_clearance_m),
+            )
+        else:
+            ok, _err, segs, _n_pl, _n_rel = self._cpp.build_ipc_corridor_planes(
+                wps,
+                point_sets,
+                corridor_expand_m=float(self._cfg.sfc_expand_m),
+                influence_m=float(self._cfg.sfc_influence_m),
+                max_planes=int(self._cfg.sfc_max_planes),
+                plane_spacing_m=float(self._cfg.sfc_plane_spacing_m),
+                inside_policy="relax_skip",
+                sfc_backend=str(self._cfg.sfc_backend),
+                voxel_half_res_m=float(self._cfg.sfc_voxel_half_res_m),
+                min_safe_clearance_m=float(self._cfg.min_static_clearance_m),
+            )
         if not ok or len(segs) != len(wps) - 1:
             # Solving without corridors would ignore every obstacle.
             raise LocalPlanError("corridor build failed: %s" % (_err,))
@@ -840,7 +946,7 @@ class IpcMpcLocalPlanner:
             dedup.append(self._goal.copy())
         wps = np.asarray(dedup, dtype=float)
         if self._guide is not None:
-            wps, is_final = self._detour_if_blocked(p0, wps, is_final)
+            wps, is_final = self._detour_if_blocked(p0, wps, is_final, obs_snapshot=obs_snapshot)
 
         corridors: List[Any] = []
         n_static_used = 0
@@ -856,7 +962,9 @@ class IpcMpcLocalPlanner:
                 # Always build fresh corridors along the current waypoints (including
                 # point_sets == [] in open space, which creates finite AABB bounds
                 # around wps instead of staying pinned to a stale cached corridor).
-                corridors = self._build_corridor_via_cpp(wps, point_sets)
+                corridors = self._build_corridor_via_cpp(
+                    wps, point_sets, has_depth_layer=(n_depth_used > 0)
+                )
                 if not corridors and self._corridors:
                     # IP-M2: Preserve best cached corridor only on degenerate empty return.
                     corridors = self._select_best_corridor_for_point(self._corridors, p0)
@@ -882,7 +990,9 @@ class IpcMpcLocalPlanner:
                     point_sets, n_depth_used, n_static_used, used_inflations = (
                         self._crop_obstacle_point_sets(hold_wps, obs_snapshot)
                     )
-                    corridors = self._build_corridor_via_cpp(hold_wps, point_sets)
+                    corridors = self._build_corridor_via_cpp(
+                        hold_wps, point_sets, has_depth_layer=(n_depth_used > 0)
+                    )
         elif not has_valid_seg and self._corridors:
             corridors = self._select_best_corridor_for_point(self._corridors, p0)
             n_static_used = self._last_sfc_static_count

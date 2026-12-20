@@ -14,332 +14,24 @@ static/depth point clouds from worker threads, :class:`StaticEsdfMap` and
 :class:`ObstacleSnapshot` provide immutable, read-only views with disk caching
 under ``~/.cache/sobits_intball2_gnc/``.
 """
-from dataclasses import dataclass
-import hashlib
-import json
-import os
-import tempfile
+import contextlib
 import threading
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
-DEFAULT_ESDF_CACHE_DIR = os.path.join(
-    os.path.expanduser("~"), ".cache", "sobits_intball2_gnc"
+from sobits_intball2_gnc.guidance.search.obstacle_types import (
+    _DIRECT_LEASE_TOKEN,
+    DepthLayerResetResult,
+    ObstacleSnapshot,
+    ReobservationWaitConfig,
+    TtlLease,
 )
-DEFAULT_PRECOMPUTED_ESDF_NAME = "jem_esdf"
-
-
-def _as_readonly_array(arr, dtype=float, shape=None) -> np.ndarray:
-    """Return a contiguous read-only copy (or view if already immutable & matching)."""
-    out = np.asarray(arr, dtype=dtype)
-    if shape is not None:
-        out = out.reshape(shape)
-    if out.flags.writeable or not out.flags.c_contiguous or out.base is not None:
-        out = np.array(out, dtype=dtype, copy=True, order="C")
-        out.setflags(write=False)
-    return out
-
-
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _geometry_cache_key(points: np.ndarray, resolution: float, padding_voxels: int) -> str:
-    """Deterministic sha256 key from quantized static map geometry and grid parameters."""
-    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
-    res = float(resolution)
-    # Quantize to grid cells and sort uniquely so point order never changes the key.
-    ijk = np.floor(pts / res + 0.5).astype(np.int64)
-    if len(ijk) > 0:
-        ijk = np.unique(ijk, axis=0)
-    h = hashlib.sha256()
-    h.update(f"esdf_v1|res={res:.9f}|pad={int(padding_voxels)}|n={len(ijk)}|".encode("ascii"))
-    h.update(np.ascontiguousarray(ijk, dtype=np.int64).tobytes())
-    return h.hexdigest()
-
-
-class StaticEsdfMap:
-    """Immutable 3D Euclidean Signed Distance Field (ESDF) over static obstacles.
-
-    Conventions match ``gnc_py/maps/jem_esdf.json``:
-    - ``values`` has shape ``(nx, ny, nz)``, C-contiguous ``float32``, read-only.
-    - ``origin`` is the world coordinate ``[x, y, z]`` of the center of voxel ``[0, 0, 0]``.
-    - Voxel ``(ix, iy, iz)`` center sits at ``origin + resolution * (ix, iy, iz)``.
-    """
-
-    def __init__(
-        self,
-        values: np.ndarray,
-        origin,
-        resolution: float,
-        source: str = "computed",
-        cache_key: Optional[str] = None,
-    ) -> None:
-        arr = np.asarray(values, dtype=np.float32)
-        if arr.ndim != 3 or arr.size == 0:
-            raise ValueError("StaticEsdfMap values must be a non-empty 3D float32 array")
-        if not np.all(np.isfinite(arr)):
-            raise ValueError("StaticEsdfMap values must be finite")
-        res = float(resolution)
-        if not np.isfinite(res) or res <= 0.0:
-            raise ValueError("StaticEsdfMap resolution must be finite > 0")
-        orig = np.asarray(origin, dtype=np.float64).reshape(3)
-        if not np.all(np.isfinite(orig)):
-            raise ValueError("StaticEsdfMap origin must be 3 finite values")
-
-        self._values = _as_readonly_array(arr, dtype=np.float32)
-        self._origin = _as_readonly_array(orig, dtype=np.float64, shape=(3,))
-        self._resolution = res
-        self._source = str(source)
-        self._cache_key = cache_key
-
-    @property
-    def values(self) -> np.ndarray:
-        return self._values
-
-    @property
-    def origin(self) -> np.ndarray:
-        return self._origin
-
-    @property
-    def resolution(self) -> float:
-        return self._resolution
-
-    @property
-    def shape(self) -> Tuple[int, int, int]:
-        return tuple(int(v) for v in self._values.shape)
-
-    @property
-    def source(self) -> str:
-        return self._source
-
-    @property
-    def cache_key(self) -> Optional[str]:
-        return self._cache_key
-
-    def inside_grid(self, points) -> np.ndarray:
-        """Return bool (or bool array) indicating whether world point(s) lie inside the grid."""
-        pts = np.asarray(points, dtype=np.float64)
-        single = pts.ndim == 1
-        pts_2d = np.atleast_2d(pts)
-        u = (pts_2d - self._origin[None, :]) / self._resolution
-        hi = np.asarray(self._values.shape, dtype=np.float64) - 1.0
-        inside = np.all((u >= 0.0) & (u <= hi[None, :]), axis=1)
-        return bool(inside[0]) if single else inside
-
-    def query_nearest(self, point) -> float:
-        """Nearest-voxel ESDF distance [m] at world coordinate ``point``."""
-        pt = np.asarray(point, dtype=np.float64).reshape(3)
-        inv_res = 1.0 / self._resolution
-        ix = int(np.clip(round((pt[0] - self._origin[0]) * inv_res), 0, self._values.shape[0] - 1))
-        iy = int(np.clip(round((pt[1] - self._origin[1]) * inv_res), 0, self._values.shape[1] - 1))
-        iz = int(np.clip(round((pt[2] - self._origin[2]) * inv_res), 0, self._values.shape[2] - 1))
-        return float(self._values[ix, iy, iz])
-
-    @classmethod
-    def from_precomputed(
-        cls,
-        esdf_dir_or_json: str,
-        expected_bt: Optional[str] = None,
-        name: str = DEFAULT_PRECOMPUTED_ESDF_NAME,
-        expected_resolution: Optional[float] = None,
-    ) -> "StaticEsdfMap":
-        """Load a precomputed ``<name>.npy`` + ``<name>.json`` ESDF pair."""
-        if os.path.isdir(esdf_dir_or_json):
-            base = os.path.join(esdf_dir_or_json, name)
-        elif esdf_dir_or_json.endswith(".json"):
-            base = esdf_dir_or_json[:-5]
-        elif esdf_dir_or_json.endswith(".npy"):
-            base = esdf_dir_or_json[:-4]
-        else:
-            base = esdf_dir_or_json
-
-        json_path = base + ".json"
-        npy_path = base + ".npy"
-        if not (os.path.isfile(json_path) and os.path.isfile(npy_path)):
-            raise FileNotFoundError(f"Precomputed ESDF pair not found at {base}.{{json,npy}}")
-
-        with open(json_path, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-
-        res = float(meta["resolution_m"])
-        if expected_resolution is not None and abs(res - float(expected_resolution)) > 1e-6:
-            raise ValueError(
-                f"Precomputed ESDF resolution {res} != requested {expected_resolution}"
-            )
-
-        if expected_bt is not None and os.path.isfile(expected_bt):
-            src = meta.get("source_bt") or {}
-            if "size_bytes" in src and os.path.getsize(expected_bt) != int(src["size_bytes"]):
-                raise ValueError(f"Precomputed ESDF size mismatch for {expected_bt}")
-            if "sha256" in src and _sha256_file(expected_bt) != str(src["sha256"]):
-                raise ValueError(f"Precomputed ESDF sha256 mismatch for {expected_bt}")
-
-        values = np.load(npy_path)
-        shape = tuple(int(v) for v in meta["shape_xyz"])
-        if values.shape != shape or values.dtype != np.float32:
-            raise ValueError(
-                f"Precomputed ESDF array ({values.shape}, {values.dtype}) != metadata ({shape}, float32)"
-            )
-        origin = meta["origin_voxel0_center_xyz_m"]
-        return cls(values=values, origin=origin, resolution=res, source="precomputed")
-
-    @classmethod
-    def from_points(
-        cls,
-        points: np.ndarray,
-        resolution: float = 0.05,
-        padding_voxels: int = 10,
-        cache_dir: Optional[str] = DEFAULT_ESDF_CACHE_DIR,
-    ) -> "StaticEsdfMap":
-        """Build an ESDF from static 3D obstacle points, caching by geometry sha256."""
-        pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
-        if len(pts) == 0:
-            raise ValueError("Cannot build StaticEsdfMap from empty point set")
-        res = float(resolution)
-        if not np.isfinite(res) or res <= 0.0:
-            raise ValueError("resolution must be finite > 0")
-        pad = max(1, int(padding_voxels))
-
-        key = _geometry_cache_key(pts, res, pad)
-        cache_path = None
-        if cache_dir:
-            try:
-                os.makedirs(cache_dir, exist_ok=True)
-                cache_path = os.path.join(cache_dir, f"esdf_{key}.npz")
-            except OSError:
-                cache_path = None
-            if cache_path is not None and os.path.isfile(cache_path):
-                try:
-                    with np.load(cache_path) as data:
-                        return cls(
-                            values=data["values"],
-                            origin=data["origin"],
-                            resolution=float(data["resolution"]),
-                            source="cache",
-                            cache_key=key,
-                        )
-                except Exception:
-                    # Corrupted or stale cache entry: recompute cleanly below.
-                    pass
-
-        from scipy import ndimage
-
-        ijk = np.floor(pts / res + 0.5).astype(np.int64)
-        lo = ijk.min(axis=0) - pad
-        hi = ijk.max(axis=0) + pad  # inclusive
-        shape = tuple(int(v) for v in (hi - lo + 1))
-        occ = np.zeros(shape, dtype=bool)
-        rel = ijk - lo[None, :]
-        occ[rel[:, 0], rel[:, 1], rel[:, 2]] = True
-        values = ndimage.distance_transform_edt(~occ, sampling=res).astype(np.float32)
-        origin = lo.astype(np.float64) * res
-
-        if cache_path is not None:
-            try:
-                fd, tmp_path = tempfile.mkstemp(
-                    prefix=f".esdf_{key[:12]}_", suffix=".npz", dir=cache_dir
-                )
-                os.close(fd)
-                try:
-                    np.savez(
-                        tmp_path,
-                        values=np.ascontiguousarray(values, dtype=np.float32),
-                        origin=np.ascontiguousarray(origin, dtype=np.float64),
-                        resolution=np.asarray(res, dtype=np.float64),
-                    )
-                    os.replace(tmp_path, cache_path)
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-            except OSError:
-                pass
-
-        return cls(values=values, origin=origin, resolution=res, source="computed", cache_key=key)
-
-    @classmethod
-    def load_or_build(
-        cls,
-        map_file: Optional[str] = None,
-        static_points: Optional[np.ndarray] = None,
-        resolution: float = 0.05,
-        padding_voxels: int = 10,
-        cache_dir: Optional[str] = DEFAULT_ESDF_CACHE_DIR,
-    ) -> Optional["StaticEsdfMap"]:
-        """Prefer precomputed sibling ``jem_esdf.npy``; fall back to cached EDT build."""
-        if map_file and os.path.isfile(map_file):
-            map_dir = os.path.dirname(os.path.abspath(map_file))
-            candidates = [DEFAULT_PRECOMPUTED_ESDF_NAME]
-            stem = os.path.splitext(os.path.basename(map_file))[0]
-            if stem.endswith("_octomap"):
-                prefix_name = stem[: -len("_octomap")] + "_esdf"
-                if prefix_name not in candidates:
-                    candidates.insert(0, prefix_name)
-            for name in candidates:
-                try:
-                    return cls.from_precomputed(
-                        map_dir,
-                        expected_bt=map_file,
-                        name=name,
-                        expected_resolution=resolution,
-                    )
-                except (FileNotFoundError, ValueError, KeyError, OSError):
-                    continue
-
-        if static_points is None:
-            return None
-        pts = np.asarray(static_points, dtype=np.float64).reshape(-1, 3)
-        if len(pts) == 0:
-            return None
-        return cls.from_points(
-            pts,
-            resolution=resolution,
-            padding_voxels=padding_voxels,
-            cache_dir=cache_dir,
-        )
-
-
-@dataclass(frozen=True)
-class ObstacleSnapshot:
-    """Immutable, thread-safe snapshot of static + depth obstacle state.
-
-    Keeps ``static_points`` and ``depth_points`` cleanly separated and read-only
-    so worker threads (e.g., 10 Hz sampling MPC or corridor-based MPC) can read
-    consistent geometry without locking against depth callbacks.
-    """
-
-    version: int
-    static_points: np.ndarray
-    depth_points: np.ndarray
-    static_esdf: Optional[StaticEsdfMap]
-    depth_stamp: Optional[float]
-    depth_point_count: int
-    static_point_count: int
-    inflation: float
-    bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
-
-    def __post_init__(self) -> None:
-        static_ro = _as_readonly_array(self.static_points, dtype=np.float64, shape=(-1, 3))
-        depth_ro = _as_readonly_array(self.depth_points, dtype=np.float64, shape=(-1, 3))
-        object.__setattr__(self, "static_points", static_ro)
-        object.__setattr__(self, "depth_points", depth_ro)
-        object.__setattr__(self, "static_point_count", int(len(static_ro)))
-        object.__setattr__(self, "depth_point_count", int(len(depth_ro)))
-        object.__setattr__(self, "version", int(self.version))
-        object.__setattr__(self, "inflation", float(self.inflation))
-        if self.bounds is not None:
-            lo = _as_readonly_array(self.bounds[0], dtype=np.float64, shape=(3,))
-            hi = _as_readonly_array(self.bounds[1], dtype=np.float64, shape=(3,))
-            object.__setattr__(self, "bounds", (lo, hi))
-
-    def depth_occupied_cells(self) -> np.ndarray:
-        """Return read-only ``(M, 3)`` depth-occupied cell centers."""
-        return self.depth_points
+from sobits_intball2_gnc.guidance.search.static_esdf_map import (
+    DEFAULT_ESDF_CACHE_DIR,
+    DEFAULT_JEM_INTERIOR_SEED,
+    StaticEsdfMap,
+)
 
 
 class ObstacleMap:
@@ -351,36 +43,125 @@ class ObstacleMap:
         depth_params=None,
         depth_margin=0.3,
         esdf_cache_dir=DEFAULT_ESDF_CACHE_DIR,
+        eager_esdf: bool = False,
+        esdf_file: Optional[str] = None,
+        static_inflation: Optional[float] = None,
+        depth_inflation: Optional[float] = None,
+        wall_gate_config: Optional[Dict[str, object]] = None,
+        sphere_inflation: bool = False,
+        interior_seed: Optional[Sequence[float]] = None,
+        reobservation_wait_config: Optional[ReobservationWaitConfig] = None,
     ):
         import sobits_intball2_gnc_cpp  # 遅延import: minco_trajectory.pyと同じ理由
         self._gnc_cpp = sobits_intball2_gnc_cpp
         self._resolution = float(resolution)
         self._inflation = float(inflation)
+        self._static_inflation = float(static_inflation) if static_inflation is not None else None
+        self._depth_inflation = float(depth_inflation) if depth_inflation is not None else None
+        self._sphere_inflation = bool(sphere_inflation)
+        self._wall_gate_config = dict(wall_gate_config) if wall_gate_config is not None else None
+        self._eager_esdf = bool(eager_esdf)
+        self._interior_seed = (
+            tuple(float(v) for v in np.asarray(interior_seed, dtype=np.float64).reshape(3))
+            if interior_seed is not None
+            else DEFAULT_JEM_INTERIOR_SEED
+        )
         self._map_file = map_file
+        self._esdf_file = str(esdf_file).strip() if esdf_file else None
         self._esdf_cache_dir = esdf_cache_dir
         self._points = (sobits_intball2_gnc_cpp.load_octomap_points(map_file)[1] if map_file else [])
         self._static_array = None
-        self._static_esdf = None
+        self._static_esdf: Optional[StaticEsdfMap] = None
         self._esdf_loaded = False
         self._boxes = {}
+        # Lock acquisition order invariant: always _depth_write_lock -> _lock.
+        self._depth_write_lock = threading.RLock()
         self._lock = threading.RLock()
         self._snapshot_version = 0
+        self._clear_epoch = 0
+        self._depth_obs_seq = 0
+        self._valid_depth_obs_seq = 0
+        self._last_clear_obs_seq = 0
+        self._last_clear_valid_obs_seq = 0
+        self._last_reset_reason = ""
+        self._reobs_wait_config = (
+            reobservation_wait_config
+            if reobservation_wait_config is not None
+            else ReobservationWaitConfig()
+        )
+        self._reobs_wait_epoch: Optional[int] = None
+        self._reobs_wait_base_seq: Optional[int] = None
+        self._reobs_wait_min_obs_delta: int = 0
         self._listeners = []
-        self._depth_params = depth_params
+        self._depth_params = dict(depth_params) if depth_params is not None else None
+        self._depth_source = (
+            str(self._depth_params.pop("depth_source", "gt"))
+            if self._depth_params is not None
+            else "gt"
+        )
         self.last_depth_stamp = None
+        self.last_valid_depth_stamp = None
+        self._depth_source_stamps: Dict[str, float] = {}
+        self._depth_source_frames: Dict[str, int] = {}
+        self._depth_source_configs: Dict[str, Dict[str, object]] = {}
+        self._depth_source_profiles: Dict[str, str] = {"primary": self._depth_source}
+        self._auxiliary_invalidated: set[str] = set()
+        self._initial_unknown_sphere_cleared = False
+        self._depth_ttl_leases: set[str] = set()
+        self._depth_ttl_owner_tokens: Dict[str, set[object]] = {}
+        self._depth_ttl_hold_cm = None
+        self._depth_ttl_hold_ctl = None
         # ``() -> bool`` set by the owner in depth mode; trackers stop while it is False.
         self.sensor_fresh_fn = None
+
+        wall_gate_enabled = bool(
+            self._wall_gate_config is not None and self._wall_gate_config.get("enabled", False)
+        )
+        if self._eager_esdf or wall_gate_enabled:
+            self._static_esdf = StaticEsdfMap.load_or_build(
+                map_file=self._map_file,
+                static_points=self.static_points if self.static_point_count > 0 else None,
+                resolution=self._resolution,
+                cache_dir=self._esdf_cache_dir,
+                strict_precomputed=True,
+                esdf_file=self._esdf_file,
+            )
+            self._esdf_loaded = True
+            if self._static_esdf is not None:
+                self._static_esdf.compute_interior_mask(seed_world=self._interior_seed)
+
         self.grid = self._build({})
         # Also the reference-route A* search box, so boxes mode needs it too.
         self.depth_bounds = None
         if self._points:
             pts = np.asarray(self._points).reshape(-1, 3)
             self.depth_bounds = (pts.min(axis=0) - depth_margin, pts.max(axis=0) + depth_margin)
-        if depth_params is not None:
+        if self._depth_params is not None:
             if self.depth_bounds is None:
                 raise ValueError("depth mode needs a static map to size the depth layer")
             self.grid.enable_depth_layer(list(self.depth_bounds[0]), list(self.depth_bounds[1]),
-                                         **depth_params)
+                                         **self._depth_params)
+            set_profile_fn = getattr(self.grid, "set_depth_source_profile", None)
+            if callable(set_profile_fn) and self._depth_source:
+                set_profile_fn("primary", self._depth_source)
+            if wall_gate_enabled:
+                self._configure_wall_gate(self.grid)
+
+    def _configure_wall_gate(self, grid) -> None:
+        cfg = self._wall_gate_config or {}
+        if self._static_esdf is not None:
+            grid.set_wall_gate_esdf(
+                self._static_esdf.values,
+                self._static_esdf.origin.tolist(),
+                self._static_esdf.resolution,
+                self._static_esdf.interior_mask,
+            )
+        grid.set_wall_gate_config(
+            enabled=bool(cfg.get("enabled", False)),
+            tol_hard_m=float(cfg.get("tol_hard_m", 0.12)),
+            tol_soft_m=float(cfg.get("tol_soft_m", 0.20)),
+            keep_cell_m=float(cfg.get("keep_cell_m", 0.15)),
+        )
 
     @property
     def uses_depth(self):
@@ -407,7 +188,7 @@ class ObstacleMap:
 
     @property
     def static_esdf(self) -> Optional[StaticEsdfMap]:
-        """Static ESDF loaded lazily (prefers precomputed ``jem_esdf.npy``, else cached EDT)."""
+        """Static ESDF loaded lazily (or eagerly when ``eager_esdf=True``)."""
         if not self._esdf_loaded:
             with self._lock:
                 if not self._esdf_loaded:
@@ -416,6 +197,7 @@ class ObstacleMap:
                         static_points=self.static_points if self.static_point_count > 0 else None,
                         resolution=self._resolution,
                         cache_dir=self._esdf_cache_dir,
+                        esdf_file=self._esdf_file,
                     )
                     self._esdf_loaded = True
         return self._static_esdf
@@ -425,6 +207,29 @@ class ObstacleMap:
         """Configured robot-plus-margin inflation in metres."""
         return self._inflation
 
+    @property
+    def static_inflation(self) -> float:
+        """Effective static-layer hard inflation in metres."""
+        return self._static_inflation if self._static_inflation is not None else self._inflation
+
+    @property
+    def depth_inflation(self) -> float:
+        """Effective depth-layer hard inflation in metres."""
+        return self._depth_inflation if self._depth_inflation is not None else self._inflation
+
+    @property
+    def sphere_inflation(self) -> bool:
+        """Whether the depth layer uses Euclidean sphere inflation."""
+        return self._sphere_inflation
+
+    def wall_gate_stats(self) -> Dict[str, int]:
+        """Cumulative 2-band wall-gate statistics from the C++ OccupancyGrid."""
+        return dict(self.grid.wall_gate_stats())
+
+    def last_wall_gate_stats(self) -> Dict[str, int]:
+        """Last-frame 2-band wall-gate statistics from the C++ OccupancyGrid."""
+        return dict(self.grid.last_wall_gate_stats())
+
     def snapshot(self, include_esdf: bool = True) -> ObstacleSnapshot:
         """Capture an immutable, thread-safe snapshot of static and depth obstacles."""
         esdf = self.static_esdf if include_esdf else None
@@ -433,7 +238,15 @@ class ObstacleMap:
             version = self._snapshot_version
             depth_stamp = self.last_depth_stamp
             grid = self.grid
-            depth_raw = grid.depth_occupied_cells() if self.uses_depth else None
+            masks_raw = None
+            if self.uses_depth:
+                with_masks_fn = getattr(grid, "depth_occupied_cells_with_source_masks", None)
+                if callable(with_masks_fn):
+                    depth_raw, masks_raw = with_masks_fn()
+                else:
+                    depth_raw = grid.depth_occupied_cells()
+            else:
+                depth_raw = None
         if depth_raw is not None:
             depth_pts = np.ascontiguousarray(
                 np.asarray(depth_raw, dtype=np.float64).reshape(-1, 3)
@@ -441,6 +254,13 @@ class ObstacleMap:
         else:
             depth_pts = np.zeros((0, 3), dtype=np.float64)
         depth_pts.setflags(write=False)
+        if masks_raw is not None:
+            masks_arr = np.ascontiguousarray(
+                np.asarray(masks_raw, dtype=np.uint8).reshape(-1)
+            )
+            masks_arr.setflags(write=False)
+        else:
+            masks_arr = None
         return ObstacleSnapshot(
             version=version,
             static_points=static_pts,
@@ -451,21 +271,8 @@ class ObstacleMap:
             static_point_count=len(static_pts),
             inflation=self._inflation,
             bounds=self.depth_bounds,
+            depth_source_masks=masks_arr,
         )
-
-    def corridor_points_snapshot(self):
-        """Static and currently occupied depth points for one FIRI snapshot.
-
-        The returned array is a copy: a corridor solve must not retain mutable
-        depth-layer storage while the depth subscriber integrates its next
-        frame.  Box-mode support is intentionally deferred; boxes have their
-        own replacement-grid transaction semantics and need voxel expansion.
-        """
-        if not self.uses_depth:
-            raise RuntimeError("FIRI corridor snapshots currently require depth obstacles")
-        static = np.asarray(self._points, dtype=float).reshape(-1, 3)
-        depth = np.asarray(self.grid.depth_occupied_cells(), dtype=float).reshape(-1, 3)
-        return np.concatenate((static, depth), axis=0)
 
     def boxes(self):
         """``{key: (center, half_extents)}`` currently in the map."""
@@ -491,30 +298,657 @@ class ObstacleMap:
                 self._boxes.pop(key, None)
             grid = self._build(self._boxes)
             self.grid = grid
+            self._initial_unknown_sphere_cleared = False
             self._snapshot_version += 1
         for fn in self._listeners:
             fn(grid)
 
-    def integrate_depth(self, depth, fx, fy, cx, cy, rotation, origin, stamp):
-        """Integrate one depth frame (optical frame pose in the map frame) taken at ``stamp``."""
-        stats = self.grid.integrate_depth(depth, fx, fy, cx, cy,
-                                          np.asarray(rotation, dtype=float).ravel().tolist(),
-                                          list(np.asarray(origin, dtype=float)))
+    @property
+    def clear_epoch(self) -> int:
+        """Monotonic counter bumped on every ``reset_depth_layer`` / ``clear_depth_layer`` call."""
         with self._lock:
-            self.last_depth_stamp = stamp
-            self._snapshot_version += 1
-        return stats
+            return self._clear_epoch
+
+    @property
+    def depth_obs_seq(self) -> int:
+        """Monotonic counter bumped on every confirmed ``integrate_depth`` update."""
+        with self._lock:
+            return self._depth_obs_seq
+
+    @property
+    def last_reset_reason(self) -> str:
+        """Reason string recorded by the most recent ``reset_depth_layer`` call."""
+        with self._lock:
+            return self._last_reset_reason
+
+    @property
+    def reobservation_wait_enabled(self) -> bool:
+        """Whether post-reset fresh-observation waiting is enabled (default OFF)."""
+        with self._lock:
+            return self._reobs_wait_config.enabled
+
+    @property
+    def reobservation_wait_config(self) -> ReobservationWaitConfig:
+        """Immutable configuration for post-reset fresh-observation waiting."""
+        with self._lock:
+            return self._reobs_wait_config
+
+    def configure_reobservation_wait(
+        self,
+        *,
+        enabled: bool = False,
+        min_obs_delta: int = 1,
+        require_valid_depth: bool = False,
+    ) -> ReobservationWaitConfig:
+        """Configure the post-reset re-observation wait hook (default OFF)."""
+        cfg = ReobservationWaitConfig(
+            enabled=enabled,
+            min_obs_delta=min_obs_delta,
+            require_valid_depth=require_valid_depth,
+        )
+        with self._lock:
+            self._reobs_wait_config = cfg
+            if not cfg.enabled:
+                self._reobs_wait_epoch = None
+                self._reobs_wait_base_seq = None
+                self._reobs_wait_min_obs_delta = 0
+        return cfg
+
+    def arm_reobservation_wait(
+        self,
+        *,
+        clear_epoch: Optional[int] = None,
+        min_obs_delta: Optional[int] = None,
+    ) -> None:
+        """Arm waiting for ``min_obs_delta`` observations since ``clear_epoch``."""
+        with self._lock:
+            eff_epoch = self._clear_epoch if clear_epoch is None else int(clear_epoch)
+            eff_min = (
+                self._reobs_wait_config.min_obs_delta
+                if min_obs_delta is None
+                else int(min_obs_delta)
+            )
+            if eff_min < 1:
+                raise ValueError(f"min_obs_delta must be >= 1, got {eff_min!r}")
+            self._reobs_wait_epoch = eff_epoch
+            self._reobs_wait_base_seq = self._depth_obs_seq
+            self._reobs_wait_min_obs_delta = eff_min
+
+    def has_fresh_observations_since(
+        self,
+        clear_epoch: int,
+        min_obs_delta: int = 1,
+        *,
+        now_stamp: Optional[float] = None,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Return True iff at least ``min_obs_delta`` observations arrived since ``clear_epoch``."""
+        target_epoch = int(clear_epoch)
+        req_delta = int(min_obs_delta)
+        with self._lock:
+            if target_epoch != self._clear_epoch:
+                return False
+            if req_delta > 0:
+                if (self._depth_obs_seq - self._last_clear_obs_seq) < req_delta:
+                    return False
+                if (
+                    self._reobs_wait_config.require_valid_depth
+                    and (self._valid_depth_obs_seq - self._last_clear_valid_obs_seq) < req_delta
+                ):
+                    return False
+        if now_stamp is not None and timeout is not None:
+            return self.depth_fresh(now_stamp, timeout)
+        return True
+
+    def is_waiting_for_reobservation(
+        self,
+        *,
+        now_stamp: Optional[float] = None,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Return True while post-reset re-observation wait is enabled and unsatisfied."""
+        with self._lock:
+            if not self._reobs_wait_config.enabled:
+                return False
+            wait_epoch = self._reobs_wait_epoch
+            min_delta = self._reobs_wait_min_obs_delta
+        if wait_epoch is None:
+            return False
+        return not self.has_fresh_observations_since(
+            wait_epoch,
+            min_delta,
+            now_stamp=now_stamp,
+            timeout=timeout,
+        )
+
+    def reset_depth_layer(self, reason: str = "") -> DepthLayerResetResult:
+        """Reset only the depth layer and its metadata while preserving the static map.
+
+        Thread-safe under ``self._lock``. Bumps ``clear_epoch`` and ``snapshot_version``,
+        keeps ``depth_obs_seq`` strictly monotonic, and leaves static map points,
+        ``depth_bounds`` (A* search box), and ``static_esdf`` untouched.
+        """
+        reason_str = str(reason or "")
+        with self._depth_write_lock:
+            with self._lock:
+                cleared_cells = 0
+                if self.uses_depth:
+                    occ_fn = getattr(self.grid, "depth_occupied_cells", None)
+                    if callable(occ_fn):
+                        try:
+                            cleared_cells = int(len(occ_fn()))
+                        except Exception:
+                            cleared_cells = 0
+                cleared_sources = len(set(self._depth_source_stamps) | set(self._depth_source_frames))
+                cleared_aux = len(self._auxiliary_invalidated)
+
+                self._clear_epoch += 1
+                self._last_clear_obs_seq = self._depth_obs_seq
+                self._last_clear_valid_obs_seq = self._valid_depth_obs_seq
+                self._last_reset_reason = reason_str
+                if self.uses_depth:
+                    self.grid.clear_depth_layer()
+                self.last_depth_stamp = None
+                self.last_valid_depth_stamp = None
+                self._depth_source_stamps.clear()
+                self._depth_source_frames.clear()
+                self._auxiliary_invalidated.clear()
+                self._initial_unknown_sphere_cleared = False
+                self._snapshot_version += 1
+
+                if self._reobs_wait_config.enabled:
+                    self._reobs_wait_epoch = self._clear_epoch
+                    self._reobs_wait_base_seq = self._depth_obs_seq
+                    self._reobs_wait_min_obs_delta = self._reobs_wait_config.min_obs_delta
+                else:
+                    self._reobs_wait_epoch = None
+                    self._reobs_wait_base_seq = None
+                    self._reobs_wait_min_obs_delta = 0
+
+                return DepthLayerResetResult(
+                    clear_epoch=self._clear_epoch,
+                    obs_seq=self._depth_obs_seq,
+                    cleared_cells=cleared_cells,
+                    cleared_sources=cleared_sources,
+                    cleared_auxiliary_invalidated=cleared_aux,
+                    snapshot_version=self._snapshot_version,
+                    reason=reason_str,
+                    uses_depth=self.uses_depth,
+                )
+
+    def clear_depth_layer(self) -> None:
+        """Clear the depth layer and reset initial unknown-sphere clearing state."""
+        self.reset_depth_layer(reason="clear_depth_layer")
+
+    def integrate_depth(
+        self,
+        depth,
+        fx,
+        fy,
+        cx,
+        cy,
+        rotation,
+        origin,
+        stamp,
+        *,
+        source_id: str = "primary",
+        allow_free_clear: bool = True,
+        min_range: Optional[float] = None,
+        max_range: Optional[float] = None,
+        skip_pixel: Optional[int] = None,
+        body_position: Optional[Sequence[float]] = None,
+    ):
+        """Integrate one depth frame (optical frame pose in the map frame) taken at ``stamp``."""
+        rot_list = np.asarray(rotation, dtype=float).ravel().tolist()
+        orig_list = list(np.asarray(origin, dtype=float))
+        extra_kwargs = {}
+        if source_id is not None and str(source_id) != "primary":
+            extra_kwargs["source_id"] = str(source_id)
+        if (
+            not allow_free_clear
+            or min_range is not None
+            or max_range is not None
+            or skip_pixel is not None
+        ):
+            extra_kwargs["allow_free_clear"] = bool(allow_free_clear)
+            if min_range is not None:
+                extra_kwargs["min_range"] = float(min_range)
+            if max_range is not None:
+                extra_kwargs["max_range"] = float(max_range)
+            if skip_pixel is not None:
+                extra_kwargs["skip_pixel"] = int(skip_pixel)
+        with self._depth_write_lock:
+            with self._lock:
+                epoch_in = self._clear_epoch
+                grid = self.grid
+            if stamp is not None:
+                try:
+                    stats = grid.integrate_depth(
+                        depth, fx, fy, cx, cy, rot_list, orig_list,
+                        stamp_s=float(stamp), **extra_kwargs,
+                    )
+                except TypeError:
+                    if extra_kwargs:
+                        raise
+                    stats = grid.integrate_depth(
+                        depth, fx, fy, cx, cy, rot_list, orig_list
+                    )
+            else:
+                stats = grid.integrate_depth(
+                    depth, fx, fy, cx, cy, rot_list, orig_list, **extra_kwargs
+                )
+
+            clear_sphere_fn = getattr(grid, "clear_sphere_known_free", None)
+            init_unknown = bool(self._depth_params and self._depth_params.get("init_unknown", False))
+            if callable(clear_sphere_fn) and init_unknown:
+                body_list = None
+                if body_position is not None:
+                    body_arr = np.asarray(body_position, dtype=float).reshape(3)
+                    if np.all(np.isfinite(body_arr)):
+                        body_list = body_arr.tolist()
+                do_initial = False
+                with self._lock:
+                    if self._clear_epoch != epoch_in:
+                        return (0, 0, 0)
+                    if not self._initial_unknown_sphere_cleared:
+                        self._initial_unknown_sphere_cleared = True
+                        do_initial = True
+                if do_initial:
+                    eff_min_range = (
+                        float(min_range)
+                        if min_range is not None
+                        else float(self._depth_params.get("min_range", 0.30))
+                    )
+                    init_radius = max(eff_min_range, 0.30)
+                    if body_list is not None:
+                        clear_sphere_fn(body_list, init_radius, preserve_occupied=True)
+                    clear_sphere_fn(orig_list, init_radius, preserve_occupied=True)
+                if body_list is not None:
+                    clear_sphere_fn(body_list, 0.10, preserve_occupied=True)
+            with self._lock:
+                if self._clear_epoch != epoch_in:
+                    return (0, 0, 0)
+                points_n = int(stats[0]) if isinstance(stats, (tuple, list)) and len(stats) > 0 else 0
+                cells_n = int(stats[1]) if isinstance(stats, (tuple, list)) and len(stats) > 1 else 0
+                has_valid_depth = points_n > 0 or cells_n > 0
+                if stamp is not None:
+                    stamp_f = float(stamp)
+                    prev_src = self._depth_source_stamps.get(source_id)
+                    self._depth_source_stamps[source_id] = (
+                        stamp_f if prev_src is None else max(prev_src, stamp_f)
+                    )
+                    self.last_depth_stamp = (
+                        stamp_f
+                        if self.last_depth_stamp is None
+                        else max(self.last_depth_stamp, stamp_f)
+                    )
+                    if has_valid_depth:
+                        self.last_valid_depth_stamp = (
+                            stamp_f
+                            if self.last_valid_depth_stamp is None
+                            else max(self.last_valid_depth_stamp, stamp_f)
+                        )
+                self._depth_source_frames[source_id] = self._depth_source_frames.get(source_id, 0) + 1
+                self._depth_obs_seq += 1
+                if has_valid_depth:
+                    self._valid_depth_obs_seq += 1
+                self._auxiliary_invalidated.discard(str(source_id or "primary"))
+                self._snapshot_version += 1
+            return stats
+
+    def expire_depth(self, now_s: float) -> int:
+        """Expire depth-occupied cells at ``now_s`` independent of ``integrate_depth``."""
+        if not self.uses_depth or not np.isfinite(now_s) or float(now_s) < 0.0:
+            return 0
+        expire_fn = getattr(self.grid, "expire_depth", None)
+        if not callable(expire_fn):
+            return 0
+        expired = int(expire_fn(float(now_s)))
+        if expired > 0:
+            with self._lock:
+                self._snapshot_version += 1
+        return expired
+
+    def set_depth_source_profile(self, source_id: str, profile: str) -> None:
+        """Register C++ ``DepthSourceModel`` profile for ``source_id``."""
+        sid = str(source_id or "primary")
+        prof = str(profile or "gt")
+        with self._lock:
+            self._depth_source_profiles[sid] = prof
+        fn = getattr(self.grid, "set_depth_source_profile", None)
+        if callable(fn):
+            fn(sid, prof)
+
+    def set_depth_source_timeout_ms(self, source_id: str, timeout_ms: float) -> None:
+        """Set per-source observation freshness timeout (ms) on the C++ grid."""
+        sid = str(source_id or "primary")
+        fn = getattr(self.grid, "set_depth_source_timeout_ms", None)
+        if callable(fn):
+            fn(sid, float(timeout_ms))
+
+    def invalidate_depth_source_observation(self, source_id: str) -> None:
+        """Invalidate and remove the coarse z-buffer observation for ``source_id``."""
+        sid = str(source_id or "primary")
+        fn = getattr(self.grid, "invalidate_depth_source_observation", None)
+        if callable(fn):
+            fn(sid)
+
+    def register_depth_source(
+        self,
+        source_id: str,
+        *,
+        role: str = "auxiliary",
+        timeout: Optional[float] = None,
+        profile: Optional[str] = None,
+    ) -> None:
+        """Register freshness role/timeout/profile for ``source_id``."""
+        sid = str(source_id or "primary")
+        role_norm = str(role or "auxiliary").strip().lower()
+        if role_norm not in ("required", "auxiliary"):
+            raise ValueError(f"role must be 'required' or 'auxiliary', got {role!r}")
+        eff_timeout = None if timeout is None else float(timeout)
+        with self._lock:
+            self._depth_source_configs[sid] = {
+                "role": role_norm,
+                "timeout": eff_timeout,
+                "profile": profile,
+            }
+            self._auxiliary_invalidated.discard(sid)
+        if profile is not None:
+            self.set_depth_source_profile(sid, str(profile))
+        if eff_timeout is not None and eff_timeout > 0.0:
+            self.set_depth_source_timeout_ms(sid, eff_timeout * 1000.0)
+
+    def depth_source_profiles(self) -> Dict[str, str]:
+        """Return mapping of ``source_id -> profile``."""
+        with self._lock:
+            return dict(self._depth_source_profiles)
 
     def depth_fresh(self, now_stamp, timeout):
-        """True if a depth frame was integrated within ``timeout`` of ``now_stamp``
-        (both on the TF stamps' clock)."""
-        return self.last_depth_stamp is not None and now_stamp - self.last_depth_stamp <= timeout
+        """Check depth freshness with per-source ``required`` AND / ``auxiliary`` degradation.
+
+        Single-source mode (no multi-source configs registered beyond ``primary``)
+        preserves the original ``last_depth_stamp`` check.
+        """
+        with self._lock:
+            configs = dict(self._depth_source_configs)
+            stamps = dict(self._depth_source_stamps)
+        if not configs or (len(configs) == 1 and "primary" in configs):
+            if "primary" in configs and configs["primary"].get("timeout") is not None:
+                eff_to = float(configs["primary"]["timeout"])
+            else:
+                eff_to = float(timeout)
+            return self.last_depth_stamp is not None and now_stamp - self.last_depth_stamp <= eff_to
+
+        all_required_fresh = True
+        to_invalidate: list[str] = []
+        for sid, info in configs.items():
+            src_to = info.get("timeout")
+            eff_to = float(src_to) if (src_to is not None and float(src_to) > 0.0) else float(timeout)
+            src_stamp = stamps.get(sid)
+            is_fresh = src_stamp is not None and (now_stamp - src_stamp) <= eff_to
+            if info.get("role", "required") == "required":
+                if not is_fresh:
+                    all_required_fresh = False
+            else:
+                if not is_fresh:
+                    with self._lock:
+                        if sid not in self._auxiliary_invalidated:
+                            self._auxiliary_invalidated.add(sid)
+                            to_invalidate.append(sid)
+        for sid in to_invalidate:
+            self.invalidate_depth_source_observation(sid)
+        return all_required_fresh
+
+    def depth_source_status(
+        self,
+        now_stamp: Optional[float],
+        timeout: float,
+        expected_sources: Sequence[str] = (),
+    ) -> Dict[str, Dict[str, object]]:
+        """Per-source freshness, role, timeout, and frame counts."""
+        with self._lock:
+            stamps = dict(self._depth_source_stamps)
+            frames = dict(self._depth_source_frames)
+            configs = dict(self._depth_source_configs)
+        names = list(dict.fromkeys(list(expected_sources) + list(configs.keys()) + list(stamps.keys()) + list(frames.keys())))
+        status: Dict[str, Dict[str, object]] = {}
+        for name in names:
+            src_stamp = stamps.get(name)
+            cfg = configs.get(name, {})
+            src_to = cfg.get("timeout")
+            eff_to = float(src_to) if (src_to is not None and float(src_to) > 0.0) else float(timeout)
+            age = (
+                float(now_stamp) - src_stamp
+                if now_stamp is not None and src_stamp is not None
+                else None
+            )
+            fresh = age is not None and age <= eff_to
+            status[name] = {
+                "stamp": src_stamp,
+                "age": age,
+                "fresh": fresh,
+                "frames": frames.get(name, 0),
+                "role": cfg.get("role", "primary" if name == "primary" else "auxiliary"),
+                "timeout": eff_to,
+            }
+        return status
+
+    @property
+    def depth_source(self) -> str:
+        """Configured primary depth source profile (e.g. ``'gt'``, ``'stereo'``, ``'da3'``)."""
+        return str(getattr(self, "_depth_source", "gt") or "gt")
+
+    def depth_source_frame_count(self, source_id: str = "primary") -> int:
+        """Thread-safe confirmed integrated frame count for ``source_id``."""
+        key = str(source_id or "primary")
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                frames = getattr(self, "_depth_source_frames", None)
+                return int(frames.get(key, 0)) if isinstance(frames, dict) else 0
+        frames = getattr(self, "_depth_source_frames", None)
+        return int(frames.get(key, 0)) if isinstance(frames, dict) else 0
+
+    def last_integration_stats(self, source_id: str = "") -> Dict[str, Any]:
+        """Return ``DepthIntegrationStats`` dict for ``source_id`` (or latest when empty)."""
+        stats_fn = getattr(self.grid, "last_integration_stats", None)
+        if callable(stats_fn):
+            return dict(stats_fn(str(source_id or "")))
+        lock_wait, integrate = self.grid.last_integration_timing()
+        prep_fn = getattr(self.grid, "last_integration_prep_s", None)
+        prep = float(prep_fn()) if callable(prep_fn) else 0.0
+        return {
+            "points": 0,
+            "cells_updated": 0,
+            "cells_flipped": 0,
+            "cells_expired": 0,
+            "lock_wait_s": float(lock_wait),
+            "integrate_s": float(integrate),
+            "prep_s": prep,
+            "wall_gate_total_rays": 0,
+            "wall_gate_blocked": 0,
+            "wall_gate_anchor_kept": 0,
+        }
 
     def depth_occupied_cells(self):
         return self.grid.depth_occupied_cells()
 
+    def depth_occupied_cells_with_source_masks(self) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """Return ``((N, 3) centers, (N,) uint8 source_masks)`` if supported, else ``(centers, None)``."""
+        fn = getattr(self.grid, "depth_occupied_cells_with_source_masks", None)
+        if callable(fn):
+            return fn()
+        return self.grid.depth_occupied_cells(), None
+
+    def acquire_depth_ttl_lease(self, owner: str, now_s=None, *, _token=None) -> bool:
+        """Acquire a depth-TTL hold lease for ``owner``.
+
+        The underlying depth-layer TTL hold is entered when active leases
+        transition from 0 to 1 and stays held until *all* owners release.
+        Returns ``True`` if ``owner`` (or handle ``_token``) was newly added,
+        ``False`` if already held.
+        """
+        owner_key = str(owner or "default")
+        # Direct (_token=None) callers share a dedicated sentinel token in
+        # _depth_ttl_owner_tokens so releasing a sibling TtlLease handle cannot
+        # prematurely drop a direct lease.
+        token = _DIRECT_LEASE_TOKEN if _token is None else _token
+        with self._lock:
+            tokens = self._depth_ttl_owner_tokens.setdefault(owner_key, set())
+            is_new = token not in tokens
+            tokens.add(token)
+            self._depth_ttl_leases.add(owner_key)
+            if self._depth_ttl_hold_cm is None:
+                cm = self.hold_depth_ttl(now_s=now_s)
+                ctl = cm.__enter__()
+                self._depth_ttl_hold_cm = cm
+                self._depth_ttl_hold_ctl = ctl
+            return is_new
+
+    def release_depth_ttl_lease(
+        self,
+        owner: str,
+        *,
+        refresh_timestamps: bool = True,
+        _token=None,
+    ) -> bool:
+        """Release ``owner``'s depth-TTL hold lease.
+
+        When called with ``_token``, only that handle's reference is released;
+        the owner remains leased while sibling handles still hold tokens.
+        When called directly without ``_token``, the owner and all associated
+        handle tokens are cleared immediately.
+        The underlying depth-layer TTL hold is exited only when the last
+        active owner releases its lease. Returns ``True`` if a lease/handle
+        was actually removed.
+        """
+        owner_key = str(owner or "default")
+        with self._lock:
+            if _token is not None:
+                tokens = self._depth_ttl_owner_tokens.get(owner_key)
+                if not tokens or _token not in tokens:
+                    return False
+                tokens.remove(_token)
+                if tokens:
+                    return True
+                self._depth_ttl_owner_tokens.pop(owner_key, None)
+                if owner_key not in self._depth_ttl_leases:
+                    return True
+                self._depth_ttl_leases.remove(owner_key)
+            else:
+                self._depth_ttl_owner_tokens.pop(owner_key, None)
+                if owner_key not in self._depth_ttl_leases:
+                    return False
+                self._depth_ttl_leases.remove(owner_key)
+            if not self._depth_ttl_leases and self._depth_ttl_hold_cm is not None:
+                cm = self._depth_ttl_hold_cm
+                ctl = self._depth_ttl_hold_ctl
+                self._depth_ttl_hold_cm = None
+                self._depth_ttl_hold_ctl = None
+                if not refresh_timestamps and ctl is not None:
+                    ctl.suppress_refresh()
+                cm.__exit__(None, None, None)
+            return True
+
+    def active_depth_ttl_leases(self) -> frozenset:
+        """Return an immutable snapshot of active depth-TTL lease owners."""
+        with self._lock:
+            return frozenset(self._depth_ttl_leases)
+
+    def has_depth_ttl_lease(self, owner: str, *, _token=None) -> bool:
+        """Return ``True`` if ``owner`` (or handle ``_token``) currently holds a depth-TTL lease."""
+        owner_key = str(owner or "default")
+        with self._lock:
+            if owner_key not in self._depth_ttl_leases:
+                return False
+            if _token is not None:
+                tokens = self._depth_ttl_owner_tokens.get(owner_key)
+                return bool(tokens and _token in tokens)
+            return True
+
+    def ttl_lease(self, owner: str, now_s=None, *, refresh_timestamps: bool = True):
+        """Return a scoped :class:`TtlLease` handle for ``owner``."""
+        return TtlLease(self, owner, now_s=now_s, refresh_timestamps=refresh_timestamps)
+
+    @contextlib.contextmanager
+    def hold_depth_ttl(self, now_s=None):
+        """Pause depth-layer TTL expiry while the block executes.
+
+        Miss rays still clear free space while held. On exit (including on
+        exception or cancellation), TTL expiry is always resumed and pre-hold
+        occupied cells' timestamps are refreshed to ``now_s`` (callable or float),
+        ``self.last_depth_stamp``, or the C++ grid's latest integrated stamp,
+        unless ``controller.suppress_refresh()`` was called inside the block.
+        """
+        class _HoldController:
+            def __init__(self) -> None:
+                self.refresh_on_exit: bool = True
+
+            def suppress_refresh(self) -> None:
+                self.refresh_on_exit = False
+
+        controller = _HoldController()
+        grid = self.grid
+        hold_fn = getattr(grid, "hold_depth_ttl", None)
+        resume_fn = getattr(grid, "resume_depth_ttl", None)
+        if not self.uses_depth or not callable(hold_fn) or not callable(resume_fn):
+            yield controller
+            return
+        def _resolve_now():
+            resolved = None
+            if callable(now_s):
+                try:
+                    val = now_s()
+                    if val is not None:
+                        resolved = float(val)
+                except Exception:
+                    resolved = None
+            elif now_s is not None:
+                resolved = float(now_s)
+            if resolved is None and self.last_depth_stamp is not None:
+                resolved = float(self.last_depth_stamp)
+            if resolved is not None and np.isfinite(resolved) and resolved >= 0.0:
+                return resolved
+            return None
+
+        entry_now = _resolve_now()
+        if entry_now is not None:
+            hold_fn(entry_now)
+        else:
+            hold_fn()
+        try:
+            yield controller
+        finally:
+            resolved_now = _resolve_now()
+            if controller.refresh_on_exit:
+                if resolved_now is not None:
+                    resume_fn(resolved_now)
+                else:
+                    resume_fn()
+            else:
+                try:
+                    if resolved_now is not None:
+                        resume_fn(resolved_now, refresh_timestamps=False)
+                    else:
+                        resume_fn(refresh_timestamps=False)
+                except TypeError:
+                    if resolved_now is not None:
+                        resume_fn(resolved_now)
+                    else:
+                        resume_fn()
+
     def _build(self, boxes):
-        grid = self._gnc_cpp.OccupancyGrid(self._resolution, self._inflation)
+        if self._static_inflation is None and self._depth_inflation is None and not self._sphere_inflation:
+            grid = self._gnc_cpp.OccupancyGrid(self._resolution, self._inflation)
+        else:
+            grid = self._gnc_cpp.OccupancyGrid(
+                self._resolution,
+                self._inflation,
+                static_inflation=self._static_inflation,
+                depth_inflation=self._depth_inflation,
+                sphere_inflation=self._sphere_inflation,
+            )
         if self._points:
             grid.add_points(self._points)
         for center, half in boxes.values():

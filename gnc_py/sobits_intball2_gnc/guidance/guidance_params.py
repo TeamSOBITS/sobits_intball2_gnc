@@ -6,7 +6,16 @@ Split out of ``guidance.py``. The values normally come from
 ``config/gnc_params.yaml`` (``launch/guidance.launch.py``); a bare ``ros2 run``
 uses the defaults here.
 """
+from dataclasses import dataclass
+import json
+import logging
+import math
+from typing import Optional, Sequence
+
 import numpy as np
+
+logger = logging.getLogger(__name__)
+_warned_omitted_profile_names: set[str] = set()
 
 GUIDANCE_PARAM_DEFAULTS = {
     "guidance.target_speed": 0.5,
@@ -30,6 +39,7 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.look_at_target_frame": "",
     "guidance.look_at_target_position": [],
     "guidance.look_at_camera": "main",
+    "guidance.events_jsonl_path": "",
     # Optional ordered interior relay points (docs/
     # 2026-08-25_guidance_waypoint_insertion_curve_verification.md,
     # generalized from a single point to a list 2026-08-31, docs/
@@ -64,7 +74,7 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.minco_attitude_resample_spacing_m": 0.3,
     "guidance.align_at_arrival_camera": "main",
     # Expert setting; the selected motion_profile overrides it per goal.
-    "guidance.trajectory_tracking_mode": "static_minco",
+    "guidance.trajectory_tracking_mode": "replan_space_gcopter",
     # q_des rate limit (docs/archive/achieved/
     # 2026-08-24_trajectory_state_carryover_design.md 3-4節). First-cut
     # default, not yet tuned against real tracking performance.
@@ -150,18 +160,85 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.gcopter_goal_facing_hold_m": 0.3,
     "guidance.gcopter_path_facing_max_rate_deg": 20.0,
     "guidance.gcopter_sfc_backend": "box",
+    # Phase 1B (v2.0 replan_space_gcopter) GCOPTER controls -- enabled for v2.0 SSOT parity.
+    "guidance.gcopter_use_physical_stop_envelope": True,
+    "guidance.gcopter_rho_stop": 0.88,
+    "guidance.gcopter_strict_hold_clearance": True,
+    # Phase 2B (v2.0 replan_space_gcopter) GCOPTER controls -- enabled for v2.0 SSOT parity.
+    "guidance.gcopter_sfc_fallback_to_box": True,
+    "guidance.gcopter_human_hard_floor_m": 0.25,
+    "guidance.gcopter_clearance_aware_astar": True,
+    "guidance.gcopter_clearance_preserving_shortcut": True,
+    "guidance.gcopter_truncate_fix_stub": True,
+    # Phase 3B (v2.0 replan_space_gcopter) low-speed stability & 10 Hz safety gatekeeper -- enabled for v2.0 SSOT parity.
+    "guidance.gcopter_low_speed_stretch_guard": True,
+    "guidance.gcopter_overextension_guard": True,
+    "guidance.smooth_low_speed_heading": True,
+    "guidance.safety_gatekeeper_enabled": True,
+    "guidance.safety_monitor_rate_hz": 10.0,
+    "guidance.safety_lookahead_s": 2.0,
+    "guidance.safety_robot_radius_m": 0.10,
+    "guidance.safety_human_hard_floor_m": 0.09,
+    "guidance.safety_safe_hold_resume_m": 0.145,
+    "guidance.safety_static_hard_floor_m": 0.04,
+    "guidance.safety_static_resume_margin_m": 0.02,
+    "guidance.safety_backup_stop_resume_s": 0.5,
+    "guidance.safety_stop_max_duration_s": 12.0,
+    "guidance.safety_backup_require_known_free": True,
+    "guidance.safety_unknown_gap_tolerance_cells": -1,
+    "guidance.replan_forward_dt": 1.0,
+    "guidance.replan_solve_overrun_s": 3.0,
+    "guidance.safety_cluster_radius_m": 0.35,
+    "guidance.safety_cluster_reappear_window_s": 10.0,
+    "guidance.safety_cluster_move_range_m": 0.60,
+    "guidance.safety_retreat_min_dist_m": 0.05,
+    "guidance.safety_retreat_max_dist_m": 0.15,
+    "guidance.safety_retreat_max_speed_mps": 0.05,
+    "guidance.safety_max_retreat_attempts": 2,
+    "guidance.safety_safe_hold_max_duration_s": 10.0,
+    "guidance.safety_max_safe_hold_entries": 3,
+    "guidance.safety_progress_check_enabled": True,
+    "guidance.safety_progress_window_s": 18.0,
+    "guidance.safety_progress_min_net_dist_m": 0.08,
+    "guidance.safety_progress_min_angle_deg": 15.0,
+    "guidance.safety_progress_hard_window_s": 60.0,
+    "guidance.safety_depth_delay_margin_gt_m": 0.13,
+    "guidance.safety_depth_delay_margin_stereo_m": 0.31,
+    "guidance.safety_depth_delay_margin_da3_m": 0.22,
+    # Pillar 2 (FOV alignment & axis-aware braking speed cap) -- enabled for v2.0 SSOT parity.
+    "guidance.fov_alignment_enabled": True,
+    "guidance.fov_alignment_max_angle_deg": 35.0,
+    "guidance.fov_alignment_min_speed_mps": 0.02,
+    "guidance.fov_alignment_retreat_max_speed_mps": 0.05,
+    "guidance.braking_cap_enabled": True,
+    "guidance.braking_tau_gk_s": 0.50,
+    "guidance.braking_c_poly": 1.875,
+    "guidance.braking_margin_m": 0.120,
+    "guidance.braking_rho_stop": 0.88,
+    # Trial 2 two-phase static wall escape; enabled for v2.0 SSOT parity.
+    "guidance.static_escape_enabled": True,
+    "guidance.static_escape_speed_mps": 0.04,
+    "guidance.static_escape_max_dist_m": 0.25,
+    "guidance.static_escape_look_timeout_s": 6.0,
+    "guidance.static_escape_push_timeout_s": 9.25,
+    "guidance.static_escape_max_attempts": 2,
+    "guidance.static_escape_align_tol_deg": 15.0,
     # "replan_gusto" only (GuSTO SCP, optional OSQP via install_scripts/osqp.sh;
     # same conditions as replan_gcopter). Latched per goal.
     "guidance.gusto_local_max_vel": 0.15,
     "guidance.gusto_replan_period": 1.0,
     "guidance.gusto_goal_facing_hold_m": 0.3,
     "guidance.gusto_path_facing_max_rate_deg": 20.0,
+    "guidance.gusto_clearance_aware_astar": False,
+    "guidance.gusto_clearance_preserving_shortcut": False,
     # "replan_scvx" only (FOH-SCvx, Malyuta et al. 2022, optional OSQP; same
     # conditions as replan_gcopter). Latched per goal.
     "guidance.scvx_local_max_vel": 0.15,
     "guidance.scvx_replan_period": 1.0,
     "guidance.scvx_goal_facing_hold_m": 0.3,
     "guidance.scvx_path_facing_max_rate_deg": 20.0,
+    "guidance.scvx_clearance_aware_astar": False,
+    "guidance.scvx_clearance_preserving_shortcut": False,
     # "direct_dial_mpc" only (10 Hz diffusion-annealed sampling MPC with direct force).
     "guidance.dial_mpc_local_max_vel": 0.15,
     "guidance.dial_mpc_control_dt": 0.10,
@@ -170,7 +247,7 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.dial_mpc_n_diffuse": 3,
     "guidance.dial_mpc_goal_facing_hold_m": 0.30,
     "guidance.dial_mpc_path_facing_max_rate_deg": 18.0,
-    "guidance.dial_mpc_stale_timeout": 0.30,
+    "guidance.dial_mpc_stale_timeout": 0.80,
     # "direct_ipc" only (10 Hz OSQP SFC + sparse linear MPC with direct force).
     "guidance.ipc_local_max_vel": 0.15,
     "guidance.ipc_control_dt": 0.10,
@@ -178,8 +255,11 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.ipc_mpc_dt": 0.35,
     "guidance.ipc_goal_facing_hold_m": 0.30,
     "guidance.ipc_path_facing_max_rate_deg": 18.0,
-    "guidance.ipc_stale_timeout": 0.30,
+    "guidance.ipc_stale_timeout": 0.80,
     "guidance.ipc_mpc_sfc_backend": "firi",
+    "guidance.ipc_human_hard_floor_m": 0.0,
+    "guidance.ipc_clearance_aware_astar": False,
+    "guidance.ipc_clearance_preserving_shortcut": False,
     # replan_minco obstacle avoidance (docs/2026-09-24_obstacle_avoidance_
     # production_integration_plan.md). The map/grid ones are read once at startup;
     # the minco_* ones latch per goal like the rest.
@@ -187,12 +267,23 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.obstacle_grid_resolution": 0.05,
     # Robot radius 0.1 m + 0.1 m margin, applied in whole cells (0.15 = 0.2 at 0.1 m resolution).
     "guidance.obstacle_grid_inflation": 0.2,
+    # Phase 1A (v2.0 replan_space_gcopter) static ESDF & separate inflation -- enabled for v2.0 SSOT parity.
+    "guidance.esdf_startup_load": True,
+    "guidance.esdf_file": "jem_esdf.npy",
+    "guidance.obstacle_grid_separate_inflation": True,
+    "guidance.obstacle_grid_static_inflation": 0.18,
+    "guidance.obstacle_grid_depth_inflation": 0.25,
+    "guidance.obstacle_grid_sphere_inflation": True,
     "guidance.minco_obstacle_avoidance": False,
     # "straight": the local planner aims along the chord to the goal, as
     # EGO-Planner v2 does. "astar": an A*6 route planned once before departure,
     # shared with the JAXA baseline so the two differ only in the local layer
     # (docs/minco_astar_reference_global.md 2).
-    "guidance.global_planner": "straight",
+    "guidance.global_planner": "astar",
+    # Pillar 5 (pre-departure verification convergence)
+    "guidance.reference_route_visible_free_prefix_m": 1.5,
+    "guidance.reference_route_allow_start_escape": True,
+    "guidance.reference_route_start_escape_max_m": 0.25,
     "guidance.minco_local_piece_length_m": 1.5,
     "guidance.minco_obstacle_clearance_soft": 0.2,
     # Hard clearance from the rebound guide path, the floor the local solve
@@ -209,19 +300,32 @@ GUIDANCE_PARAM_DEFAULTS = {
     "guidance.minco_report_wrench_use": True,
     # Obstacles from boxes (/guidance/virtual_obstacles) or the depth camera
     # (docs/archive/2026-09-28_virtual_camera_depth_mapping_plan.md). Read once at startup.
-    "guidance.obstacle_source": "boxes",
+    "guidance.obstacle_source": "depth",
+    "guidance.depth.source": "gt",
     "guidance.depth.topic": "/virtual_camera/main/depth",
+    "guidance.depth.extra_sources": "",
     # No integrated frame for this long (on the TF stamps' clock) -> stop and hold.
-    "guidance.depth.timeout": 1.0,
+    # <= 0 auto (1.0 s GT/DA3, 1.8 s Stereo); > 0 explicit override.
+    "guidance.depth.timeout": -1.0,
+    "guidance.depth.expire_period": 0.2,
     "guidance.depth.skip_pixel": 1,
     "guidance.depth.min_range": 0.25,
-    "guidance.depth.max_range": 3.0,
+    "guidance.depth.max_range": 2.5,
+    "guidance.depth.ttl_s": 4.5,
+    "guidance.depth.init_unknown": True,
+    "guidance.depth.near_out_of_fov_keep_radius_m": 2.5,
+    "guidance.depth.near_out_of_fov_max_ttl_s": 30.0,
     "guidance.depth.p_hit": 0.65,
     "guidance.depth.p_miss": 0.35,
     "guidance.depth.p_min": 0.12,
     "guidance.depth.p_max": 0.90,
     "guidance.depth.p_occ": 0.80,
     "guidance.depth.marker_period": 1.0,
+    # Phase 1A (v2.0 replan_space_gcopter) depth wall-gate -- enabled for v2.0 SSOT parity.
+    "guidance.depth.wall_gate_enabled": True,
+    "guidance.depth.wall_gate_tol_hard": 0.12,
+    "guidance.depth.wall_gate_tol_soft": 0.20,
+    "guidance.depth.wall_gate_anchor_radius": 0.15,
 }
 
 # Timer periods are only ever read at node construction (guidance.py), so
@@ -246,10 +350,20 @@ STATIC_PARAMS = frozenset({
     "guidance.stopping.duration_goal", "guidance.stopping.wait_cancel",
     "guidance.obstacle_map_file", "guidance.obstacle_grid_resolution",
     "guidance.obstacle_grid_inflation", "guidance.obstacle_source",
-    "guidance.depth.topic", "guidance.depth.timeout", "guidance.depth.skip_pixel",
-    "guidance.depth.min_range", "guidance.depth.max_range", "guidance.depth.p_hit",
+    "guidance.depth.topic", "guidance.depth.extra_sources", "guidance.depth.timeout", "guidance.depth.skip_pixel",
+    "guidance.depth.min_range", "guidance.depth.max_range", "guidance.depth.ttl_s", "guidance.depth.init_unknown", "guidance.depth.p_hit",
+    "guidance.depth.near_out_of_fov_keep_radius_m", "guidance.depth.near_out_of_fov_max_ttl_s",
     "guidance.depth.p_miss", "guidance.depth.p_min", "guidance.depth.p_max",
     "guidance.depth.p_occ", "guidance.depth.marker_period",
+    "guidance.esdf_startup_load", "guidance.esdf_file",
+    "guidance.obstacle_grid_separate_inflation",
+    "guidance.obstacle_grid_static_inflation",
+    "guidance.obstacle_grid_depth_inflation",
+    "guidance.obstacle_grid_sphere_inflation",
+    "guidance.depth.wall_gate_enabled",
+    "guidance.depth.wall_gate_tol_hard",
+    "guidance.depth.wall_gate_tol_soft",
+    "guidance.depth.wall_gate_anchor_radius",
     "guidance.relative_move_max_distance",
 })
 
@@ -325,6 +439,9 @@ _GOAL_EXECUTE_PARAMS = {
     "minco_ang_accel_limit": ("minco_ang_accel_limit", float),
     "minco_obstacle_avoidance": ("minco_obstacle_avoidance", bool),
     "global_planner": ("global_planner", str),
+    "reference_route_visible_free_prefix_m": ("reference_route_visible_free_prefix_m", float),
+    "reference_route_allow_start_escape": ("reference_route_allow_start_escape", bool),
+    "reference_route_start_escape_max_m": ("reference_route_start_escape_max_m", float),
     "min_snap_order": ("min_snap_order", int),
     "min_snap_optimize_segment_times": ("min_snap_optimize_segment_times", bool),
     "minco_local_piece_length_m": ("minco_local_piece_length_m", float),
@@ -344,14 +461,76 @@ _GOAL_EXECUTE_PARAMS = {
     "gcopter_replan_period": ("gcopter_replan_period", float),
     "gcopter_goal_facing_hold_m": ("gcopter_goal_facing_hold_m", float),
     "gcopter_path_facing_max_rate_deg": ("gcopter_path_facing_max_rate_deg", float),
+    "gcopter_use_physical_stop_envelope": ("gcopter_use_physical_stop_envelope", bool),
+    "gcopter_rho_stop": ("gcopter_rho_stop", float),
+    "gcopter_strict_hold_clearance": ("gcopter_strict_hold_clearance", bool),
+    "gcopter_sfc_fallback_to_box": ("gcopter_sfc_fallback_to_box", bool),
+    "gcopter_human_hard_floor_m": ("gcopter_human_hard_floor_m", float),
+    "gcopter_clearance_aware_astar": ("gcopter_clearance_aware_astar", bool),
+    "gcopter_clearance_preserving_shortcut": ("gcopter_clearance_preserving_shortcut", bool),
+    "gcopter_truncate_fix_stub": ("gcopter_truncate_fix_stub", bool),
+    "gcopter_low_speed_stretch_guard": ("gcopter_low_speed_stretch_guard", bool),
+    "gcopter_overextension_guard": ("gcopter_overextension_guard", bool),
+    "smooth_low_speed_heading": ("smooth_low_speed_heading", bool),
+    "safety_gatekeeper_enabled": ("safety_gatekeeper_enabled", bool),
+    "safety_monitor_rate_hz": ("safety_monitor_rate_hz", float),
+    "safety_lookahead_s": ("safety_lookahead_s", float),
+    "safety_robot_radius_m": ("safety_robot_radius_m", float),
+    "safety_human_hard_floor_m": ("safety_human_hard_floor_m", float),
+    "safety_safe_hold_resume_m": ("safety_safe_hold_resume_m", float),
+    "safety_static_hard_floor_m": ("safety_static_hard_floor_m", float),
+    "safety_static_resume_margin_m": ("safety_static_resume_margin_m", float),
+    "safety_backup_stop_resume_s": ("safety_backup_stop_resume_s", float),
+    "safety_stop_max_duration_s": ("safety_stop_max_duration_s", float),
+    "safety_backup_require_known_free": ("safety_backup_require_known_free", bool),
+    "safety_unknown_gap_tolerance_cells": ("safety_unknown_gap_tolerance_cells", int),
+    "replan_forward_dt": ("replan_forward_dt", float),
+    "replan_solve_overrun_s": ("replan_solve_overrun_s", float),
+    "safety_cluster_radius_m": ("safety_cluster_radius_m", float),
+    "safety_cluster_reappear_window_s": ("safety_cluster_reappear_window_s", float),
+    "safety_cluster_move_range_m": ("safety_cluster_move_range_m", float),
+    "safety_retreat_min_dist_m": ("safety_retreat_min_dist_m", float),
+    "safety_retreat_max_dist_m": ("safety_retreat_max_dist_m", float),
+    "safety_retreat_max_speed_mps": ("safety_retreat_max_speed_mps", float),
+    "safety_max_retreat_attempts": ("safety_max_retreat_attempts", int),
+    "safety_safe_hold_max_duration_s": ("safety_safe_hold_max_duration_s", float),
+    "safety_max_safe_hold_entries": ("safety_max_safe_hold_entries", int),
+    "safety_progress_check_enabled": ("safety_progress_check_enabled", bool),
+    "safety_progress_window_s": ("safety_progress_window_s", float),
+    "safety_progress_min_net_dist_m": ("safety_progress_min_net_dist_m", float),
+    "safety_progress_min_angle_deg": ("safety_progress_min_angle_deg", float),
+    "safety_progress_hard_window_s": ("safety_progress_hard_window_s", float),
+    "safety_depth_delay_margin_gt_m": ("safety_depth_delay_margin_gt_m", float),
+    "safety_depth_delay_margin_stereo_m": ("safety_depth_delay_margin_stereo_m", float),
+    "safety_depth_delay_margin_da3_m": ("safety_depth_delay_margin_da3_m", float),
+    "fov_alignment_enabled": ("fov_alignment_enabled", bool),
+    "fov_alignment_max_angle_deg": ("fov_alignment_max_angle_deg", float),
+    "fov_alignment_min_speed_mps": ("fov_alignment_min_speed_mps", float),
+    "fov_alignment_retreat_max_speed_mps": ("fov_alignment_retreat_max_speed_mps", float),
+    "braking_cap_enabled": ("braking_cap_enabled", bool),
+    "braking_tau_gk_s": ("braking_tau_gk_s", float),
+    "braking_c_poly": ("braking_c_poly", float),
+    "braking_margin_m": ("braking_margin_m", float),
+    "braking_rho_stop": ("braking_rho_stop", float),
+    "static_escape_enabled": ("static_escape_enabled", bool),
+    "static_escape_speed_mps": ("static_escape_speed_mps", float),
+    "static_escape_max_dist_m": ("static_escape_max_dist_m", float),
+    "static_escape_look_timeout_s": ("static_escape_look_timeout_s", float),
+    "static_escape_push_timeout_s": ("static_escape_push_timeout_s", float),
+    "static_escape_max_attempts": ("static_escape_max_attempts", int),
+    "static_escape_align_tol_deg": ("static_escape_align_tol_deg", float),
     "gusto_local_max_vel": ("gusto_local_max_vel", float),
     "gusto_replan_period": ("gusto_replan_period", float),
     "gusto_goal_facing_hold_m": ("gusto_goal_facing_hold_m", float),
     "gusto_path_facing_max_rate_deg": ("gusto_path_facing_max_rate_deg", float),
+    "gusto_clearance_aware_astar": ("gusto_clearance_aware_astar", bool),
+    "gusto_clearance_preserving_shortcut": ("gusto_clearance_preserving_shortcut", bool),
     "scvx_local_max_vel": ("scvx_local_max_vel", float),
     "scvx_replan_period": ("scvx_replan_period", float),
     "scvx_goal_facing_hold_m": ("scvx_goal_facing_hold_m", float),
     "scvx_path_facing_max_rate_deg": ("scvx_path_facing_max_rate_deg", float),
+    "scvx_clearance_aware_astar": ("scvx_clearance_aware_astar", bool),
+    "scvx_clearance_preserving_shortcut": ("scvx_clearance_preserving_shortcut", bool),
     "dial_mpc_local_max_vel": ("dial_mpc_local_max_vel", float),
     "dial_mpc_control_dt": ("dial_mpc_control_dt", float),
     "dial_mpc_horizon": ("dial_mpc_horizon", int),
@@ -367,6 +546,9 @@ _GOAL_EXECUTE_PARAMS = {
     "ipc_goal_facing_hold_m": ("ipc_goal_facing_hold_m", float),
     "ipc_path_facing_max_rate_deg": ("ipc_path_facing_max_rate_deg", float),
     "ipc_stale_timeout": ("ipc_stale_timeout", float),
+    "ipc_human_hard_floor_m": ("ipc_human_hard_floor_m", float),
+    "ipc_clearance_aware_astar": ("ipc_clearance_aware_astar", bool),
+    "ipc_clearance_preserving_shortcut": ("ipc_clearance_preserving_shortcut", bool),
 }
 
 
@@ -385,6 +567,328 @@ RELATIVE_GOAL_OVERRIDES = {
 DYNAMIC_TYPING_PARAMS = frozenset({
     "guidance.look_at_target_position",
 })
+
+
+@dataclass(frozen=True)
+class DepthSourceConfig:
+    """Validated configuration for one extra depth camera source."""
+
+    name: str
+    topic: str
+    camera_info_topic: Optional[str] = None
+    profile: str = "gt"
+    role: str = "auxiliary"
+    # Pillar 4b-2: default changed False -> True so auxiliary cameras also clear
+    # receding dynamic obstacles to KNOWN_FREE instead of leaving stale ghosts;
+    # set allow_free_clear: false explicitly on sources that must only mark hits.
+    allow_free_clear: bool = True
+    min_range: Optional[float] = None
+    max_range: Optional[float] = None
+    skip_pixel: Optional[int] = None
+    timeout: Optional[float] = None
+    pose_wait_s: Optional[float] = None
+    max_pending: Optional[int] = None
+
+
+_EXTRA_DEPTH_SOURCE_ALLOWED_KEYS = frozenset({
+    "name",
+    "topic",
+    "camera_info_topic",
+    "profile",
+    "role",
+    "allow_free_clear",
+    "min_range",
+    "max_range",
+    "skip_pixel",
+    "timeout",
+    "pose_wait_s",
+    "max_pending",
+})
+
+
+_EXTRA_DEPTH_SOURCE_ROLES = frozenset({"required", "auxiliary"})
+
+
+def resolve_depth_source_defaults(depth_source: str) -> dict:
+    """Map ``guidance.depth.source`` (virtual/gt, stereo, da3) to Pillar 4b-1/5 defaults."""
+    key = str(depth_source or "gt").strip().lower()
+    if key in ("", "gt", "virtual"):
+        return {
+            "profile": "gt",
+            "allow_free_clear": True,
+            "unknown_gap_tolerance_cells": 0,
+            "pose_wait_s": 0.5,
+            "max_pending": 2,
+            "depth_timeout_s": 1.0,
+            "require_known_free": True,
+            "post_align_depth_frames": 5,
+            "post_align_depth_timeout_s": 0.8,
+        }
+    if key == "stereo":
+        return {
+            "profile": "stereo",
+            "allow_free_clear": True,
+            "unknown_gap_tolerance_cells": 1,
+            "pose_wait_s": 0.8,
+            "max_pending": 6,
+            "depth_timeout_s": 1.8,
+            "require_known_free": True,
+            "post_align_depth_frames": 4,
+            "post_align_depth_timeout_s": 1.6,
+        }
+    if key == "da3":
+        return {
+            "profile": "da3",
+            "allow_free_clear": True,
+            "unknown_gap_tolerance_cells": 0,
+            "pose_wait_s": 0.8,
+            "max_pending": 4,
+            "depth_timeout_s": 2.5,
+            "require_known_free": True,
+            "post_align_depth_frames": 2,
+            "post_align_depth_timeout_s": 2.5,
+        }
+    raise ValueError(f"unknown depth_source {depth_source!r} (expected gt/virtual, stereo, da3)")
+
+
+def resolve_unknown_gap_tolerance_cells(
+    raw_value: int,
+    depth_source: str,
+    extra_sources: Sequence[DepthSourceConfig] = (),
+) -> int:
+    """Resolve ``safety_unknown_gap_tolerance_cells`` (``-1`` = auto).
+
+    Auto returns ``1`` when the primary ``depth_source`` or any ``extra_sources``
+    entry uses the ``stereo`` profile, and ``0`` otherwise (pure ``gt`` / ``da3``).
+    Note: When Stereo is present, ``gap_tol=1`` is applied to all axes (including
+    DA3 ``+X``) via the unified occupancy grid raycast.
+    """
+    val = int(raw_value)
+    if val >= 0:
+        return val
+    gap = int(resolve_depth_source_defaults(depth_source)["unknown_gap_tolerance_cells"])
+    # Stereo 含有時は全軸（DA3 +X 含む）に gap_tol=1 を適用して単一セル欠損での誤停止を防ぐ。
+    if gap == 0 and any(str(getattr(src, "profile", "") or "").strip().lower() == "stereo" for src in extra_sources):
+        return 1
+    return gap
+
+
+def resolve_depth_timeout(raw_timeout: float, depth_source: str) -> float:
+    """Resolve ``guidance.depth.timeout``: ``<= 0`` uses profile default (1.0 s GT/DA3, 1.8 s stereo)."""
+    val = float(raw_timeout)
+    if val > 0.0:
+        return val
+    return float(resolve_depth_source_defaults(depth_source)["depth_timeout_s"])
+
+
+def parse_extra_depth_sources(
+    raw: str,
+    *,
+    default_min_range: Optional[float] = None,
+    default_max_range: Optional[float] = None,
+) -> list[DepthSourceConfig]:
+    """Parse ``guidance.depth.extra_sources`` JSON string into validated configs.
+
+    ``""`` or ``"[]"`` returns ``[]``. Raises ``ValueError`` on invalid JSON,
+    unrecognized keys, invalid types/ranges (including effective range bounds
+    against ``default_min_range`` / ``default_max_range`` when provided),
+    duplicate names, or reserved ``"primary"`` name.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("guidance.depth.extra_sources must be a JSON string")
+    text = raw.strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"guidance.depth.extra_sources invalid JSON: {exc}") from exc
+    if not isinstance(parsed, list):
+        raise ValueError("guidance.depth.extra_sources must decode to a JSON list")
+
+    configs: list[DepthSourceConfig] = []
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(parsed):
+        if not isinstance(entry, dict):
+            raise ValueError(f"guidance.depth.extra_sources[{idx}] must be a dict")
+        unknown_keys = sorted(set(entry.keys()) - _EXTRA_DEPTH_SOURCE_ALLOWED_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"guidance.depth.extra_sources[{idx}] has unrecognized keys: {unknown_keys}"
+            )
+
+        topic_raw = entry.get("topic")
+        if not isinstance(topic_raw, str) or not topic_raw.strip():
+            raise ValueError(f"guidance.depth.extra_sources[{idx}].topic must be a non-empty string")
+        topic = topic_raw.strip()
+
+        if "name" not in entry or entry["name"] is None:
+            name = f"extra_{idx}"
+        else:
+            name_raw = entry["name"]
+            if not isinstance(name_raw, str) or not name_raw.strip():
+                raise ValueError(f"guidance.depth.extra_sources[{idx}].name must be a non-empty string")
+            name = name_raw.strip()
+        if name == "primary":
+            raise ValueError("guidance.depth.extra_sources cannot use reserved name 'primary'")
+        if name in seen_names:
+            raise ValueError(f"guidance.depth.extra_sources has duplicate source name {name!r}")
+        seen_names.add(name)
+
+        cam_info_raw = entry.get("camera_info_topic", None)
+        if cam_info_raw is None:
+            camera_info_topic = None
+        elif isinstance(cam_info_raw, str) and cam_info_raw.strip():
+            camera_info_topic = cam_info_raw.strip()
+        else:
+            raise ValueError(
+                f"guidance.depth.extra_sources[{idx}].camera_info_topic must be a non-empty string or null"
+            )
+
+        profile_raw = entry.get("profile", None)
+        if profile_raw is None:
+            # Infer legacy YAML entries that omit 'profile' from source name to avoid
+            # shrinking stereo defaults (pose_wait_s=0.8, max_pending=6) to GT (0.5, 2).
+            name_lower = name.lower()
+            if "stereo" in name_lower:
+                profile_str = "stereo"
+            elif "da3" in name_lower:
+                profile_str = "da3"
+            else:
+                profile_str = "gt"
+            if name not in _warned_omitted_profile_names:
+                _warned_omitted_profile_names.add(name)
+                logger.warning(
+                    "guidance.depth.extra_sources[%d] (%r) omitted 'profile'; inferred %r from name",
+                    idx,
+                    name,
+                    profile_str,
+                )
+        elif isinstance(profile_raw, str) and profile_raw.strip():
+            profile_str = profile_raw.strip()
+        else:
+            raise ValueError(
+                f"guidance.depth.extra_sources[{idx}].profile must be a non-empty string or null"
+            )
+        try:
+            profile_defaults = resolve_depth_source_defaults(profile_str)
+        except ValueError as exc:
+            raise ValueError(f"guidance.depth.extra_sources[{idx}].profile invalid: {exc}") from exc
+        profile = str(profile_defaults["profile"])
+
+        role_raw = entry.get("role", None)
+        if role_raw is None:
+            role = "auxiliary"
+        elif isinstance(role_raw, str) and role_raw.strip().lower() in _EXTRA_DEPTH_SOURCE_ROLES:
+            role = role_raw.strip().lower()
+        else:
+            raise ValueError(
+                f"guidance.depth.extra_sources[{idx}].role must be 'required' or 'auxiliary'"
+            )
+
+        if "allow_free_clear" not in entry or entry["allow_free_clear"] is None:
+            # Profile default is True (Pillar 4b-2) to clear receding obstacle ghosts;
+            # explicit YAML boolean overrides this per source.
+            allow_free_clear_raw = bool(profile_defaults["allow_free_clear"])
+        else:
+            allow_free_clear_raw = entry["allow_free_clear"]
+            if not isinstance(allow_free_clear_raw, bool):
+                raise ValueError(
+                    f"guidance.depth.extra_sources[{idx}].allow_free_clear must be a bool"
+                )
+
+        min_range_raw = entry.get("min_range", None)
+        if min_range_raw is None:
+            min_range = None
+        elif isinstance(min_range_raw, (int, float)) and not isinstance(min_range_raw, bool):
+            min_range = float(min_range_raw)
+            if not math.isfinite(min_range) or min_range < 0.0:
+                raise ValueError(
+                    f"guidance.depth.extra_sources[{idx}].min_range must be finite >= 0.0"
+                )
+        else:
+            raise ValueError(f"guidance.depth.extra_sources[{idx}].min_range must be a number or null")
+
+        max_range_raw = entry.get("max_range", None)
+        if max_range_raw is None:
+            max_range = None
+        elif isinstance(max_range_raw, (int, float)) and not isinstance(max_range_raw, bool):
+            max_range = float(max_range_raw)
+            if not math.isfinite(max_range) or max_range <= 0.0:
+                raise ValueError(
+                    f"guidance.depth.extra_sources[{idx}].max_range must be finite > 0.0"
+                )
+        else:
+            raise ValueError(f"guidance.depth.extra_sources[{idx}].max_range must be a number or null")
+
+        eff_min = min_range if min_range is not None else default_min_range
+        eff_max = max_range if max_range is not None else default_max_range
+        if eff_min is not None and eff_max is not None and eff_min >= eff_max:
+            raise ValueError(
+                f"guidance.depth.extra_sources[{idx}] requires effective min_range ({eff_min}) < max_range ({eff_max})"
+            )
+
+        skip_pixel_raw = entry.get("skip_pixel", None)
+        if skip_pixel_raw is None:
+            skip_pixel = None
+        elif isinstance(skip_pixel_raw, int) and not isinstance(skip_pixel_raw, bool):
+            if skip_pixel_raw < 1:
+                raise ValueError(f"guidance.depth.extra_sources[{idx}].skip_pixel must be >= 1")
+            skip_pixel = int(skip_pixel_raw)
+        else:
+            raise ValueError(f"guidance.depth.extra_sources[{idx}].skip_pixel must be an int >= 1 or null")
+
+        timeout_raw = entry.get("timeout", None)
+        if timeout_raw is None:
+            timeout = float(profile_defaults["depth_timeout_s"])
+        elif isinstance(timeout_raw, (int, float)) and not isinstance(timeout_raw, bool):
+            timeout = float(timeout_raw)
+            if not math.isfinite(timeout) or timeout <= 0.0:
+                raise ValueError(
+                    f"guidance.depth.extra_sources[{idx}].timeout must be finite > 0.0"
+                )
+        else:
+            raise ValueError(f"guidance.depth.extra_sources[{idx}].timeout must be a number or null")
+
+        pose_wait_raw = entry.get("pose_wait_s", None)
+        if pose_wait_raw is None:
+            pose_wait_s = float(profile_defaults["pose_wait_s"])
+        elif isinstance(pose_wait_raw, (int, float)) and not isinstance(pose_wait_raw, bool):
+            pose_wait_s = float(pose_wait_raw)
+            if not math.isfinite(pose_wait_s) or pose_wait_s < 0.0:
+                raise ValueError(
+                    f"guidance.depth.extra_sources[{idx}].pose_wait_s must be finite >= 0.0"
+                )
+        else:
+            raise ValueError(f"guidance.depth.extra_sources[{idx}].pose_wait_s must be a number or null")
+
+        max_pending_raw = entry.get("max_pending", None)
+        if max_pending_raw is None:
+            max_pending = int(profile_defaults["max_pending"])
+        elif isinstance(max_pending_raw, int) and not isinstance(max_pending_raw, bool):
+            if max_pending_raw < 1:
+                raise ValueError(f"guidance.depth.extra_sources[{idx}].max_pending must be >= 1")
+            max_pending = int(max_pending_raw)
+        else:
+            raise ValueError(f"guidance.depth.extra_sources[{idx}].max_pending must be an int >= 1 or null")
+
+        configs.append(
+            DepthSourceConfig(
+                name=name,
+                topic=topic,
+                camera_info_topic=camera_info_topic,
+                profile=profile,
+                role=role,
+                allow_free_clear=allow_free_clear_raw,
+                min_range=min_range,
+                max_range=max_range,
+                skip_pixel=skip_pixel,
+                timeout=timeout,
+                pose_wait_s=pose_wait_s,
+                max_pending=max_pending,
+            )
+        )
+    return configs
 
 
 def validate_sfc_backend(name, value):

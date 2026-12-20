@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -41,7 +41,8 @@ class GustoConfig:
     goal_walk_step_m: float = 0.05
 
     # Point-cloud linearization and clearance buffers
-    wall_inflation_m: float = 0.15
+    wall_inflation_m: float = 0.18
+    human_hard_floor_m: float = 0.0
     buffer_depth_m: float = 0.02
     buffer_wall_m: float = 0.01
     k_depth: int = 2
@@ -103,6 +104,10 @@ class GustoConfig:
     attitude_speed_threshold: float = 0.02
     f_max_axis: tuple[float, float, float] = (0.181, 0.0996, 0.122)
     a_max_axis: Optional[tuple[float, float, float]] = None
+
+    # v2.0 common platform toggles (all default OFF to preserve v1.0 replan_gusto bit-for-bit)
+    clearance_aware_astar: bool = False
+    clearance_preserving_shortcut: bool = False
 
 
 GustoPlan = LocalPlan
@@ -220,8 +225,7 @@ def _true_point_violation(
         max_viol = max(max_viol, float(np.max(np.maximum(0.0, float(depth_inflation) - surf))))
     if static_tree is not None:
         d, _ = static_tree.query(positions)
-        surf = d - half_res
-        max_viol = max(max_viol, float(np.max(np.maximum(0.0, float(wall_inflation) - surf))))
+        max_viol = max(max_viol, float(np.max(np.maximum(0.0, float(wall_inflation) - d))))
     return max_viol
 
 
@@ -239,10 +243,12 @@ class GustoLocalPlanner:
         v_max: float,
         depth_inflation: float,
         config: Optional[GustoConfig] = None,
+        static_esdf: Any = None,
     ):
         _require_cpp()
         self.config = GustoConfig() if config is None else config
         cfg = self.config
+        self._static_esdf = static_esdf
         if not np.isfinite(cfg.envelope_safety) or not (0.0 < float(cfg.envelope_safety) <= 1.0):
             raise ValueError("config.envelope_safety must be finite and in (0, 1]")
         if not np.isfinite(cfg.input_envelope_safety) or not (0.0 < float(cfg.input_envelope_safety) <= 1.0):
@@ -262,6 +268,8 @@ class GustoLocalPlanner:
             reuse_static_clearance_m=cfg.reuse_static_clearance_m,
             regen_remaining_m=cfg.regen_remaining_m,
             regen_remaining_s=cfg.regen_remaining_s,
+            clearance_aware_astar=bool(cfg.clearance_aware_astar),
+            clearance_preserving_shortcut=bool(cfg.clearance_preserving_shortcut),
         )
         self._guide = LocalGuide(route, grid, bounds, guide_cfg)
         self.route = self._guide.route
@@ -470,7 +478,16 @@ class GustoLocalPlanner:
 
         try:
             goal_pt, is_final = self._guide.walked_goal(p0_arr)
-            wps = self._guide.guide_waypoints(p0_arr, goal_pt)
+            if cfg.clearance_aware_astar or cfg.clearance_preserving_shortcut:
+                wps = self._guide.guide_waypoints(
+                    p0_arr,
+                    goal_pt,
+                    depth_points=depth_arr,
+                    static_points=walls,
+                    static_esdf=self._static_esdf,
+                )
+            else:
+                wps = self._guide.guide_waypoints(p0_arr, goal_pt)
             wps, truncated = self._guide.truncate_waypoints(wps)
             if truncated:
                 is_final = False
@@ -625,7 +642,7 @@ class GustoLocalPlanner:
                         depth_tree,
                         static_tree,
                         self.grid.resolution,
-                        self.depth_inflation,
+                        max(float(self.depth_inflation), float(cfg.human_hard_floor_m)),
                         cfg.wall_inflation_m,
                     )
                     post_tol = float(cfg.viol_tol if cfg.post_viol_tol is None else cfg.post_viol_tol)

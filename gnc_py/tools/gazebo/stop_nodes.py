@@ -31,6 +31,13 @@ DEFAULT_NODES = {
     "jaxa_control_node": "jaxa_control",
     "guidance_node": "guidance",
     "virtual_camera_node": "virtual_camera_node",
+    # Companion nodes launched by gnc_bringup.launch.py (prevent duplicate leaks on restart).
+    # Generic executables (rviz2, robot_state_publisher) match by __node:= token only.
+    "gnc_rviz": None,
+    "location_broadcaster": "location_broadcaster",
+    "iss_state_publisher": None,
+    "ib2_state_publisher": None,
+    "octomap_marker_publisher": "octomap_marker_publisher",
 }
 _NODE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _INTERPRETERS = ("python", "python3")

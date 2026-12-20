@@ -102,22 +102,6 @@ def line_trajectory(p0, p1, duration, k=4):
     return solve_segment(start, end, duration, k)
 
 
-def min_duration(p0, p1, v_max, a_max, k=4, n_samples=2001):
-    """
-    Shortest T for a rest-to-rest line satisfying |v| <= v_max and |a| <= a_max.
-
-    直線では p = p0 + d·s(τ)（s: 0→1）なので
-        |v| = |d|·|s'(τ)|/T   → T >= |d|·max|s'| / v_max
-        |a| = |d|·|s''(τ)|/T² → T >= sqrt(|d|·max|s''| / a_max)
-    """
-    dist = np.linalg.norm(np.asarray(p1, float) - np.asarray(p0, float))
-    unit = line_trajectory(0.0, 1.0, 1.0, k)   # s(τ)（T = 1 なので t = τ）
-    tau = np.linspace(0.0, 1.0, n_samples)
-    s1_max = np.max(np.abs(unit.evaluate(tau, 1)))
-    s2_max = np.max(np.abs(unit.evaluate(tau, 2)))
-    return max(dist * s1_max / v_max, math.sqrt(dist * s2_max / a_max))
-
-
 # ======================================================================
 # 第2段階: 多区間 minimum snap（論文 V 節 (9)(10)(11)）
 # ======================================================================

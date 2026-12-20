@@ -14,8 +14,8 @@
       downsample: 4                # rendered = spec / n: 1 -> 800x800, 2 -> 400x400, 4 -> 200x200 (FOV unchanged)
       rate_hz: 10.0                # sim time
       min_range: 0.25              # [m] closer -> -inf (REP 117); measured stereo limit (docs/archive/achieved/2026-09-28_stereo_camera_measurement.md)
-      max_range: 3.0               # [m] nothing hit within -> +inf; stereo |error| p90 ~0.3 m up to 3 m
-      frustum_depth: 3.0           # [m] RViz frustum marker length only (capped at max_range)
+      max_range: 2.5               # [m] nothing hit within -> +inf; matches gnc_params.yaml guidance.depth.max_range
+      frustum_depth: 2.5           # [m] RViz frustum marker length only (capped at max_range)
       threads: 4
       publish_points: true         # /virtual_camera/<camera>/points, for viewing in RViz only; built only while something subscribes
       points_stride: 4             # every n-th pixel in u and v (200x200 -> 50x50 points, ~30 KB/frame); viewing only, so sparse is fine

@@ -4,7 +4,7 @@
 from dataclasses import dataclass
 import math
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -42,7 +42,7 @@ class ScvxConfig:
     guide_deviation_max_m: float = 0.35
 
     # Point-cloud linearization and clearance buffers
-    wall_inflation_m: float = 0.15
+    wall_inflation_m: float = 0.18
     buffer_depth_m: float = 0.02
     buffer_wall_m: float = 0.01
     k_depth: int = 2
@@ -101,6 +101,10 @@ class ScvxConfig:
     regen_remaining_s: float = 8.0
     goal_hold_tol_m: float = 0.05
     goal_hold_vel_mps: float = 0.03
+
+    # v2.0 common platform toggles (all default OFF to preserve v1.0 replan_scvx bit-for-bit)
+    clearance_aware_astar: bool = False
+    clearance_preserving_shortcut: bool = False
 
 
 ScvxPlan = LocalPlan
@@ -284,10 +288,12 @@ class ScvxLocalPlanner:
         v_max: float,
         depth_inflation: float,
         config: Optional[ScvxConfig] = None,
+        static_esdf: Any = None,
     ):
         _require_cpp()
         self.config = ScvxConfig() if config is None else config
         cfg = self.config
+        self._static_esdf = static_esdf
         if cfg.envelope_safety <= 0.0 or cfg.input_envelope_safety <= 0.0:
             raise ValueError("envelope_safety and input_envelope_safety must be > 0")
 
@@ -306,6 +312,8 @@ class ScvxLocalPlanner:
             reuse_static_clearance_m=cfg.reuse_static_clearance_m,
             regen_remaining_m=cfg.regen_remaining_m,
             regen_remaining_s=cfg.regen_remaining_s,
+            clearance_aware_astar=bool(cfg.clearance_aware_astar),
+            clearance_preserving_shortcut=bool(cfg.clearance_preserving_shortcut),
         )
         self._guide = LocalGuide(route, grid, bounds, guide_cfg)
         self.route = self._guide.route
@@ -432,6 +440,8 @@ class ScvxLocalPlanner:
         p0: np.ndarray,
         goal: np.ndarray,
         n_depth_points: int,
+        depth_points: Optional[np.ndarray] = None,
+        static_points: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, bool]:
         """Return ``(horizon_wps, is_final)`` using a cached LocalGuide A* path."""
         cfg = self.config
@@ -467,7 +477,16 @@ class ScvxLocalPlanner:
 
             for target_pt, target_is_final in targets:
                 try:
-                    full_wps = self._guide.guide_waypoints(p0, target_pt)
+                    if cfg.clearance_aware_astar or cfg.clearance_preserving_shortcut:
+                        full_wps = self._guide.guide_waypoints(
+                            p0,
+                            target_pt,
+                            depth_points=depth_points,
+                            static_points=static_points,
+                            static_esdf=self._static_esdf,
+                        )
+                    else:
+                        full_wps = self._guide.guide_waypoints(p0, target_pt)
                     reaches_goal = bool(
                         target_is_final
                         or float(np.linalg.norm(full_wps[-1] - goal)) <= 0.15
@@ -770,7 +789,13 @@ class ScvxLocalPlanner:
             return self._hold_plan(goal, len(depth_arr), t_solve)
 
         try:
-            wps, is_final = self._guide_waypoints(p0_arr, goal, len(depth_arr))
+            wps, is_final = self._guide_waypoints(
+                p0_arr,
+                goal,
+                len(depth_arr),
+                depth_points=depth_arr,
+                static_points=walls,
+            )
             plan_end = np.asarray(wps[-1], dtype=float)
             guide_len = float(np.sum(np.linalg.norm(np.diff(wps, axis=0), axis=1)))
 
