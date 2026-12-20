@@ -41,9 +41,9 @@ Visualization Manager:
       Plane Cell Count: 10
       Reference Frame: <Fixed Frame>
       Value: true
-    - Alpha: 1
+    - Alpha: 0.4
       Class: rviz_default_plugins/RobotModel
-      Collision Enabled: true
+      Collision Enabled: false
       Description File: ""
       Description Source: Topic
       Description Topic:
@@ -380,6 +380,19 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /gnc/sfc_markers
       Value: true
+    - Class: rviz_default_plugins/Marker
+      Enabled: true
+      Name: "Guidance: backup trajectory (Gatekeeper)"
+      Namespaces:
+        backup_trajectory: true
+      Topic:
+        Depth: 1
+        Durability Policy: Volatile
+        Filter size: 10
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /guidance/backup_trajectory
+      Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
       Name: "Guidance: look-at FOV & LOS"
@@ -470,6 +483,19 @@ Visualization Manager:
         Value: /virtual_camera/obstacles
       Value: true
     - Class: rviz_default_plugins/Marker
+      Enabled: true
+      Name: "Obstacles: depth occupied voxels"
+      Namespaces:
+        depth_occupied: true
+      Topic:
+        Depth: 1
+        Durability Policy: Volatile
+        Filter size: 10
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /guidance/depth_occupied
+      Value: true
+    - Class: rviz_default_plugins/Marker
       Enabled: false
       Name: "Obstacles: JEM octomap"
       Namespaces:
@@ -534,7 +560,7 @@ Visualization Manager:
       Color: 255; 105; 180
       Color Transformer: FlatColor
       Decay Time: 0
-      Enabled: true
+      Enabled: false
       Invert Rainbow: false
       Max Color: 0; 120; 255
       Max Intensity: 2.5
@@ -555,7 +581,7 @@ Visualization Manager:
         Value: /virtual_camera/main/points
       Use Fixed Frame: false
       Use rainbow: false
-      Value: true
+      Value: false
     - Class: rviz_default_plugins/Image
       Enabled: false
       Max Value: 6
@@ -582,7 +608,7 @@ Visualization Manager:
       Color: 255; 105; 180
       Color Transformer: FlatColor
       Decay Time: 0
-      Enabled: true
+      Enabled: false
       Invert Rainbow: false
       Max Color: 0; 120; 255
       Max Intensity: 2.5
@@ -603,7 +629,21 @@ Visualization Manager:
         Value: /virtual_camera/stereo/points
       Use Fixed Frame: false
       Use rainbow: false
-      Value: true
+      Value: false
+    - Class: rviz_default_plugins/Image
+      Enabled: false
+      Max Value: 1
+      Median window: 5
+      Min Value: 0
+      Name: "DA3: depth image"
+      Normalize Range: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+        Value: /depth/depth_raw
+      Value: false
     - Alpha: 1
       Autocompute Intensity Bounds: true
       Autocompute Value Bounds:
@@ -659,26 +699,86 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 12.54946231842041
+      Distance: 3.2
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 11.83144474029541
-        Y: -6.638326644897461
-        Z: 5.11568021774292
+        X: 0
+        Y: 0
+        Z: 0
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.7147957682609558
-      Target Frame: <Fixed Frame>
+      Pitch: 0.48
+      Target Frame: body
       Value: Orbit (rviz)
-      Yaw: 0.019075538963079453
-    Saved: ~
+      Yaw: 1.5708
+    Saved:
+      - Class: rviz_default_plugins/Orbit
+        Distance: 3.2
+        Enable Stereo Rendering:
+          Stereo Eye Separation: 0.05999999865889549
+          Stereo Focal Distance: 1
+          Swap Stereo Eyes: false
+          Value: false
+        Focal Point:
+          X: 0
+          Y: 0
+          Z: 0
+        Focal Shape Fixed Size: true
+        Focal Shape Size: 0.05000000074505806
+        Invert Z Axis: false
+        Name: Follow Body (Orbit)
+        Near Clip Distance: 0.009999999776482582
+        Pitch: 0.48
+        Target Frame: body
+        Value: Orbit (rviz)
+        Yaw: 1.5708
+      - Class: rviz_default_plugins/Orbit
+        Distance: 12.54946231842041
+        Enable Stereo Rendering:
+          Stereo Eye Separation: 0.05999999865889549
+          Stereo Focal Distance: 1
+          Swap Stereo Eyes: false
+          Value: false
+        Focal Point:
+          X: 11.83144474029541
+          Y: -6.638326644897461
+          Z: 5.11568021774292
+        Focal Shape Fixed Size: true
+        Focal Shape Size: 0.05000000074505806
+        Invert Z Axis: false
+        Name: JEM Overview
+        Near Clip Distance: 0.009999999776482582
+        Pitch: 0.7147957682609558
+        Target Frame: <Fixed Frame>
+        Value: Orbit (rviz)
+        Yaw: 0.019075538963079453
+      - Class: rviz_default_plugins/ThirdPersonFollower
+        Distance: 2.0
+        Enable Stereo Rendering:
+          Stereo Eye Separation: 0.05999999865889549
+          Stereo Focal Distance: 1
+          Swap Stereo Eyes: false
+          Value: false
+        Focal Point:
+          X: 0
+          Y: 0
+          Z: 0
+        Focal Shape Fixed Size: true
+        Focal Shape Size: 0.05000000074505806
+        Invert Z Axis: false
+        Name: ThirdPerson Close
+        Near Clip Distance: 0.009999999776482582
+        Pitch: 0.45
+        Target Frame: body
+        Value: ThirdPersonFollower (rviz)
+        Yaw: 3.1416
 Window Geometry:
   Displays:
     collapsed: false

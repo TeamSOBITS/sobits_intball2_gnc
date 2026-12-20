@@ -94,3 +94,5 @@ CLAUDE.md
 
 # Gazebo batch trial runner outputs
 eval/gazebo/results/
+eval/headless/results/
+eval/headless/results_*/

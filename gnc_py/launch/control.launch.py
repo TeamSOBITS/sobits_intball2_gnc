@@ -4,6 +4,7 @@ Starts the single C++ JAXA-controller-backed control node:
 
     ros2 launch sobits_intball2_gnc control.launch.py
     ros2 launch sobits_intball2_gnc control.launch.py params_file:=/abs/path.yaml
+    ros2 launch sobits_intball2_gnc control.launch.py override_params_file:=/abs/override.yaml
 
 ``gnc_params.yaml`` supplies the TF frames, timeouts and velocity-filter alpha;
 ``jaxa_control.yaml`` supplies the JAXA controller gains. JAXA's fsm allocates
@@ -13,9 +14,30 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+
+def _launch_setup(context, *args, **kwargs):
+    params = [
+        LaunchConfiguration("params_file").perform(context),
+        LaunchConfiguration("jaxa_params_file").perform(context),
+    ]
+    override = LaunchConfiguration("override_params_file").perform(context).strip()
+    if override:
+        params.append(override)
+    params.append({"use_sim_time": True})
+
+    node = Node(
+        package="sobits_intball2_gnc",
+        executable="jaxa_control",
+        name="jaxa_control_node",
+        parameters=params,
+        output="screen",
+        emulate_tty=True,
+    )
+    return [node]
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -32,16 +54,16 @@ def generate_launch_description() -> LaunchDescription:
         default_value=os.path.join(config_dir, "jaxa_control.yaml"),
         description="JAXA controller parameters (copied from JAXA ctl_only/ctl.yaml).",
     )
-    node = Node(
-        package="sobits_intball2_gnc",
-        executable="jaxa_control",
-        name="jaxa_control_node",
-        parameters=[
-            LaunchConfiguration("params_file"),
-            LaunchConfiguration("jaxa_params_file"),
-            {"use_sim_time": True},
-        ],
-        output="screen",
-        emulate_tty=True,
+    override_params_file_arg = DeclareLaunchArgument(
+        "override_params_file",
+        default_value="",
+        description="Optional override YAML layered on top of params_file and jaxa_params_file.",
     )
-    return LaunchDescription([params_file_arg, jaxa_params_file_arg, node])
+    return LaunchDescription(
+        [
+            params_file_arg,
+            jaxa_params_file_arg,
+            override_params_file_arg,
+            OpaqueFunction(function=_launch_setup),
+        ]
+    )

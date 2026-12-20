@@ -29,10 +29,11 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument('driver', default_value='true', description='Start joycon_driver.'),
+        DeclareLaunchArgument('input', default_value='true', description='Start joycon_input.'),
         DeclareLaunchArgument('driver_params', default_value=str(config / 'joycon_driver.yaml')),
         DeclareLaunchArgument('input_params', default_value=str(config / 'joycon_input.yaml')),
         DeclareLaunchArgument('bridge_params', default_value=str(config / 'teleop_bridge.yaml')),
         node('joycon_driver', 'driver_params', IfCondition(LaunchConfiguration('driver'))),
-        node('joycon_input', 'input_params'),
+        node('joycon_input', 'input_params', IfCondition(LaunchConfiguration('input'))),
         node('teleop_bridge', 'bridge_params'),
     ])

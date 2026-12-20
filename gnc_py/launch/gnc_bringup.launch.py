@@ -32,7 +32,10 @@ def _control_launch(context):
         PythonLaunchDescriptionSource(os.path.join(
             get_package_share_directory("sobits_intball2_gnc"), "launch",
             CONTROL_LAUNCH_FILES[controller])),
-        launch_arguments={"params_file": LaunchConfiguration("params_file")}.items(),
+        launch_arguments={
+            "params_file": LaunchConfiguration("params_file"),
+            "override_params_file": LaunchConfiguration("override_params_file"),
+        }.items(),
         condition=IfCondition(LaunchConfiguration("use_control")),
     )]
 
@@ -59,6 +62,16 @@ def generate_launch_description() -> LaunchDescription:
             get_package_share_directory("sobits_intball2_gnc"), "config", "gnc_params.yaml"
         ),
         description="Path to the ROS2 parameter file for the control node.",
+    )
+    override_params_file_arg = DeclareLaunchArgument(
+        "override_params_file",
+        default_value="",
+        description="Optional override YAML layered on top of params_file and jaxa_params_file.",
+    )
+    use_octomap_marker_arg = DeclareLaunchArgument(
+        "use_octomap_marker",
+        default_value="false",
+        description="Launch octomap_marker_publisher for RViz visualization",
     )
 
     urdf_path = os.path.join(
@@ -119,6 +132,7 @@ def generate_launch_description() -> LaunchDescription:
         name="octomap_marker_publisher",
         output="screen",
         parameters=[{"use_sim_time": True}],
+        condition=IfCondition(LaunchConfiguration("use_octomap_marker")),
     )
 
     return LaunchDescription(
@@ -127,6 +141,8 @@ def generate_launch_description() -> LaunchDescription:
             use_control_arg,
             controller_arg,
             params_file_arg,
+            override_params_file_arg,
+            use_octomap_marker_arg,
             OpaqueFunction(function=_control_launch),
             iss_state_publisher,
             ib2_state_publisher,
