@@ -19,13 +19,18 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from eval.common.batch_control import atomic_write_json, load_json_dict
-from eval.headless.adapters import list_methods
-from eval.headless.adapters.base import EVAL_PROFILES, SFC_BACKENDS
 from eval.headless.core.capabilities import format_capabilities_banner, get_cpp_capabilities
-from eval.headless.core.esdf import JemEsdf
-from eval.headless.core.runner import run_trial
-from eval.headless.core.scenarios import build_scenario
 from eval.headless.core.defaults import load_defaults
+from eval.headless.core.esdf import JemEsdf
+from eval.headless.core.executor_harness import InMemoryGncHarness
+from eval.headless.core.method_presets import (
+    EVAL_PROFILES,
+    SFC_BACKENDS,
+    get_method_preset,
+    list_methods,
+    validate_attitude_compatibility,
+)
+from eval.headless.core.scenarios import LEVEL_SPECS, build_scenario
 from eval.headless.executors.common import TrialSpec, expand_trials
 from eval.headless.executors.local import run_trials_local
 
@@ -256,7 +261,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--single-trial", action="store_true", help="Run one trial in-process.")
     p.add_argument("--method", "--planner", dest="method", type=str, default=None)
     p.add_argument("--pattern", type=str, default="a")
-    p.add_argument("--level", type=int, default=3)
+    p.add_argument("--level", type=str, choices=sorted(LEVEL_SPECS), default="nominal")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--attitude-mode", type=str, default="face_travel")
     p.add_argument("--start", type=float, nargs=3, default=None)
@@ -265,11 +270,36 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--look-at-frame", type=str, default=None)
     p.add_argument("--max-time", type=float, default=120.0)
     p.add_argument("--no-save-trajectory", action="store_true")
+    p.add_argument(
+        "--rerun-live",
+        action="store_true",
+        help="Stream live 3D/2D view to a local Rerun viewer (requires optional rerun-sdk; forces workers=1).",
+    )
+    p.add_argument(
+        "--rerun-save",
+        type=Path,
+        default=None,
+        help="Record trial(s) to Rerun .rrd file(s) without pacing sleep (requires optional rerun-sdk).",
+    )
+    p.add_argument(
+        "--rerun-speed",
+        type=float,
+        default=1.0,
+        help="Playback speed multiplier for --rerun-live (<= 0 for unlimited).",
+    )
+    p.add_argument(
+        "--rerun-hz",
+        type=float,
+        default=15.0,
+        help="Logging frame rate cap [Hz] for Rerun visualization (default: 15.0).",
+    )
     args = p.parse_args(argv)
     if args.max_vel is not None and args.max_vel <= 0.0:
         p.error("--max-vel must be > 0")
     if args.latency_override_ms is not None and args.latency_override_ms < 0.0:
         p.error("--latency-override-ms must be >= 0")
+    if args.rerun_hz is not None and args.rerun_hz < 0.0:
+        p.error("--rerun-hz must be >= 0")
     if args.retry_errors and not args.resume:
         p.error("--retry-errors requires --resume")
     if args.resume and args.out_dir is None:
@@ -295,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.single_trial:
         if not args.method:
             raise SystemExit("--single-trial requires --method")
+        validate_attitude_compatibility(args.method, args.attitude_mode)
+        preset = get_method_preset(args.method)
         eff_profile = args.profile or "default"
         ssot = load_defaults()
         if args.max_vel is not None:
@@ -315,18 +347,88 @@ def main(argv: list[str] | None = None) -> int:
             pattern_file=cli_pattern_file,
             enable_compute_latency=args.compute_latency,
         )
-        run_trial(
-            args.method,
+        eff_enable_latency = bool(scenario.level_spec.enable_compute_latency)
+        eff_override_ms = (
+            None if args.latency_override_ms is None else float(args.latency_override_ms)
+        )
+        if not eff_enable_latency:
+            latency_source = "disabled"
+            compute_latency_ms: float | None = None
+        elif eff_override_ms is not None:
+            latency_source = "override"
+            compute_latency_ms = eff_override_ms
+        else:
+            latency_source = "fixed"
+            compute_latency_ms = float(scenario.level_spec.default_compute_latency_ms)
+
+        step_observer = None
+        rerun_sink = None
+        if args.rerun_live or args.rerun_save is not None:
+            from eval.headless.tools.rerun_viewer import RerunViewerSink, resolve_save_path
+
+            mode = "live" if args.rerun_live else "save"
+            save_path = (
+                resolve_save_path(args.rerun_save, single_trial=True)
+                if args.rerun_save is not None
+                else None
+            )
+            rerun_sink = RerunViewerSink(
+                mode=mode,
+                save_path=save_path,
+                speed=args.rerun_speed,
+                hz=args.rerun_hz,
+            )
+            rerun_sink.begin_trial(
+                trial_label=f"{args.method}__pat_{scenario.pattern}__{scenario.level}__s{scenario.seed}",
+                scenario=scenario,
+                ssot=ssot,
+                esdf=esdf,
+                enabled_cameras=ssot.enabled_cameras,
+                save_path=save_path,
+            )
+            step_observer = rerun_sink.on_step
+
+        harness = InMemoryGncHarness(
             scenario,
             ssot,
             esdf,
-            out_dir=args.out_dir,
-            save_trajectory=not args.no_save_trajectory,
-            profile=eff_profile,
-            sfc_backend=args.sfc_backend,
-            latency_override_ms=args.latency_override_ms,
-            eval_workers=args.workers,
+            preset=preset,
+            compute_latency_ms=compute_latency_ms,
+            step_observer=step_observer,
         )
+        result = harness.run(async_replan=False)
+        if rerun_sink is not None:
+            rerun_sink.close()
+        metrics: dict[str, Any] = dict(result.metrics)
+        metrics.update(
+            {
+                "method": args.method,
+                "pattern": scenario.pattern,
+                "level": str(scenario.level),
+                "seed": int(scenario.seed),
+                "profile": eff_profile,
+                "latency_source": latency_source,
+                "latency_override_ms": eff_override_ms,
+                "compute_latency_ms": compute_latency_ms,
+                "eval_workers": int(args.workers) if args.workers is not None else None,
+                "host_cpu_count": os.cpu_count(),
+                "enable_compute_latency": eff_enable_latency,
+                "max_vel_mps": float(ssot.max_vel_mps),
+            }
+        )
+        if args.sfc_backend is not None:
+            metrics["sfc_backend"] = str(args.sfc_backend)
+        if args.out_dir is not None:
+            out_dir = Path(args.out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(out_dir / "metrics.json", metrics, indent=2)
+            if not args.no_save_trajectory and result.trajectory:
+                import numpy as np
+
+                np.savez_compressed(
+                    out_dir / "tracked_trajectory.npz",
+                    **result.trajectory,
+                )
         return 0
 
     if args.config is not None:
@@ -416,15 +518,170 @@ def main(argv: list[str] | None = None) -> int:
             retry_errors=args.retry_errors,
         )
 
-    batch = run_trials_local(
-        trials_to_run,
-        run_dir,
-        workers=args.workers,
-        timeout_s=args.timeout,
-        mesh_dir=args.mesh_dir,
-        pattern_file=str(cli_pattern_file) if cli_pattern_file is not None else None,
-        stop_file=args.stop_file,
-    )
+    eff_workers = int(args.workers)
+    if args.rerun_live:
+        if eff_workers > 1:
+            print(
+                f"[rerun] --rerun-live forces serial execution (workers {eff_workers} -> 1)",
+                flush=True,
+            )
+            eff_workers = 1
+        raw_argv = list(sys.argv[1:] if argv is None else argv)
+        if any(a == "--timeout" or a.startswith("--timeout=") for a in raw_argv):
+            print(
+                f"[rerun] WARNING: --timeout ({args.timeout}s) is not enforced during inline --rerun-live execution.",
+                flush=True,
+            )
+        from eval.common.batch_control import GracefulStopController
+        from eval.headless.executors.local import LocalBatchResult
+        from eval.headless.tools.rerun_viewer import RerunViewerSink, resolve_save_path
+
+        run_dir.mkdir(parents=True, exist_ok=True)
+        rerun_sink = RerunViewerSink(
+            mode="live",
+            speed=args.rerun_speed,
+            hz=args.rerun_hz,
+        )
+        live_results: list[dict[str, Any]] = []
+        stopped_early = False
+        stop_reason: str | None = None
+        interrupted = False
+        base_ssot = load_defaults()
+        esdf = JemEsdf(base_ssot.maps_dir)
+        try:
+            with GracefulStopController(stop_file=args.stop_file) as stop_ctrl:
+                try:
+                    for idx, spec in enumerate(trials_to_run, start=1):
+                        reason = stop_ctrl.check()
+                        if reason is not None:
+                            stopped_early = True
+                            stop_reason = reason
+                            print(
+                                f"[graceful-stop] {reason}; stopping before trial #{idx - 1} "
+                                f"({len(live_results)} completed)",
+                                flush=True,
+                            )
+                            break
+                        validate_attitude_compatibility(spec.method, spec.attitude_mode)
+                        preset = get_method_preset(spec.method)
+                        ssot = (
+                            replace(base_ssot, max_vel_mps=float(spec.max_vel_mps))
+                            if spec.max_vel_mps is not None
+                            else base_ssot
+                        )
+                        eff_pf = Path(spec.pattern_file) if spec.pattern_file else cli_pattern_file
+                        scenario = build_scenario(
+                            ssot,
+                            pattern=spec.pattern,
+                            level=spec.level,
+                            start=list(spec.start) if spec.start is not None else None,
+                            goal=list(spec.goal) if spec.goal is not None else None,
+                            attitude_mode=spec.attitude_mode,
+                            look_at_target=list(spec.look_at_target) if spec.look_at_target is not None else None,
+                            look_at_frame=spec.look_at_frame,
+                            max_time_s=spec.max_time_s,
+                            seed=spec.seed,
+                            mesh_dir=Path(args.mesh_dir) if args.mesh_dir else None,
+                            pattern_file=eff_pf,
+                            enable_compute_latency=spec.enable_compute_latency,
+                        )
+                        eff_enable_lat = bool(scenario.level_spec.enable_compute_latency)
+                        eff_ov_ms = None if spec.latency_override_ms is None else float(spec.latency_override_ms)
+                        if not eff_enable_lat:
+                            lat_src, lat_ms = "disabled", None
+                        elif eff_ov_ms is not None:
+                            lat_src, lat_ms = "override", eff_ov_ms
+                        else:
+                            lat_src, lat_ms = "fixed", float(scenario.level_spec.default_compute_latency_ms)
+
+                        out_dir = spec.output_dir(run_dir)
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        save_p = (
+                            resolve_save_path(
+                                args.rerun_save,
+                                single_trial=False,
+                                trial_out_dir=out_dir,
+                                trial_id=spec.trial_id,
+                            )
+                            if args.rerun_save is not None
+                            else None
+                        )
+                        rerun_sink.begin_trial(
+                            trial_label=spec.trial_id,
+                            scenario=scenario,
+                            ssot=ssot,
+                            esdf=esdf,
+                            enabled_cameras=ssot.enabled_cameras,
+                            save_path=save_p,
+                        )
+                        harness = InMemoryGncHarness(
+                            scenario,
+                            ssot,
+                            esdf,
+                            preset=preset,
+                            compute_latency_ms=lat_ms,
+                            step_observer=rerun_sink.on_step,
+                        )
+                        result = harness.run(async_replan=False)
+                        metrics = dict(result.metrics)
+                        metrics.update(
+                            {
+                                "method": spec.method,
+                                "pattern": scenario.pattern,
+                                "level": str(scenario.level),
+                                "seed": int(scenario.seed),
+                                "profile": spec.profile,
+                                "latency_source": lat_src,
+                                "latency_override_ms": eff_ov_ms,
+                                "compute_latency_ms": lat_ms,
+                                "eval_workers": 1,
+                                "host_cpu_count": os.cpu_count(),
+                                "enable_compute_latency": eff_enable_lat,
+                                "max_vel_mps": float(ssot.max_vel_mps),
+                            }
+                        )
+                        if spec.sfc_backend is not None:
+                            metrics["sfc_backend"] = str(spec.sfc_backend)
+                        atomic_write_json(out_dir / "metrics.json", metrics, indent=2)
+                        if spec.save_trajectory and result.trajectory:
+                            import numpy as np
+
+                            np.savez_compressed(out_dir / "tracked_trajectory.npz", **result.trajectory)
+                        status = "OK" if metrics.get("success") else ("ARRIVED" if metrics.get("arrived") else "FAIL")
+                        print(
+                            f"[{idx}/{len(trials_to_run)}] {spec.trial_id}: {status} "
+                            f"(t={metrics.get('flight_time_s', 0.0):.1f}s, "
+                            f"dist={metrics.get('final_dist_m', float('nan')):.3f}m)",
+                            flush=True,
+                        )
+                        live_results.append(metrics)
+                except KeyboardInterrupt:
+                    interrupted = True
+                    stop_ctrl.interrupted = True
+                    stopped_early = True
+                    stop_reason = "KeyboardInterrupt"
+        finally:
+            rerun_sink.close()
+        batch = LocalBatchResult(
+            results=live_results,
+            stopped_early=stopped_early,
+            stop_reason=stop_reason,
+            interrupted=interrupted,
+        )
+    else:
+        batch = run_trials_local(
+            trials_to_run,
+            run_dir,
+            workers=eff_workers,
+            timeout_s=args.timeout,
+            mesh_dir=args.mesh_dir,
+            pattern_file=str(cli_pattern_file) if cli_pattern_file is not None else None,
+            stop_file=args.stop_file,
+            rerun_live=False,
+            rerun_save=args.rerun_save,
+            rerun_speed=args.rerun_speed,
+            rerun_hz=args.rerun_hz if args.rerun_save is not None else None,
+        )
     all_results = existing_results + batch.results
 
     summary_path = run_dir / "summary.json"
@@ -436,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
                 requested_trial_count=len(trials),
                 capabilities=capabilities,
                 profile=eff_profile,
-                eval_workers=args.workers,
+                eval_workers=eff_workers,
                 stopped_early=True,
                 stop_reason=batch.stop_reason,
             )
@@ -450,7 +707,7 @@ def main(argv: list[str] | None = None) -> int:
         requested_trial_count=len(trials),
         capabilities=capabilities,
         profile=eff_profile,
-        eval_workers=args.workers,
+        eval_workers=eff_workers,
         stopped_early=batch.stopped_early,
         stop_reason=batch.stop_reason,
     )

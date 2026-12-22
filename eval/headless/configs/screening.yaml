@@ -1,0 +1,31 @@
+# Screening execution matrix reusing Gazebo verification patterns
+# (single source of truth — zero duplicated obstacle coordinates).
+start: [10.936, -3.030, 5.000]
+goal: [10.936, -8.330, 5.000]
+attitude_mode: "face_travel"
+levels: ["nominal"]
+seeds: [0, 1, 2]
+max_time_s: 120.0
+save_trajectory: true
+require_dae: true
+methods:
+  - replan_space_gcopter_wls
+  - replan_space_gcopter_wls_so3
+  - replan_space_gcopter
+  - replan_gcopter
+  - replan_gusto
+  - replan_scvx
+  - replan_rrt_star
+patterns:
+  - name: gz_narrow_2h
+    pattern_file: eval/gazebo/configs/gazebo_verification_patterns.yaml
+  - name: gz_patrol_1
+    pattern_file: eval/gazebo/configs/gazebo_verification_patterns.yaml
+  - name: gz_cross_1
+    pattern_file: eval/gazebo/configs/gazebo_verification_patterns.yaml
+  - name: dead_end_blocked
+    pattern_file: eval/gazebo/configs/gazebo_verification_patterns.yaml
+  - name: gz_predepart_retry
+    pattern_file: eval/gazebo/configs/gazebo_verification_patterns.yaml
+  - name: gz_headon_corridor_pass
+    pattern_file: eval/gazebo/configs/gazebo_diverse_human_patterns.yaml

@@ -235,7 +235,7 @@ def test_per_pattern_start_goal_and_backward_compatibility(
     assert len(loaded_lists["custom_route"]) == 1
 
     # build_scenario uses pattern start/goal when explicit start/goal are omitted
-    sc_custom = build_scenario(ssot, pattern="custom_route", level=2, pattern_file=pat_yaml)
+    sc_custom = build_scenario(ssot, pattern="custom_route", level="nominal", pattern_file=pat_yaml)
     assert np.allclose(sc_custom.start, [10.6, -3.5, 4.8])
     assert np.allclose(sc_custom.goal, [11.2, -8.2, 5.2])
 
@@ -243,7 +243,7 @@ def test_per_pattern_start_goal_and_backward_compatibility(
     sc_override = build_scenario(
         ssot,
         pattern="custom_route",
-        level=2,
+        level="nominal",
         start=[10.9, -3.1, 5.0],
         goal=[10.9, -8.0, 5.0],
         pattern_file=pat_yaml,
@@ -252,7 +252,7 @@ def test_per_pattern_start_goal_and_backward_compatibility(
     assert np.allclose(sc_override.goal, [10.9, -8.0, 5.0])
 
     # Legacy list pattern falls back to JAXA_PAPER_START / JAXA_PAPER_GOAL
-    sc_legacy = build_scenario(ssot, pattern="legacy_list", level=2, pattern_file=pat_yaml)
+    sc_legacy = build_scenario(ssot, pattern="legacy_list", level="nominal", pattern_file=pat_yaml)
     assert np.allclose(sc_legacy.start, JAXA_PAPER_START)
     assert np.allclose(sc_legacy.goal, JAXA_PAPER_GOAL)
 
@@ -262,7 +262,7 @@ def test_per_pattern_start_goal_and_backward_compatibility(
         "patterns_file": "mixed_patterns.yaml",
         "start": [10.9, -3.2, 5.0],
         "goal": [10.9, -8.1, 5.0],
-        "levels": [4],
+        "levels": ["realistic"],
         "patterns": ["legacy_list", "custom_route"],
         "seeds": [0],
         "methods": ["replan_gcopter"],
@@ -285,7 +285,7 @@ def test_generated_level4_generalization_config_expands_cleanly(monkeypatch: pyt
     with DEFAULT_CONFIG_OUT.open("r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
-    assert cfg["levels"] == [4]
+    assert cfg["levels"] == ["realistic"]
     assert cfg["seeds"] == [0]
     assert cfg["latency_override_ms"] == pytest.approx(50.0)
     assert cfg["max_time_s"] == pytest.approx(140.0)
@@ -395,7 +395,7 @@ def test_explicit_pattern_file_load_error_is_not_swallowed(
     # 1. Missing explicitly specified pattern_file must raise FileNotFoundError
     missing_cfg = {
         "pattern_file": str(tmp_path / "missing_patterns.yaml"),
-        "levels": [4],
+        "levels": ["realistic"],
         "patterns": ["a"],
         "seeds": [0],
         "methods": ["replan_space_gcopter"],
@@ -408,7 +408,7 @@ def test_explicit_pattern_file_load_error_is_not_swallowed(
     bad_yaml.write_text("patterns: [not_a_mapping]\n", encoding="utf-8")
     bad_cfg = {
         "patterns_file": str(bad_yaml),
-        "levels": [4],
+        "levels": ["realistic"],
         "patterns": ["a"],
         "seeds": [0],
         "methods": ["replan_space_gcopter"],
@@ -433,20 +433,32 @@ def test_wall_margin_and_ssot_mesh_defaults_match(shared_esdf_and_grid):
     assert dense.shape[0] > tri_verts.shape[0]
 
 
-def test_replan_space_gcopter_wls_adapter_flags_and_registry(monkeypatch: pytest.MonkeyPatch):
-    _ensure_cpp_stub_for_expand_trials(monkeypatch)
-    from eval.headless.adapters import ADAPTER_REGISTRY, list_methods
-    from eval.headless.adapters.replan import ReplanXAdapter, ReplanXWlsAdapter
+def test_replan_space_gcopter_wls_preset_flags_and_registry():
+    from eval.headless.core.method_presets import get_method_preset, list_methods
 
-    assert "replan_space_gcopter" in list_methods()
-    assert "replan_space_gcopter_wls" in list_methods()
-    assert ADAPTER_REGISTRY["replan_space_gcopter_wls"] is ReplanXWlsAdapter
+    methods = list_methods()
+    assert "replan_space_gcopter" in methods
+    assert "replan_space_gcopter_wls" in methods
+    assert "replan_space_gcopter_wls_so3" in methods
 
     # replan_space_gcopter stays on JAXA Wp/Wm allocator with allocator-aware envelope projection
-    assert ReplanXAdapter.optimal_thrust_allocation is False
-    assert ReplanXAdapter.control_envelope_allocator_aware is True
+    p_base = get_method_preset("replan_space_gcopter")
+    assert p_base.trajectory_tracking_mode == "replan_space_gcopter"
+    assert p_base.optimal_thrust_allocation is False
+    assert p_base.control_envelope_allocator_aware is True
+    assert p_base.control_envelope_projection is True
 
     # replan_space_gcopter_wls enables WLS-QP allocator on the full physical 24-facet envelope
-    assert ReplanXWlsAdapter.optimal_thrust_allocation is True
-    assert ReplanXWlsAdapter.control_envelope_allocator_aware is False
-    assert ReplanXWlsAdapter.control_envelope_projection is True
+    p_wls = get_method_preset("replan_space_gcopter_wls")
+    assert p_wls.trajectory_tracking_mode == "replan_space_gcopter"
+    assert p_wls.optimal_thrust_allocation is True
+    assert p_wls.control_envelope_allocator_aware is False
+    assert p_wls.control_envelope_projection is True
+    assert p_wls.control_envelope_rho == pytest.approx(0.98)
+    assert p_wls.control_envelope_torque_rho == pytest.approx(0.72)
+
+    # replan_space_gcopter_wls_so3 adds SO(3) attitude control on top of WLS
+    p_so3 = get_method_preset("replan_space_gcopter_wls_so3")
+    assert p_so3.trajectory_tracking_mode == "replan_space_gcopter"
+    assert p_so3.optimal_thrust_allocation is True
+    assert p_so3.so3_attitude_enabled is True

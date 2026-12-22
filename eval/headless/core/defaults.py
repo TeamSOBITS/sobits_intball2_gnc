@@ -7,7 +7,7 @@ and ``gnc_py/maps/jem_esdf.{npy,json}`` without duplicating constants.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 import os
@@ -87,6 +87,13 @@ class CameraSpec:
     max_range_m: float
     forward_axis: np.ndarray
     half_fov_deg: float
+    source_id: str = "primary"
+    mount_translation_body_m: np.ndarray = field(
+        default_factory=lambda: np.array([0.14, 0.0, 0.0], dtype=np.float64)
+    )
+    R_body_link: np.ndarray = field(
+        default_factory=lambda: np.eye(3, dtype=np.float64)
+    )
 
     @property
     def ds_width(self) -> int:
@@ -150,7 +157,7 @@ class GncDefaults:
     wrench_H_safe: np.ndarray
     wrench_g_safe: np.ndarray
 
-    main_camera: CameraSpec
+    cameras: dict[str, CameraSpec]
     depth_map: DepthMapSpec
     human_mesh_uris: tuple[str, ...]
     human_mesh_rpy: tuple[float, float, float]
@@ -159,6 +166,11 @@ class GncDefaults:
     raw_gnc_params: dict[str, Any]
     raw_jaxa_control: dict[str, Any]
     raw_virtual_camera: dict[str, Any]
+    enabled_cameras: tuple[str, ...] = ("main",)
+
+    @property
+    def main_camera(self) -> CameraSpec:
+        return self.cameras["main"]
 
     @property
     def inertia_scalar(self) -> float:
@@ -235,26 +247,55 @@ def load_defaults(repo_root: Path | None = None) -> GncDefaults:
         allocator.A, fj_max=fj_max, safety_margin=safety_margin
     )
 
-    # Camera spec (main camera) — strictly sourced from virtual_camera.yaml
-    cam_main = raw_cam["cameras"]["main"]
-    hfov = float(cam_main["horizontal_fov"])
+    # Camera specs (main + stereo) — strictly sourced from virtual_camera.yaml
+    # URDF mount extrinsics relative to body_link:
+    #   main   (cameraF_link): t=[0.14, 0.0, 0.0],   rpy=(0, 0, 0)    -> R=I_3
+    #   stereo (cameraL_link): t=[0.025, 0.14, 0.0], rpy=(0, 0, pi/2) -> R=Rz(pi/2)
+    camera_mounts: dict[str, tuple[str, np.ndarray, np.ndarray, tuple[float, float, float]]] = {
+        "main": (
+            "primary",
+            np.array([0.14, 0.0, 0.0], dtype=np.float64),
+            np.eye(3, dtype=np.float64),
+            (1.0, 0.0, 0.0),
+        ),
+        "stereo": (
+            "stereo",
+            np.array([0.025, 0.14, 0.0], dtype=np.float64),
+            np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+            (0.0, 1.0, 0.0),
+        ),
+    }
     fwd_axes = guid_cfg.get("camera_forward_axis", {})
-    main_fwd = np.asarray(fwd_axes.get("main", [1.0, 0.0, 0.0]), dtype=np.float64)
-    main_fwd = main_fwd / max(float(np.linalg.norm(main_fwd)), 1e-12)
-
-    main_camera = CameraSpec(
-        name="main",
-        link_frame=str(cam_main["link_frame"]),
-        width=int(cam_main["width"]),
-        height=int(cam_main["height"]),
-        horizontal_fov_rad=hfov,
-        downsample=int(raw_cam["downsample"]),
-        rate_hz=float(raw_cam["rate_hz"]),
-        min_range_m=float(raw_cam["min_range"]),
-        max_range_m=float(raw_cam["max_range"]),
-        forward_axis=main_fwd,
-        half_fov_deg=float(np.degrees(0.5 * hfov)),
-    )
+    cameras: dict[str, CameraSpec] = {}
+    raw_cameras = raw_cam.get("cameras", {})
+    for cam_name in ("main", "stereo"):
+        if cam_name not in raw_cameras:
+            continue
+        cam_cfg = raw_cameras[cam_name]
+        hfov = float(cam_cfg["horizontal_fov"])
+        source_id, mount_t, r_body_link, default_fwd = camera_mounts[cam_name]
+        fwd = np.asarray(fwd_axes.get(cam_name, default_fwd), dtype=np.float64)
+        fwd = fwd / max(float(np.linalg.norm(fwd)), 1e-12)
+        cameras[cam_name] = CameraSpec(
+            name=cam_name,
+            link_frame=str(cam_cfg["link_frame"]),
+            width=int(cam_cfg["width"]),
+            height=int(cam_cfg["height"]),
+            horizontal_fov_rad=hfov,
+            downsample=int(raw_cam["downsample"]),
+            rate_hz=float(raw_cam["rate_hz"]),
+            min_range_m=float(raw_cam["min_range"]),
+            max_range_m=float(raw_cam["max_range"]),
+            forward_axis=fwd,
+            half_fov_deg=float(np.degrees(0.5 * hfov)),
+            source_id=source_id,
+            mount_translation_body_m=mount_t.copy(),
+            R_body_link=r_body_link.copy(),
+        )
+    if "main" not in cameras:
+        raise KeyError(f"Missing 'virtual_camera.cameras.main' in {cam_path}")
+    raw_enabled = raw_cam.get("enabled_cameras", ("main",))
+    enabled_cameras = tuple(str(c) for c in raw_enabled) if raw_enabled else ("main",)
 
     depth_map = DepthMapSpec(
         p_hit=float(depth_cfg.get("p_hit", 0.65)),
@@ -327,7 +368,7 @@ def load_defaults(repo_root: Path | None = None) -> GncDefaults:
         wrench_g=wrench_g,
         wrench_H_safe=wrench_H_safe,
         wrench_g_safe=wrench_g_safe,
-        main_camera=main_camera,
+        cameras=cameras,
         depth_map=depth_map,
         human_mesh_uris=tuple(uris),
         human_mesh_rpy=mesh_rpy,
@@ -335,6 +376,7 @@ def load_defaults(repo_root: Path | None = None) -> GncDefaults:
         raw_gnc_params=raw_gnc,
         raw_jaxa_control=raw_jaxa,
         raw_virtual_camera=raw_cam,
+        enabled_cameras=enabled_cameras,
     )
 
 
@@ -432,6 +474,24 @@ class JaxaControlChain:
             self.delay_predictor.reset()
         self._prev_applied_accel_world = np.zeros(3, dtype=np.float64)
 
+    def reset_for_checkpoint(self) -> None:
+        """Reset only position controller state on checkpoint receipt.
+
+        Mirrors ``JaxaTrackingController.set_checkpoints()``
+        (``tracking_controller.py:468-474``), which calls ``self._pos.reset()``
+        without clearing ``_delay_predictor`` or ``_prev_applied_accel_world``.
+        """
+        self.pos_ctl.reset()
+
+    def reset_position_and_delay_state(self) -> None:
+        """Reset position controller and cached applied accel on mode switch.
+
+        Mirrors ``tracking_controller.py:661-663`` (``_pos.reset()`` +
+        ``_reset_delay(reset_delay=False)``).
+        """
+        self.pos_ctl.reset()
+        self._prev_applied_accel_world = np.zeros(3, dtype=np.float64)
+
     def step(
         self,
         t: float,
@@ -445,9 +505,17 @@ class JaxaControlChain:
         *,
         acc_des_world: np.ndarray | None = None,
         direct_force_world: np.ndarray | None = None,
+        omega_des: np.ndarray | None = None,
+        alpha_des: np.ndarray | None = None,
         force_scale: float = 1.0,
     ) -> dict[str, np.ndarray]:
         """Compute commanded & achieved body wrench and fan duties."""
+        _ = alpha_des  # Reserved for future feedforward torque wiring.
+        w_des_list = (
+            [0.0, 0.0, 0.0]
+            if omega_des is None
+            else np.asarray(omega_des, dtype=np.float64).reshape(3).tolist()
+        )
         if direct_force_world is not None:
             f_world_cmd = np.asarray(direct_force_world, dtype=np.float64)
             f_body_cmd = quat_rotate(_q_conj(quat), f_world_cmd)
@@ -456,7 +524,7 @@ class JaxaControlChain:
                     np.asarray(quat, dtype=np.float64).tolist(),
                     np.asarray(omega, dtype=np.float64).tolist(),
                     np.asarray(q_des, dtype=np.float64).tolist(),
-                    [0.0, 0.0, 0.0],
+                    w_des_list,
                 ),
                 dtype=np.float64,
             )
@@ -495,7 +563,7 @@ class JaxaControlChain:
                     np.asarray(quat, dtype=np.float64).tolist(),
                     np.asarray(omega, dtype=np.float64).tolist(),
                     np.asarray(q_des, dtype=np.float64).tolist(),
-                    [0.0, 0.0, 0.0],
+                    w_des_list,
                 ),
                 dtype=np.float64,
             )

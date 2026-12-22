@@ -71,6 +71,19 @@ def discover_human_mesh_dir(override_dir: str | Path | None = None) -> Path | No
                 / "human_obstacles"
             )
 
+    # Search sibling source trees relative to repo/workspace parents so `.dae`
+    # meshes are found reliably even when AMENT_PREFIX_PATH is unset.
+    mesh_rel = Path("intball2_programs") / "media" / "meshes" / "human_obstacles"
+    repo_root = Path(__file__).resolve().parents[3]
+    seen_parents: set[Path] = set()
+    for parent in repo_root.parents[:4]:
+        if parent in seen_parents:
+            continue
+        seen_parents.add(parent)
+        candidates.append(parent / mesh_rel)
+        candidates.append(parent / "intball2_common" / mesh_rel)
+        candidates.append(parent / "src" / mesh_rel)
+
     for cand in candidates:
         if cand.is_dir() and any(cand.glob("*.dae")):
             return cand
@@ -550,8 +563,14 @@ def build_human_obstacle(
     capsule_half_length: float = 0.58,
     motion: object | None = None,
     tf_frame: str | None = None,
+    require_dae: bool = False,
 ) -> HumanObstacle:
-    """Create a HumanObstacle from a discovered `.dae` mesh or procedural capsule fallback."""
+    """Create a HumanObstacle from a discovered `.dae` mesh or procedural capsule fallback.
+
+    When ``require_dae=True``, missing mesh directories/files raise
+    ``FileNotFoundError`` and Collada parse failures raise ``RuntimeError``
+    instead of falling back to a procedural capsule.
+    """
     pos = np.asarray(position, dtype=np.float64).reshape(3)
     drift = (
         np.asarray(drift_mps, dtype=np.float64).reshape(3)
@@ -559,6 +578,11 @@ def build_human_obstacle(
         else DEFAULT_DRIFT_MPS.copy()
     )
     rot = PLACEMENT_ROT if placement_rot is None else np.asarray(placement_rot, dtype=np.float64)
+
+    if require_dae and mesh_dir is not None and not Path(mesh_dir).is_dir():
+        raise FileNotFoundError(
+            f"Human mesh directory does not exist for obstacle {name!r}: {mesh_dir}"
+        )
 
     resolved = resolve_mesh_uri(mesh_uri, mesh_dir=mesh_dir)
     if resolved is not None:
@@ -577,11 +601,20 @@ def build_human_obstacle(
                 tf_frame=tf_frame,
             )
         except (ET.ParseError, ValueError, IndexError, OSError) as exc:
+            if require_dae:
+                raise RuntimeError(
+                    f"Failed to parse Collada mesh {resolved} for obstacle {name!r}: {exc}"
+                ) from exc
             warnings.warn(
                 f"Failed to parse Collada mesh {resolved} ({exc}); falling back to procedural capsule.",
                 RuntimeWarning,
                 stacklevel=2,
             )
+    elif require_dae:
+        raise FileNotFoundError(
+            f"Could not resolve Collada .dae mesh for human obstacle {name!r} "
+            f"(mesh_uri={mesh_uri!r}, mesh_dir={mesh_dir!r})"
+        )
 
     verts, faces = make_capsule_mesh(
         radius=capsule_radius, half_length=capsule_half_length

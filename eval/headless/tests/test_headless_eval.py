@@ -10,7 +10,12 @@ import numpy as np
 import pytest
 import yaml
 
-from eval.headless.adapters import create_adapter, list_methods
+from eval.headless.core.method_presets import (
+    LOOK_AT_COMPATIBLE_METHODS,
+    get_method_preset,
+    list_methods,
+    validate_attitude_compatibility,
+)
 from eval.headless.core.esdf import JemEsdf
 from eval.headless.core.human_mesh import (
     build_human_obstacle,
@@ -71,26 +76,18 @@ def test_ssot_loading_and_esdf(shared_ssot_esdf):
     assert esdf.query(JAXA_PAPER_GOAL) > 0.1
 
 
-def test_registered_adapters_complete():
+def test_registered_method_presets_complete():
     methods = set(list_methods())
     expected = {
-        "direct_dial_mpc",
-        "direct_dial_mpc_x_wls",
-        "direct_ipc",
-        "direct_ipc_x_wls",
         "replan_gcopter",
         "replan_space_gcopter",
         "replan_space_gcopter_wls",
         "replan_space_gcopter_wls_so3",
         "replan_gusto",
-        "replan_gusto_x_wls",
         "replan_scvx",
-        "replan_scvx_x_wls",
         "replan_rrt_star",
-        "static_minco",
-        "static_min_snap",
     }
-    assert set(methods) == expected
+    assert methods == expected
 
 
 def test_human_mesh_capsule_fallback_and_dae_discovery(tmp_path: Path, monkeypatch):
@@ -134,7 +131,7 @@ def test_human_mesh_capsule_fallback_and_dae_discovery(tmp_path: Path, monkeypat
 
     # Scenario standardized endpoints
     ssot = load_defaults()
-    sc = build_scenario(ssot, pattern="a", level=3, mesh_dir=mesh_dir)
+    sc = build_scenario(ssot, pattern="a", level="nominal", mesh_dir=mesh_dir)
     assert np.allclose(sc.start, [10.936, -3.030, 5.000])
     assert np.allclose(sc.goal, [10.936, -8.330, 5.000])
     assert len(sc.obstacles) == 1
@@ -260,7 +257,7 @@ def test_look_at_metrics_computation():
 
 def test_gen_table_formatting_with_and_without_look_at(tmp_path: Path):
     base_rec = {
-        "method": "direct_dial_mpc",
+        "method": "replan_space_gcopter_wls",
         "success": True,
         "flight_time_s": 42.5,
         "path_length_m": 5.42,
@@ -273,7 +270,7 @@ def test_gen_table_formatting_with_and_without_look_at(tmp_path: Path):
     md_no_la = format_markdown_table([base_rec])
     assert "Method" in md_no_la
     assert "Theta RMS (deg)" not in md_no_la
-    assert "direct_dial_mpc" in md_no_la
+    assert "replan_space_gcopter_wls" in md_no_la
 
     la_rec = dict(base_rec)
     la_rec["look_at"] = {
@@ -285,7 +282,7 @@ def test_gen_table_formatting_with_and_without_look_at(tmp_path: Path):
         "omega_limit_violation_frac": 0.0,
         "torque_saturation_frac": 0.02,
     }
-    trial_dir = tmp_path / "direct_dial_mpc__pat_a__L3__s0"
+    trial_dir = tmp_path / "replan_space_gcopter_wls__pat_a__nominal__s0"
     trial_dir.mkdir()
     (trial_dir / "metrics.json").write_text(json.dumps(la_rec), encoding="utf-8")
 
@@ -316,33 +313,28 @@ def test_ssot_virtual_camera_yaml_parity():
     assert ssot.human_mesh_scale == pytest.approx(1.0)
 
 
-def test_direct_force_adapters_envelope_scaling(shared_ssot_esdf):
-    import sobits_intball2_gnc_cpp as cpp
-    from eval.headless.core.occupancy import MeshPerceptionState
-
-    ssot, esdf = shared_ssot_esdf
-    sc = build_scenario(ssot, pattern="none", level=1)
-    perception = MeshPerceptionState(
-        ssot=ssot,
-        esdf=esdf,
-        obstacles=sc.obstacles,
-        perception_mode=sc.level_spec.perception_mode,
-        depth_noise_std_m=0.0,
-        seed=sc.seed,
-    )
-    snap = perception.update(0.0, sc.start, np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64))
-    for method in ("direct_dial_mpc", "direct_ipc"):
-        if method == "direct_ipc" and not getattr(cpp, "HAS_IPC_MPC", False):
-            continue
-        adapter = create_adapter(method, ssot, esdf, sc)
-        adapter.global_route = np.vstack([sc.start, sc.goal])
-        planner = adapter._make_planner(snap)
-        if method == "direct_ipc":
-            assert planner._guide is not None
-        expected_h = ssot.wrench_g * float(planner._cfg.envelope_safety)
-        assert np.allclose(planner._h_body, expected_h, rtol=1e-6), (
-            f"{method}: planner._h_body does not match unscaled wrench_g * envelope_safety"
-        )
+def test_method_preset_control_envelope_scaling(shared_ssot_esdf):
+    ssot, _ = shared_ssot_esdf
+    sc = build_scenario(ssot, pattern="a", level="nominal")
+    p_base = get_method_preset("replan_space_gcopter")
+    p_wls = get_method_preset("replan_space_gcopter_wls")
+    p_so3 = get_method_preset("replan_space_gcopter_wls_so3")
+    for preset, expect_wls, expect_alloc_aware, expect_so3 in (
+        (p_base, False, True, False),
+        (p_wls, True, False, False),
+        (p_so3, True, False, True),
+    ):
+        kw = preset.control_chain_kwargs()
+        assert kw["optimal_thrust_allocation"] is expect_wls
+        assert kw["trajectory_envelope_projection"] is True
+        assert kw["trajectory_envelope_rho"] == pytest.approx(0.98)
+        assert kw["trajectory_envelope_torque_rho"] == pytest.approx(0.72)
+        assert kw["trajectory_envelope_allocator_aware"] is expect_alloc_aware
+        assert kw["so3_attitude_enabled"] is expect_so3
+        req = preset.build_execution_request(sc, ssot)
+        assert req.planner.trajectory_tracking_mode == "replan_space_gcopter"
+    assert ssot.wrench_H.shape[1] == 6
+    assert ssot.wrench_g.shape[0] == ssot.wrench_H.shape[0]
 
 
 def test_malformed_dae_falls_back_to_capsule(tmp_path: Path):
@@ -431,7 +423,7 @@ def test_custom_pattern_file_with_mesh_and_box_obstacles(tmp_path: Path, shared_
     sc = build_scenario(
         ssot,
         pattern="MIXED_BOX",
-        level=2,
+        level="nominal",
         pattern_file=custom_yaml,
     )
     assert sc.pattern == "mixed_box"
@@ -467,7 +459,6 @@ def test_custom_pattern_file_with_mesh_and_box_obstacles(tmp_path: Path, shared_
 
 def test_distance_trigger_fires_in_perception_and_resets_across_trials(tmp_path: Path, shared_ssot_esdf):
     from eval.headless.core.occupancy import MeshPerceptionState
-    from eval.headless.core.runner import run_trial
 
     dyn_yaml = tmp_path / "dist_trigger.yaml"
     dyn_yaml.write_text(
@@ -498,7 +489,7 @@ def test_distance_trigger_fires_in_perception_and_resets_across_trials(tmp_path:
     sc = build_scenario(
         ssot,
         pattern="dist_pat",
-        level=3,
+        level="nominal",
         max_time_s=2.0,
         pattern_file=dyn_yaml,
     )
@@ -530,25 +521,30 @@ def test_distance_trigger_fires_in_perception_and_resets_across_trials(tmp_path:
     obs.reset_motion()
     assert np.allclose(obs.center_at(5.0, robot_pos=far_pos), [10.936, -5.0, 5.0])
 
-    # End-to-end run_trial with distance trigger starting within range
+    # Starting within trigger range latches immediately on first update
     sc_near = build_scenario(
         ssot,
         pattern="dist_pat",
-        level=3,
+        level="nominal",
         start=[10.936, -4.2, 5.0],
         goal=[10.936, -3.5, 5.0],
         max_time_s=1.0,
         pattern_file=dyn_yaml,
     )
-    m = run_trial("static_min_snap", sc_near, ssot, esdf, save_trajectory=False)
-    assert "min_human_clearance_m" in m and m["min_human_clearance_m"] is not None
-    # Obstacle moved during trial
-    assert sc_near.obstacles[0].center_at(1.0)[0] > 10.936 + 0.1
+    obs_near = sc_near.obstacles[0]
+    p_near = MeshPerceptionState(
+        ssot=ssot,
+        esdf=esdf,
+        obstacles=sc_near.obstacles,
+        perception_mode="camera",
+        depth_noise_std_m=0.0,
+        seed=0,
+    )
+    p_near.update(0.0, sc_near.start, q0)
+    assert obs_near.center_at(1.0)[0] > 10.936 + 0.1
 
 
 def test_dynamic_linear_sine_waypoints_obstacles_in_headless_eval(tmp_path: Path, shared_ssot_esdf):
-    from eval.headless.core.runner import run_trial
-
     dyn_yaml = tmp_path / "profiles.yaml"
     dyn_yaml.write_text(
         yaml.safe_dump(
@@ -601,28 +597,27 @@ def test_dynamic_linear_sine_waypoints_obstacles_in_headless_eval(tmp_path: Path
         encoding="utf-8",
     )
 
-    ssot, esdf = shared_ssot_esdf
+    ssot, _ = shared_ssot_esdf
     sc = build_scenario(
         ssot,
         pattern="multi_dyn",
-        level=3,
+        level="nominal",
         start=[10.936, -3.5, 5.0],
         goal=[10.936, -4.5, 5.0],
         max_time_s=1.0,
         pattern_file=dyn_yaml,
     )
-    m = run_trial("static_min_snap", sc, ssot, esdf, save_trajectory=False)
-    assert np.isfinite(m["min_wall_clearance_m"])
-    assert m["min_human_clearance_m"] is not None and np.isfinite(m["min_human_clearance_m"])
-    # Verify all three obstacles moved from their initial positions by t=1.0
-    assert sc.obstacles[0].center_at(1.0)[0] == pytest.approx(10.75, abs=1e-4)
-    assert abs(sc.obstacles[1].center_at(1.0)[1] - (-6.2)) > 1e-3
-    assert sc.obstacles[2].center_at(1.0)[0] > 10.75
+    # Step MotionController through departure (t=0.0) and trigger time (t=0.2)
+    for t_step in (0.0, 0.2, 0.5):
+        for obs in sc.obstacles:
+            obs.center_at(t_step, robot_pos=sc.start)
+    # Verify all three obstacles move from their initial positions by t=1.0
+    assert sc.obstacles[0].center_at(1.0, robot_pos=sc.start)[0] == pytest.approx(10.75, abs=1e-4)
+    assert abs(sc.obstacles[1].center_at(1.0, robot_pos=sc.start)[1] - (-6.2)) > 1e-3
+    assert sc.obstacles[2].center_at(1.0, robot_pos=sc.start)[0] > 10.75
 
 
-def test_moving_look_at_frame_tracks_dynamic_obstacle_in_runner(tmp_path: Path, shared_ssot_esdf):
-    from eval.headless.core.runner import run_trial
-
+def test_moving_look_at_frame_tracks_dynamic_obstacle_in_scenario(tmp_path: Path, shared_ssot_esdf):
     dyn_yaml = tmp_path / "lookat_dyn.yaml"
     dyn_yaml.write_text(
         yaml.safe_dump(
@@ -650,11 +645,11 @@ def test_moving_look_at_frame_tracks_dynamic_obstacle_in_runner(tmp_path: Path, 
         encoding="utf-8",
     )
 
-    ssot, esdf = shared_ssot_esdf
+    ssot, _ = shared_ssot_esdf
     sc = build_scenario(
         ssot,
         pattern="track_target",
-        level=2,
+        level="nominal",
         start=[10.936, -3.5, 5.0],
         goal=[10.936, -4.5, 5.0],
         attitude_mode="look_at",
@@ -662,82 +657,36 @@ def test_moving_look_at_frame_tracks_dynamic_obstacle_in_runner(tmp_path: Path, 
         max_time_s=1.5,
         pattern_file=dyn_yaml,
     )
-    out_dir = tmp_path / "trial_out"
-    m = run_trial("replan_rrt_star", sc, ssot, esdf, out_dir=out_dir, save_trajectory=True)
-    assert "look_at" in m
-    la = m["look_at"]
-    assert np.isfinite(la["theta_err_rms_deg"])
-    assert 0.0 <= la["fov_ratio"] <= 100.0
-
-    npz = np.load(out_dir / "tracked_trajectory.npz")
-    assert "look_at_target_traj" in npz
-    traj = npz["look_at_target_traj"]
-    assert traj.ndim == 2 and traj.shape[1] == 3
-    # Target moved in +X over the 1.5 s trial
-    assert traj[-1, 0] > traj[0, 0] + 0.2
+    assert sc.look_at_frame == "moving_target_01"
+    obs = sc.obstacles[0]
+    p0 = obs.center_at(0.0)
+    p1 = obs.center_at(1.5)
+    assert p1[0] == pytest.approx(p0[0] + 0.3, abs=1e-6)
 
 
-def test_sfc_backend_override_wiring(shared_ssot_esdf, monkeypatch):
-    from eval.headless.core.occupancy import MeshPerceptionState
+def test_sfc_backend_override_wiring():
     from eval.headless.executors.common import TrialSpec, expand_trials
     from eval.headless.run_benchmark import _parse_args
 
     # TrialSpec & expand_trials
-    spec_default = TrialSpec(method="replan_gcopter", pattern="b", level=3, seed=0)
-    assert spec_default.trial_id == "replan_gcopter__pat_b__L3__s0"
-    spec_box = TrialSpec(method="replan_gcopter", pattern="b", level=3, seed=0, sfc_backend="box")
-    assert spec_box.trial_id == "replan_gcopter__pat_b__L3__s0__sfc_box"
+    spec_default = TrialSpec(method="replan_gcopter", pattern="b", level="nominal", seed=0)
+    assert spec_default.trial_id == "replan_gcopter__pat_b__nominal__s0"
+    spec_box = TrialSpec(method="replan_gcopter", pattern="b", level="nominal", seed=0, sfc_backend="box")
+    assert spec_box.trial_id == "replan_gcopter__pat_b__nominal__s0__sfc_box"
 
     expanded = expand_trials(
-        {"methods": ["replan_gcopter"], "levels": [3], "patterns": ["b"], "seeds": [0], "sfc_backend": "emvp"}
+        {"methods": ["replan_gcopter"], "levels": ["nominal"], "patterns": ["b"], "seeds": [0], "sfc_backend": "emvp"}
     )
     assert len(expanded) == 1
     assert expanded[0].sfc_backend == "emvp"
-    assert expanded[0].trial_id == "replan_gcopter__pat_b__L3__s0__sfc_emvp"
+    assert expanded[0].trial_id == "replan_gcopter__pat_b__nominal__s0__sfc_emvp"
 
     # CLI argument parsing
-    parsed = _parse_args(["--single-trial", "--method", "direct_ipc", "--sfc-backend", "firi"])
+    parsed = _parse_args(
+        ["--single-trial", "--method", "replan_space_gcopter_wls", "--sfc-backend", "firi"]
+    )
     assert parsed.sfc_backend == "firi"
 
-    # Adapter & upstream planner config propagation
-    ssot, esdf = shared_ssot_esdf
-    sc = build_scenario(ssot, pattern="b", level=3, max_time_s=5.0, seed=0)
-    perception = MeshPerceptionState(
-        ssot=ssot,
-        esdf=esdf,
-        obstacles=sc.obstacles,
-        perception_mode=sc.level_spec.perception_mode,
-        depth_noise_std_m=0.0,
-        seed=0,
-    )
-    snap0 = perception.update(0.0, sc.start, np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64))
-
-    import sobits_intball2_gnc_cpp as _cpp
-
-    captured: dict[str, str] = {}
-
-    class _DummyPlanner:
-        def __init__(self, *args, **kwargs):
-            self._cfg = kwargs["config"]
-            captured[type(self._cfg).__name__] = self._cfg.sfc_backend
-
-    import eval.headless.adapters.direct_force as df_mod
-    import eval.headless.adapters.replan as rp_mod
-
-    for method, backend, cap_flag, mod, attr in [
-        ("replan_gcopter", "box", None, rp_mod, "GcopterLocalPlanner"),
-        ("direct_ipc", "firi", "HAS_IPC_MPC", df_mod, "IpcMpcLocalPlanner"),
-    ]:
-        adapter = create_adapter(method, ssot, esdf, sc, profile="runtime_faithful", sfc_backend=backend)
-        assert adapter.sfc_backend == backend
-        if cap_flag is not None and not getattr(_cpp, cap_flag, False):
-            monkeypatch.setattr(mod, attr, _DummyPlanner)
-        adapter.initialize(snap0)
-        cfg = getattr(adapter._planner, "_cfg", None) or getattr(adapter._planner, "config", None)
-        assert cfg is not None and cfg.sfc_backend == backend
-
-    with pytest.raises(ValueError, match="Unknown sfc_backend"):
-        create_adapter("replan_gcopter", ssot, esdf, sc, sfc_backend="invalid_backend")
 
 
 def test_face_travel_attitude_and_heading_metrics(shared_ssot_esdf):
@@ -862,53 +811,43 @@ def test_face_travel_attitude_and_heading_metrics(shared_ssot_esdf):
 
 
 def test_look_at_entry_guard_rejects_unsupported_methods(shared_ssot_esdf):
-    from eval.headless.adapters import (
-        LOOK_AT_COMPATIBLE_METHODS,
-        validate_attitude_compatibility,
-    )
-    from eval.headless.core.runner import run_trial
-
     assert LOOK_AT_COMPATIBLE_METHODS == frozenset({"replan_rrt_star"})
-    ssot, esdf = shared_ssot_esdf
+    ssot, _ = shared_ssot_esdf
     sc_la = build_scenario(
         ssot,
         pattern="none",
-        level=2,
+        level="nominal",
         attitude_mode="look_at",
         look_at_target=[10.936, -8.330, 5.0],
         max_time_s=0.5,
     )
 
-    # Compatible method passes validation and adapter creation
+    # Compatible method passes validation and preset request building
     validate_attitude_compatibility("replan_rrt_star", "look_at")
-    adapter = create_adapter("replan_rrt_star", ssot, esdf, sc_la)
-    assert "look_at" in adapter.supported_attitude_modes
+    preset_rrt = get_method_preset("replan_rrt_star")
+    assert "look_at" in preset_rrt.supported_attitude_modes
+    req_rrt = preset_rrt.build_execution_request(sc_la, ssot)
+    assert req_rrt.motion.attitude_mode == "look_at"
 
-    # All non-compatible methods are rejected at validation, create_adapter, and run_trial
+    # All non-compatible methods are rejected at validation and request building
     for method in list_methods():
         if method in LOOK_AT_COMPATIBLE_METHODS:
             continue
         with pytest.raises(ValueError, match="does not support attitude_mode='look_at'"):
             validate_attitude_compatibility(method, "look_at")
         with pytest.raises(ValueError, match="does not support attitude_mode='look_at'"):
-            create_adapter(method, ssot, esdf, sc_la)
-        with pytest.raises(ValueError, match="does not support attitude_mode='look_at'"):
-            run_trial(method, sc_la, ssot, esdf, save_trajectory=False)
+            get_method_preset(method).build_execution_request(sc_la, ssot)
 
     # Unknown attitude mode is also rejected
     with pytest.raises(ValueError, match="Unknown attitude_mode"):
         validate_attitude_compatibility("replan_rrt_star", "invalid_mode")
 
     # Batch / CLI entry guard rejects unsupported method + look_at before spawning subprocesses
-    from eval.headless.adapters.replan import ReplanGcopterAdapter, ReplanRrtStarAdapter
     from eval.headless.executors.common import TrialSpec, expand_trials
     from eval.headless.run_benchmark import main as run_benchmark_main
 
-    assert ReplanRrtStarAdapter.__doc__ is not None and "RRT*" in ReplanRrtStarAdapter.__doc__
     with pytest.raises(ValueError, match="does not support attitude_mode='look_at'"):
-        ReplanGcopterAdapter(ssot, esdf, sc_la)
-    with pytest.raises(ValueError, match="does not support attitude_mode='look_at'"):
-        TrialSpec(method="replan_gcopter", pattern="a", level=3, seed=0, attitude_mode="look_at")
+        TrialSpec(method="replan_gcopter", pattern="a", level="nominal", seed=0, attitude_mode="look_at")
     with pytest.raises(ValueError, match="does not support attitude_mode='look_at'"):
         expand_trials({"methods": ["replan_gcopter"], "attitude_mode": "look_at"})
     with pytest.raises(ValueError, match="does not support attitude_mode='look_at'"):
@@ -916,17 +855,16 @@ def test_look_at_entry_guard_rejects_unsupported_methods(shared_ssot_esdf):
 
     # Built-in multi-method configs default to face_travel
     configs_dir = Path(__file__).resolve().parents[1] / "configs"
-    for cfg_name in ("smoke.yaml", "level3_holdout.yaml"):
+    for cfg_name in ("smoke.yaml", "nominal_holdout.yaml"):
         cfg = yaml.safe_load((configs_dir / cfg_name).read_text(encoding="utf-8"))
         assert cfg["attitude_mode"] == "face_travel"
 
 
-def test_pillar4a_headless_init_unknown_and_backup_require_known_free(shared_ssot_esdf, monkeypatch):
-    from eval.headless.core import runner as runner_mod
+def test_pillar4a_headless_init_unknown_and_backup_require_known_free(shared_ssot_esdf):
     from eval.headless.core.occupancy import MeshPerceptionState
 
     ssot, esdf = shared_ssot_esdf
-    sc = build_scenario(ssot, pattern="none", level=3, max_time_s=0.5, seed=0)
+    sc = build_scenario(ssot, pattern="none", level="nominal", max_time_s=0.5, seed=0)
 
     # MeshPerceptionState defaults to init_unknown=False for backward compatibility,
     # and enables UNKNOWN initialization when init_unknown=True.
@@ -953,47 +891,8 @@ def test_pillar4a_headless_init_unknown_and_backup_require_known_free(shared_sso
     assert p_unk.init_unknown is True
     assert p_unk.grid.depth_state(sc.start.tolist()) == 1
 
-    snap0 = p_unk.update(0.0, sc.start, np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64))
-
-    # replan_space_gcopter & *_x_wls adapters default to depth_init_unknown=True and backup_require_known_free=False,
-    # and both can be overridden via kwargs.
-    for method in ("replan_space_gcopter", "replan_gusto_x_wls", "replan_scvx_x_wls"):
-        adapter = create_adapter(method, ssot, esdf, sc)
-        assert adapter.depth_init_unknown is True
-        assert adapter.safety_backup_require_known_free is False
-        adapter.initialize(snap0)
-        assert adapter._gatekeeper is not None
-        assert adapter._gatekeeper.config.backup_require_known_free is False
-
-        adapter_override = create_adapter(
-            method,
-            ssot,
-            esdf,
-            sc,
-            depth_init_unknown=False,
-            safety_backup_require_known_free=True,
-        )
-        assert adapter_override.depth_init_unknown is False
-        assert adapter_override.safety_backup_require_known_free is True
-        adapter_override.initialize(snap0)
-        assert adapter_override._gatekeeper is not None
-        assert adapter_override._gatekeeper.config.backup_require_known_free is True
-
-    for method in ("direct_dial_mpc_x_wls", "direct_ipc_x_wls"):
-        adapter = create_adapter(method, ssot, esdf, sc)
-        assert adapter.depth_init_unknown is True
-
-    # Verify runner.run_trial wires init_unknown=True for replan_space_gcopter and False for v1 baseline.
-    captured_init_unknown: list[bool] = []
-    orig_mps = runner_mod.MeshPerceptionState
-
-    class _SpyPerception(orig_mps):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            captured_init_unknown.append(self.init_unknown)
-
-    monkeypatch.setattr(runner_mod, "MeshPerceptionState", _SpyPerception)
-    sc_short = build_scenario(ssot, pattern="none", level=3, max_time_s=0.05, seed=0)
-    runner_mod.run_trial("replan_space_gcopter", sc_short, ssot, esdf, save_trajectory=False)
-    runner_mod.run_trial("replan_gcopter", sc_short, ssot, esdf, save_trajectory=False)
-    assert captured_init_unknown == [True, False]
+    # Verify method_presets expose valid GCOPTER space presets
+    for method in ("replan_space_gcopter", "replan_space_gcopter_wls", "replan_space_gcopter_wls_so3"):
+        preset = get_method_preset(method)
+        assert preset.trajectory_tracking_mode == "replan_space_gcopter"
+        assert preset.control_envelope_projection is True

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 
@@ -36,10 +36,8 @@ class OccupancySnapshot:
 class MeshPerceptionState:
     """Simulates main-camera depth rendering and log-odds occupancy fusion.
 
-    Supports three perception modes corresponding to evaluation levels:
-    - ``"none"`` (Level 1): static JEM walls only.
-    - ``"oracle"`` (Level 2): exact human obstacle vertices injected into the grid.
-    - ``"camera"`` (Level 3/4): 10 Hz virtual depth camera + C++ log-odds OccupancyGrid.
+    Uses ``"camera"`` perception mode (nominal/realistic): 10 Hz virtual depth camera
+    integrated into the C++ log-odds OccupancyGrid.
     """
 
     def __init__(
@@ -58,6 +56,8 @@ class MeshPerceptionState:
         depth_ttl_s: float = 0.0,
         depth_max_range_m: float | None = None,
         init_unknown: bool = False,
+        enabled_cameras: Sequence[str] | None = None,
+        render_threads: int = 1,
     ) -> None:
         self.ssot = ssot
         self.esdf = esdf
@@ -65,8 +65,14 @@ class MeshPerceptionState:
         self.perception_mode = str(perception_mode)
         self.depth_noise_std_m = float(depth_noise_std_m)
         self._rng = np.random.default_rng(int(seed))
+        self.enabled_cameras: tuple[str, ...] = (
+            tuple(enabled_cameras)
+            if enabled_cameras is not None
+            else tuple(ssot.enabled_cameras)
+        )
+        self.render_threads = max(1, int(render_threads))
 
-        cam = ssot.main_camera
+        cam = ssot.cameras[self.enabled_cameras[0]] if self.enabled_cameras else ssot.main_camera
         dm = ssot.depth_map
         self.rate_hz = cam.rate_hz
         self.period_s = 1.0 / max(self.rate_hz, 1e-6)
@@ -163,76 +169,94 @@ class MeshPerceptionState:
         self._last_update_t = -1e9
         self._cached_depth_points = np.zeros((0, 3), dtype=np.float64)
 
-    def _sample_oracle_points(
-        self, t: float, robot_pos: np.ndarray | None = None
-    ) -> np.ndarray:
-        if not self.obstacles:
-            return np.zeros((0, 3), dtype=np.float64)
-        chunks: list[np.ndarray] = []
-        for obs in self.obstacles:
-            v = obs.vertices_at(t, robot_pos=robot_pos)
-            if v.shape[0] > 800:
-                stride = max(1, v.shape[0] // 800)
-                v = v[::stride]
-            chunks.append(v)
-        return np.vstack(chunks) if chunks else np.zeros((0, 3), dtype=np.float64)
-
     def _integrate_camera(self, pos: np.ndarray, quat: np.ndarray, t: float) -> np.ndarray:
         r_wb = _quat_to_rot(quat)
-        # Camera optical frame in world: Z_opt = +X_body, X_opt = -Y_body, Y_opt = -Z_body
-        r_wc = np.column_stack([-r_wb[:, 1], -r_wb[:, 2], r_wb[:, 0]]).astype(np.float64)
+        pos_arr = np.asarray(pos, dtype=np.float64)
         eye3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
         instances = [
-            (sid, eye3, obs.center_at(t, robot_pos=pos).tolist())
+            (sid, eye3, obs.center_at(t, robot_pos=pos_arr).tolist())
             for sid, obs in zip(self._shape_ids, self.obstacles)
         ]
-        depth = np.asarray(
-            self._renderer.render(
-                np.asarray(pos, dtype=np.float64).tolist(),
-                r_wc.reshape(-1).tolist(),
-                self.fx,
-                self.fy,
-                self.cx,
-                self.cy,
-                self.width,
-                self.height,
-                instances,
-                [],
-                self.max_range_m,
-                1,
-            ),
-            dtype=np.float32,
-        )
-        if self.depth_noise_std_m > 0.0:
-            valid = np.isfinite(depth) & (depth >= self.min_range_m) & (depth <= self.max_range_m)
-            if np.any(valid):
-                noise = self._rng.normal(0.0, self.depth_noise_std_m, size=int(np.sum(valid)))
-                depth[valid] = np.clip(
-                    depth[valid] + noise.astype(np.float32),
-                    self.min_range_m,
-                    self.max_range_m,
+        for name in self.enabled_cameras:
+            cam = self.ssot.cameras[name]
+            width = cam.ds_width
+            height = cam.ds_height
+            fx = 0.5 * width / float(np.tan(0.5 * cam.horizontal_fov_rad))
+            fy = fx
+            cx = 0.5 * width
+            cy = 0.5 * height
+            r_world_link = r_wb @ cam.R_body_link
+            cam_pos = pos_arr + r_wb @ cam.mount_translation_body_m
+            # Camera optical frame in world: Z_opt = +X_link, X_opt = -Y_link, Y_opt = -Z_link
+            r_wc = np.column_stack(
+                [-r_world_link[:, 1], -r_world_link[:, 2], r_world_link[:, 0]]
+            ).astype(np.float64)
+            depth = np.asarray(
+                self._renderer.render(
+                    cam_pos.tolist(),
+                    r_wc.reshape(-1).tolist(),
+                    fx,
+                    fy,
+                    cx,
+                    cy,
+                    width,
+                    height,
+                    instances,
+                    [],
+                    cam.max_range_m,
+                    self.render_threads,
+                ),
+                dtype=np.float32,
+            )
+            if self.depth_noise_std_m > 0.0:
+                valid = (
+                    np.isfinite(depth)
+                    & (depth >= cam.min_range_m)
+                    & (depth <= cam.max_range_m)
                 )
-        try:
-            self.grid.integrate_depth(
-                depth,
-                self.fx,
-                self.fy,
-                self.cx,
-                self.cy,
-                r_wc,
-                np.asarray(pos, dtype=np.float64).tolist(),
-                stamp_s=float(t),
-            )
-        except TypeError:
-            self.grid.integrate_depth(
-                depth,
-                self.fx,
-                self.fy,
-                self.cx,
-                self.cy,
-                r_wc,
-                np.asarray(pos, dtype=np.float64).tolist(),
-            )
+                if np.any(valid):
+                    noise = self._rng.normal(
+                        0.0, self.depth_noise_std_m, size=int(np.sum(valid))
+                    )
+                    depth[valid] = np.clip(
+                        depth[valid] + noise.astype(np.float32),
+                        cam.min_range_m,
+                        cam.max_range_m,
+                    )
+            try:
+                self.grid.integrate_depth(
+                    depth,
+                    fx,
+                    fy,
+                    cx,
+                    cy,
+                    r_wc,
+                    cam_pos.tolist(),
+                    stamp_s=float(t),
+                    source_id=cam.source_id,
+                )
+            except TypeError:
+                try:
+                    self.grid.integrate_depth(
+                        depth,
+                        fx,
+                        fy,
+                        cx,
+                        cy,
+                        r_wc,
+                        cam_pos.tolist(),
+                        stamp_s=float(t),
+                    )
+                except TypeError:
+                    self.grid.integrate_depth(
+                        depth,
+                        fx,
+                        fy,
+                        cx,
+                        cy,
+                        r_wc,
+                        cam_pos.tolist(),
+                    )
         occ = np.asarray(self.grid.depth_occupied_cells(), dtype=np.float64)
         return occ.reshape(-1, 3) if occ.size > 0 else np.zeros((0, 3), dtype=np.float64)
 
@@ -246,21 +270,9 @@ class MeshPerceptionState:
                 has_dynamic = True
                 obs.center_at(t, robot_pos=pos)
 
-        if self.perception_mode == "none":
-            self._cached_depth_points = np.zeros((0, 3), dtype=np.float64)
-        elif self.perception_mode == "oracle":
-            if self._last_update_t < 0 or (
-                has_dynamic and t - self._last_update_t >= self.period_s - 1e-6
-            ):
-                pts = self._sample_oracle_points(t, robot_pos=pos)
-                self._cached_depth_points = pts
-                if pts.shape[0] > 0:
-                    self.grid.add_points(pts.reshape(-1).tolist())
-                self._last_update_t = t
-        else:
-            if t - self._last_update_t >= self.period_s - 1e-6 or self._last_update_t < 0:
-                self._cached_depth_points = self._integrate_camera(pos, quat, t)
-                self._last_update_t = t
+        if t - self._last_update_t >= self.period_s - 1e-6 or self._last_update_t < 0:
+            self._cached_depth_points = self._integrate_camera(pos, quat, t)
+            self._last_update_t = t
 
         return OccupancySnapshot(
             timestamp=float(t),

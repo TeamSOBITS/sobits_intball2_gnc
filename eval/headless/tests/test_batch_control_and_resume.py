@@ -158,10 +158,10 @@ def test_cli_validation_and_overwrite_guard(tmp_path: Path, monkeypatch, capsys)
 def test_resume_classifies_completed_errored_corrupt_and_retry(tmp_path: Path):
     run_dir = tmp_path / "run"
     trials = [
-        TrialSpec(method="m1", pattern="a", level=1, seed=0),
-        TrialSpec(method="m1", pattern="a", level=1, seed=1),
-        TrialSpec(method="m1", pattern="a", level=1, seed=2),
-        TrialSpec(method="m1", pattern="a", level=1, seed=3, save_trajectory=False),
+        TrialSpec(method="m1", pattern="a", level="nominal", seed=0),
+        TrialSpec(method="m1", pattern="a", level="nominal", seed=1),
+        TrialSpec(method="m1", pattern="a", level="nominal", seed=2),
+        TrialSpec(method="m1", pattern="a", level="nominal", seed=3, save_trajectory=False),
     ]
     # seed 0: completed
     d0 = trials[0].output_dir(run_dir)
@@ -200,7 +200,7 @@ def test_resume_classifies_completed_errored_corrupt_and_retry(tmp_path: Path):
 def test_parallel_sliding_window_graceful_stop_lets_inflight_finish(tmp_path: Path, monkeypatch):
     run_dir = tmp_path / "run"
     stop_file = tmp_path / "STOP"
-    trials = [TrialSpec(method="m1", pattern="a", level=1, seed=i) for i in range(6)]
+    trials = [TrialSpec(method="m1", pattern="a", level="nominal", seed=i) for i in range(6)]
     started: list[int] = []
     lock = threading.Lock()
 
@@ -226,7 +226,7 @@ def test_parallel_sliding_window_graceful_stop_lets_inflight_finish(tmp_path: Pa
 
 def test_keyboard_interrupt_suppresses_fake_error_metrics(tmp_path: Path, monkeypatch):
     run_dir = tmp_path / "run"
-    spec = TrialSpec(method="m1", pattern="a", level=1, seed=0)
+    spec = TrialSpec(method="m1", pattern="a", level="nominal", seed=0)
 
     def _fake_build_cmd(s, out_dir, **_kw):
         return [sys.executable, "-c", "import time; time.sleep(30)"]

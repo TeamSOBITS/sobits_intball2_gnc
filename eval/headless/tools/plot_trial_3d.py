@@ -1181,7 +1181,7 @@ def _load_gazebo_trial(
         "global_route": global_route,
         "look_at_target": look_at_target,
         "pattern": pattern,
-        "level": 3,
+        "level": "nominal",
         "method": method,
         "plan_times": np.zeros(0, dtype=np.float64),
         "plans": [],
@@ -1240,7 +1240,8 @@ def plot_trial(
             else None
         )
         pattern = str(data["pattern"].item()) if "pattern" in data else "none"
-        level = int(data["level"].item()) if "level" in data else 3
+        raw_level = str(data["level"].item()) if "level" in data else "nominal"
+        level = {"3": "nominal", "4": "realistic"}.get(raw_level, raw_level)
         method = str(data["method"].item()) if "method" in data else trial_dir.name
         plan_times, plans = _extract_local_plans(data)
 
@@ -1310,7 +1311,7 @@ def plot_trial(
     method_label = _resolve_method_display_name(method, metrics)
     pat_label = str(metrics.get("pattern") or pattern).upper()
     speed_lim = metrics.get("max_vel_mps")
-    speed_str = f"{float(speed_lim):.2f} m/s" if speed_lim is not None else f"L{level}"
+    speed_str = f"{float(speed_lim):.2f} m/s" if speed_lim is not None else str(level)
 
     human_min_val = metrics.get("min_human_clearance_m")
     if human_min_val is None and closest_human is not None:

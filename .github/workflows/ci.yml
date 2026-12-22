@@ -8,6 +8,12 @@ on:
     branches: [humble-devel]
     paths-ignore: ['**.md', 'docs/**', '**/results/**', '**.png', '**.jpg', '**.gif', '**.svg', '**.csv', '**.npz']
   workflow_dispatch:
+    inputs:
+      run_slow_tests:
+        description: "Run @pytest.mark.slow tests (full-flight simulations)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -80,9 +86,13 @@ jobs:
           python3 -c "import sobits_intball2_gnc_cpp as m; print(m.__file__, 'HAS_DIAL_MPC=', getattr(m, 'HAS_DIAL_MPC', None), 'HAS_OSQP=', getattr(m, 'HAS_OSQP', None), 'HAS_OMPL=', getattr(m, 'HAS_OMPL', None))"
           ctest --test-dir ws/build/sobits_intball2_gnc_cpp -L gtest --output-on-failure --no-tests=error
           REPO_DIR="$PWD/ws/src/sobits_intball2_gnc"
+          PYTEST_ARGS=(-q)
+          if [ "${{ inputs.run_slow_tests }}" != "true" ]; then
+            PYTEST_ARGS+=(-m "not slow")
+          fi
           for test_dir in "$REPO_DIR/gnc_py/test" "$REPO_DIR/eval/headless/tests" "$REPO_DIR/eval/gazebo/tests"; do
             PYTHONPATH="$REPO_DIR:${PYTHONPATH:-}" \
               GNC_REQUIRE_OSQP=1 \
               PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-              python3 -m pytest -q "$test_dir"
+              python3 -m pytest "${PYTEST_ARGS[@]}" "$test_dir"
           done

@@ -107,7 +107,7 @@ DEFAULT_PATTERNS_OUT = (
     Path(__file__).resolve().parents[1] / "configs" / "generalization_patterns.yaml"
 )
 DEFAULT_CONFIG_OUT = (
-    Path(__file__).resolve().parents[1] / "configs" / "level4_generalization.yaml"
+    Path(__file__).resolve().parents[1] / "configs" / "realistic_generalization.yaml"
 )
 
 
@@ -1194,7 +1194,7 @@ def generate_holdout_suite(
     mesh_dir: Path | str | None = None,
     recipes: Sequence[ScenarioRecipe] = DEFAULT_RECIPES,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Generate the full holdout pattern YAML payload and Level 4 benchmark config payload."""
+    """Generate the full holdout pattern YAML payload and realistic benchmark config payload."""
     eff_cfg = cfg if cfg is not None else GeneratorConfig()
     rng = np.random.default_rng(int(eff_cfg.seed))
 
@@ -1232,7 +1232,7 @@ def generate_holdout_suite(
     patterns_payload: dict[str, Any] = {"patterns": patterns_map}
     benchmark_cfg: dict[str, Any] = {
         "patterns_file": "generalization_patterns.yaml",
-        "levels": [4],
+        "levels": ["realistic"],
         "patterns": [r.name for r in recipes],
         "seeds": [0],
         "latency_override_ms": 50.0,
@@ -1275,7 +1275,7 @@ def write_holdout_outputs(
         yaml.safe_dump(patterns_payload, f, sort_keys=False, default_flow_style=None)
 
     cfg_header = (
-        "# Fixed Level 4 unseen-configuration generalization benchmark suite.\n"
+        "# Fixed realistic unseen-configuration generalization benchmark suite.\n"
         f"# Generated deterministically with seed={seed} (mesh_source={source_mode}).\n"
     )
     with config_out.open("w", encoding="utf-8") as f:
@@ -1298,7 +1298,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--config-out",
         type=Path,
         default=DEFAULT_CONFIG_OUT,
-        help="Output path for Level 4 generalization benchmark config YAML.",
+        help="Output path for realistic generalization benchmark config YAML.",
     )
     p.add_argument(
         "--mesh-dir",

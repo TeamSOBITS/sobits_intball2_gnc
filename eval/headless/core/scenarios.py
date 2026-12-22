@@ -29,10 +29,9 @@ JAXA_PAPER_GOAL = np.array([10.936, -8.330, 5.000], dtype=np.float64)
 
 DEFAULT_LOOK_AT_TARGET = np.array([10.936, -8.330, 5.000], dtype=np.float64)
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_PATTERNS_PATH = Path(__file__).resolve().parents[1] / "configs" / "patterns.yaml"
-DEFAULT_ISS_LOCATION_YAML = (
-    Path(__file__).resolve().parents[3] / "gnc_py" / "maps" / "iss_location.yaml"
-)
+DEFAULT_ISS_LOCATION_YAML = REPO_ROOT / "gnc_py" / "maps" / "iss_location.yaml"
 
 
 @dataclass(frozen=True)
@@ -108,7 +107,7 @@ def resolve_pattern_file_path(
     *,
     base_dir: Path | None = None,
 ) -> Path | None:
-    """Resolve a pattern YAML path relative to ``base_dir``, CWD, or ``configs/``."""
+    """Resolve a pattern YAML path relative to ``base_dir``, repo root, CWD, or ``configs/``."""
     if pattern_file is None:
         return None
     p = Path(pattern_file)
@@ -117,9 +116,9 @@ def resolve_pattern_file_path(
     candidates: list[Path] = []
     if base_dir is not None:
         candidates.append(Path(base_dir) / p)
+    candidates.append(REPO_ROOT / p)
     candidates.append(p)
     candidates.append(DEFAULT_PATTERNS_PATH.parent / p)
-    candidates.append(DEFAULT_PATTERNS_PATH.parents[3] / p)
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
@@ -231,6 +230,8 @@ def _parse_obstacle_entries(
                 )
             )
         elif obs_type == "object":
+            raw_mesh = item.get("mesh")
+            mesh_name = str(raw_mesh).strip() if raw_mesh is not None else ""
             specs.append(
                 ObstacleSpec(
                     slot=slot,
@@ -239,6 +240,7 @@ def _parse_obstacle_entries(
                     rotation_rpy=rpy,
                     model=str(item.get("model", "")).strip(),
                     size=_parse_vec3(item.get("size"), "size"),
+                    mesh=mesh_name or None,
                     collision=bool(item.get("collision", False)),
                     publish_tf=publish_tf,
                     tf_frame=tf_frame,
@@ -255,7 +257,13 @@ def _parse_obstacle_entries(
 def load_pattern_definitions(
     pattern_file: Path | str | None = None,
 ) -> dict[str, PatternDefinition]:
-    """Load pattern definitions from YAML, supporting list entries or mappings with ``start``/``goal``."""
+    """Load pattern definitions from YAML.
+
+    Supports:
+    - A mapping of pattern name -> obstacle list or mapping with ``obstacles``/``start``/``goal``.
+    - A ``patterns`` list of ``{name, pattern_file}`` reference entries (e.g. ``screening.yaml``),
+      resolved relative to repo root so obstacle coordinates are never duplicated.
+    """
     path = (
         resolve_pattern_file_path(pattern_file)
         if pattern_file is not None
@@ -272,10 +280,54 @@ def load_pattern_definitions(
     else:
         raise ValueError(f"Invalid pattern YAML root in {path}: expected mapping")
 
-    if not isinstance(raw_patterns, dict):
-        raise ValueError(f"'patterns' in {path} must be a mapping")
-
     definitions: dict[str, PatternDefinition] = {}
+    if isinstance(raw_patterns, list):
+        ref_cache: dict[Path, dict[str, PatternDefinition]] = {}
+        for idx, item in enumerate(raw_patterns, start=1):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"Pattern reference #{idx} in {path} must be a mapping with 'name' and 'pattern_file'"
+                )
+            ref_name = str(item.get("name") or item.get("pattern") or "").strip().lower()
+            ref_file = item.get("pattern_file")
+            if not ref_name or not ref_file:
+                raise ValueError(
+                    f"Pattern reference #{idx} in {path} requires non-empty 'name' and 'pattern_file'"
+                )
+            resolved_ref = resolve_pattern_file_path(ref_file, base_dir=path.parent)
+            if resolved_ref is None or not resolved_ref.is_file():
+                raise FileNotFoundError(
+                    f"Referenced pattern_file {ref_file!r} for pattern {ref_name!r} in {path} not found"
+                )
+            if resolved_ref not in ref_cache:
+                ref_cache[resolved_ref] = load_pattern_definitions(resolved_ref)
+            ref_defs = ref_cache[resolved_ref]
+            if ref_name not in ref_defs:
+                raise ValueError(
+                    f"Pattern {ref_name!r} not found in {resolved_ref}; available: {sorted(ref_defs)}"
+                )
+            defn = ref_defs[ref_name]
+            ref_start = (
+                _parse_vec3(item.get("start"), f"patterns[{idx}].start")
+                if item.get("start") is not None
+                else defn.start
+            )
+            ref_goal = (
+                _parse_vec3(item.get("goal"), f"patterns[{idx}].goal")
+                if item.get("goal") is not None
+                else defn.goal
+            )
+            definitions[ref_name] = PatternDefinition(
+                name=ref_name,
+                obstacles=defn.obstacles,
+                start=ref_start,
+                goal=ref_goal,
+            )
+        return definitions
+
+    if not isinstance(raw_patterns, dict):
+        raise ValueError(f"'patterns' in {path} must be a mapping or list of pattern_file references")
+
     for raw_name, entry in raw_patterns.items():
         key = str(raw_name).strip().lower()
         pat_start: tuple[float, float, float] | None = None
@@ -349,43 +401,23 @@ PATTERN_PLACEMENTS: dict[str, list[ObstacleSpec]] = load_patterns()
 
 @dataclass(frozen=True)
 class LevelSpec:
-    level: int
+    level: str
     name: str
-    perception_mode: str  # "none", "oracle", "camera"
+    perception_mode: str  # "camera"
     enable_drift: bool
     depth_noise_std_m: float
     force_scale: float
     pos_noise_std_m: float
     vel_noise_std_mps: float
     enable_compute_latency: bool = False
+    default_compute_latency_ms: float = 0.0
+    official_plant: bool = False
 
 
-LEVEL_SPECS: dict[int, LevelSpec] = {
-    1: LevelSpec(
-        level=1,
-        name="walls_only",
-        perception_mode="none",
-        enable_drift=False,
-        depth_noise_std_m=0.0,
-        force_scale=1.0,
-        pos_noise_std_m=0.0,
-        vel_noise_std_mps=0.0,
-        enable_compute_latency=False,
-    ),
-    2: LevelSpec(
-        level=2,
-        name="known_obstacles",
-        perception_mode="oracle",
-        enable_drift=False,
-        depth_noise_std_m=0.0,
-        force_scale=1.0,
-        pos_noise_std_m=0.0,
-        vel_noise_std_mps=0.0,
-        enable_compute_latency=False,
-    ),
-    3: LevelSpec(
-        level=3,
-        name="realistic",
+LEVEL_SPECS: dict[str, LevelSpec] = {
+    "nominal": LevelSpec(
+        level="nominal",
+        name="nominal",
         perception_mode="camera",
         enable_drift=True,
         depth_noise_std_m=0.005,
@@ -394,16 +426,18 @@ LEVEL_SPECS: dict[int, LevelSpec] = {
         vel_noise_std_mps=0.0,
         enable_compute_latency=False,
     ),
-    4: LevelSpec(
-        level=4,
-        name="perturbed",
+    "realistic": LevelSpec(
+        level="realistic",
+        name="realistic",
         perception_mode="camera",
         enable_drift=True,
         depth_noise_std_m=0.015,
-        force_scale=0.90,
-        pos_noise_std_m=0.005,
-        vel_noise_std_mps=0.003,
+        force_scale=1.0,
+        pos_noise_std_m=0.0,
+        vel_noise_std_mps=0.0,
         enable_compute_latency=True,
+        default_compute_latency_ms=50.0,
+        official_plant=True,
     ),
 }
 
@@ -411,7 +445,7 @@ LEVEL_SPECS: dict[int, LevelSpec] = {
 @dataclass
 class Scenario:
     pattern: str
-    level: int
+    level: str
     start: np.ndarray
     goal: np.ndarray
     obstacles: list[HumanObstacle]
@@ -419,6 +453,7 @@ class Scenario:
     attitude_mode: str = "face_travel"
     look_at_target: np.ndarray | None = None
     look_at_frame: str | None = None
+    initial_quat: np.ndarray | None = None
     max_time_s: float = 120.0
     arrival_tol_m: float = 0.25
     arrival_vel_tol_mps: float = 0.05
@@ -430,7 +465,7 @@ def build_scenario(
     ssot: GncDefaults,
     *,
     pattern: str = "a",
-    level: int = 3,
+    level: str = "nominal",
     start: np.ndarray | list[float] | None = None,
     goal: np.ndarray | list[float] | None = None,
     attitude_mode: str = "face_travel",
@@ -441,8 +476,9 @@ def build_scenario(
     mesh_dir: Path | None = None,
     pattern_file: Path | str | None = None,
     enable_compute_latency: bool | None = None,
+    require_dae: bool = False,
 ) -> Scenario:
-    """Construct a Scenario from YAML pattern definitions (mesh or box obstacles)."""
+    """Construct a Scenario from YAML pattern definitions (mesh, box, or object obstacles)."""
     if level not in LEVEL_SPECS:
         raise ValueError(f"Unsupported level {level!r}; expected one of {sorted(LEVEL_SPECS)}")
 
@@ -481,42 +517,80 @@ def build_scenario(
     discovered_dir = mesh_dir if mesh_dir is not None else discover_human_mesh_dir()
     base_mesh_rot = rpy_to_matrix(*ssot.human_mesh_rpy)
     obstacles: list[HumanObstacle] = []
-    if spec.perception_mode != "none":
-        drift = DEFAULT_DRIFT_MPS if spec.enable_drift else np.zeros(3, dtype=np.float64)
-        for obs_spec in obstacle_specs:
-            if obs_spec.type == "mesh":
-                mesh_name = obs_spec.mesh or ""
-                if mesh_name.startswith("package://") or "/" in mesh_name:
-                    uri = mesh_name
+    drift = DEFAULT_DRIFT_MPS if spec.enable_drift else np.zeros(3, dtype=np.float64)
+    for obs_spec in obstacle_specs:
+        if obs_spec.type == "mesh":
+            mesh_name = obs_spec.mesh or ""
+            if mesh_name.startswith("package://") or "/" in mesh_name:
+                uri = mesh_name
+            else:
+                uri = f"package://intball2_programs/media/meshes/human_obstacles/{mesh_name}"
+            placement_rot = rpy_to_matrix(*obs_spec.rotation_rpy) @ base_mesh_rot
+            obstacles.append(
+                build_human_obstacle(
+                    name=obs_spec.slot,
+                    position=np.asarray(obs_spec.position, dtype=np.float64),
+                    mesh_uri=uri,
+                    mesh_dir=discovered_dir,
+                    drift_mps=drift,
+                    placement_rot=placement_rot,
+                    scale=ssot.human_mesh_scale,
+                    motion=obs_spec.motion,
+                    tf_frame=obs_spec.tf_frame,
+                    require_dae=require_dae,
+                )
+            )
+        elif obs_spec.type == "box":
+            assert obs_spec.size is not None
+            obstacles.append(
+                build_box_obstacle(
+                    name=obs_spec.slot,
+                    position=np.asarray(obs_spec.position, dtype=np.float64),
+                    size=obs_spec.size,
+                    rotation_rpy=obs_spec.rotation_rpy,
+                    drift_mps=drift,
+                    motion=obs_spec.motion,
+                    tf_frame=obs_spec.tf_frame,
+                )
+            )
+        elif obs_spec.type == "object":
+            # Explicit collision semantics for portable objects:
+            # visual-only when collision=False; mesh or bounding-box collision when True.
+            if obs_spec.collision:
+                if obs_spec.mesh:
+                    mesh_name = obs_spec.mesh
+                    if mesh_name.startswith("package://") or "/" in mesh_name:
+                        uri = mesh_name
+                    else:
+                        uri = f"package://intball2_programs/media/meshes/human_obstacles/{mesh_name}"
+                    placement_rot = rpy_to_matrix(*obs_spec.rotation_rpy) @ base_mesh_rot
+                    obstacles.append(
+                        build_human_obstacle(
+                            name=obs_spec.slot,
+                            position=np.asarray(obs_spec.position, dtype=np.float64),
+                            mesh_uri=uri,
+                            mesh_dir=discovered_dir,
+                            drift_mps=drift,
+                            placement_rot=placement_rot,
+                            scale=ssot.human_mesh_scale,
+                            motion=obs_spec.motion,
+                            tf_frame=obs_spec.tf_frame,
+                            require_dae=require_dae,
+                        )
+                    )
                 else:
-                    uri = f"package://intball2_programs/media/meshes/human_obstacles/{mesh_name}"
-                placement_rot = rpy_to_matrix(*obs_spec.rotation_rpy) @ base_mesh_rot
-                obstacles.append(
-                    build_human_obstacle(
-                        name=obs_spec.slot,
-                        position=np.asarray(obs_spec.position, dtype=np.float64),
-                        mesh_uri=uri,
-                        mesh_dir=discovered_dir,
-                        drift_mps=drift,
-                        placement_rot=placement_rot,
-                        scale=ssot.human_mesh_scale,
-                        motion=obs_spec.motion,
-                        tf_frame=obs_spec.tf_frame,
+                    assert obs_spec.size is not None
+                    obstacles.append(
+                        build_box_obstacle(
+                            name=obs_spec.slot,
+                            position=np.asarray(obs_spec.position, dtype=np.float64),
+                            size=obs_spec.size,
+                            rotation_rpy=obs_spec.rotation_rpy,
+                            drift_mps=drift,
+                            motion=obs_spec.motion,
+                            tf_frame=obs_spec.tf_frame,
+                        )
                     )
-                )
-            elif obs_spec.type == "box" or (obs_spec.type == "object" and obs_spec.collision):
-                assert obs_spec.size is not None
-                obstacles.append(
-                    build_box_obstacle(
-                        name=obs_spec.slot,
-                        position=np.asarray(obs_spec.position, dtype=np.float64),
-                        size=obs_spec.size,
-                        rotation_rpy=obs_spec.rotation_rpy,
-                        drift_mps=drift,
-                        motion=obs_spec.motion,
-                        tf_frame=obs_spec.tf_frame,
-                    )
-                )
 
     return Scenario(
         pattern=canonical_pattern,

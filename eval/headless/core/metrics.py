@@ -16,6 +16,8 @@ from eval.headless.core.defaults import GncDefaults
 
 INTBALL2_RADIUS_M = 0.10
 HEADING_SPEED_THRESHOLD_MPS = 0.02
+DEPART_DISTANCE_M = 0.02  # Matches eval/gazebo/metrics/trajectory.py:DEPART_DISTANCE_M
+DUTY_SATURATION = 0.989  # Matches eval/gazebo/metrics/trajectory.py:DUTY_SATURATION
 
 
 def _longest_false_run_s(t: np.ndarray, mask: np.ndarray) -> float:
@@ -231,6 +233,8 @@ def compute_trial_metrics(
     obstacles: Sequence[HumanObstacle],
     arrival_tol_m: float = 0.25,
     arrival_vel_tol_mps: float = 0.05,
+    start: np.ndarray | None = None,
+    depart_distance_m: float = DEPART_DISTANCE_M,
     solve_times_ms: Sequence[float] = (),
     adopted_solve_times_ms: Sequence[float] = (),
     plan_lags_ms: Sequence[float] = (),
@@ -250,6 +254,9 @@ def compute_trial_metrics(
     gatekeeper_emergency_brake_dwell_s: float = 0.0,
     backup_stop_dwell_s: float = 0.0,
     yield_dwell_s: float = 0.0,
+    safe_hold_dwell_s: float = 0.0,
+    gk_final_state: str | None = None,
+    gk_transition_count: int = 0,
 ) -> dict[str, Any]:
     """Compute comprehensive closed-loop metrics for a single evaluation trial."""
     n = int(t.size)
@@ -265,9 +272,34 @@ def compute_trial_metrics(
     arrived = bool(final_dist <= arrival_tol_m and final_speed <= arrival_vel_tol_mps)
     flight_time_s = float(t[-1] - t[0])
 
-    # Path length
+    # Path length (full trial)
     diffs = np.diff(pos, axis=0)
     path_length_m = float(np.sum(np.linalg.norm(diffs, axis=1))) if diffs.shape[0] > 0 else 0.0
+
+    # Gazebo-aligned travel time & path length (eval/gazebo/metrics/trajectory.py:18-26, 53-56):
+    # depart = first sample > depart_distance_m from start;
+    # arrive = first sample >= depart within arrival_tol_m of goal (excludes align_at_arrival).
+    start_arr = np.asarray(pos[0] if start is None else start, dtype=np.float64).reshape(3)
+    left_idx = np.nonzero(np.linalg.norm(pos - start_arr[None, :], axis=1) > float(depart_distance_m))[0]
+    if left_idx.size == 0:
+        travel_time_s: float | None = None
+        travel_path_length_m: float | None = None
+    else:
+        depart_idx = int(left_idx[0])
+        near_idx = np.nonzero(dist_goal[depart_idx:] <= arrival_tol_m)[0]
+        if near_idx.size > 0:
+            arrive_idx = depart_idx + int(near_idx[0])
+            travel_time_s = float(t[arrive_idx] - t[depart_idx])
+            seg_end = arrive_idx
+        else:
+            travel_time_s = None
+            seg_end = n - 1
+        travel_diffs = np.diff(pos[depart_idx : seg_end + 1], axis=0)
+        travel_path_length_m = (
+            float(np.sum(np.linalg.norm(travel_diffs, axis=1)))
+            if travel_diffs.shape[0] > 0
+            else 0.0
+        )
 
     # Wall clearance (surface clearance = ESDF - robot radius)
     wall_dists = esdf.query_batch(pos) - INTBALL2_RADIUS_M
@@ -349,8 +381,25 @@ def compute_trial_metrics(
         else None
     )
 
-    # Fan saturation & speed limit
-    fan_sat_frac = float(np.mean(np.any(duties >= 0.999, axis=1)))
+    # Fan duty summary, saturation & zero-duty dropouts
+    duties_arr = np.asarray(duties, dtype=np.float64)
+    if duties_arr.ndim == 2 and duties_arr.size > 0:
+        fan_duty_mean = float(np.mean(duties_arr))
+        fan_sat_frac = float(np.mean(np.any(duties_arr >= DUTY_SATURATION, axis=1)))
+        # Exclude the initial pre-control zero sample at t=0 (recorded before first ctl.step()).
+        if (
+            duties_arr.shape[0] >= 1
+            and np.isclose(t[0], 0.0)
+            and np.all(np.abs(duties_arr[0]) <= 1e-9)
+        ):
+            dropout_duties = duties_arr[1:]
+        else:
+            dropout_duties = duties_arr
+        zero_dropouts = int(np.sum(np.all(np.abs(dropout_duties) <= 1e-9, axis=1)))
+    else:
+        fan_duty_mean = 0.0
+        fan_sat_frac = 0.0
+        zero_dropouts = 0
     max_speed_mps = float(np.max(speed))
     speed_viol_frac = float(np.mean(speed > ssot.max_vel_mps + 0.01))
 
@@ -370,6 +419,7 @@ def compute_trial_metrics(
     plan_lag_p95_ms = float(np.percentile(pl, 95)) if pl.size > 0 else 0.0
     plan_lag_max_ms = float(np.max(pl)) if pl.size > 0 else 0.0
 
+    gk_state_norm = str(gk_final_state) if gk_final_state else None
     result: dict[str, Any] = {
         "arrived": arrived,
         "collision": collision,
@@ -377,7 +427,9 @@ def compute_trial_metrics(
         "human_collision": human_collision,
         "success": success,
         "flight_time_s": flight_time_s,
+        "travel_time_s": travel_time_s,
         "path_length_m": path_length_m,
+        "travel_path_length_m": travel_path_length_m,
         "final_dist_m": final_dist,
         "final_speed_mps": final_speed,
         "min_wall_clearance_m": min_wall_clearance_m,
@@ -407,7 +459,20 @@ def compute_trial_metrics(
         "gatekeeper_emergency_brake_dwell_s": float(gatekeeper_emergency_brake_dwell_s),
         "backup_stop_dwell_s": float(backup_stop_dwell_s),
         "yield_dwell_s": float(yield_dwell_s),
+        "safe_hold_dwell_s": float(safe_hold_dwell_s),
+        "gk_final_state": gk_state_norm,
+        "gk_transition_count": int(gk_transition_count),
+        "gatekeeper": {
+            "final_state": gk_state_norm,
+            "transition_count": int(gk_transition_count),
+            "safe_hold_dwell_s": float(safe_hold_dwell_s),
+            "backup_stop_dwell_s": float(backup_stop_dwell_s),
+            "yield_dwell_s": float(yield_dwell_s),
+            "gatekeeper_emergency_brake_dwell_s": float(gatekeeper_emergency_brake_dwell_s),
+        },
+        "fan_duty_mean": fan_duty_mean,
         "fan_saturation_frac": fan_sat_frac,
+        "zero_dropouts": zero_dropouts,
         "solve_mean_ms": solve_mean_ms,
         "solve_p95_ms": solve_p95_ms,
         "solve_max_ms": solve_max_ms,

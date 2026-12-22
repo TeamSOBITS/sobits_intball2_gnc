@@ -38,7 +38,7 @@ def _make_error_metrics(
     eval_workers: int | None = None,
 ) -> dict[str, Any]:
     eff_enable = (
-        (spec.level >= 4)
+        (spec.level == "realistic")
         if spec.enable_compute_latency is None
         else bool(spec.enable_compute_latency)
     )
@@ -50,7 +50,7 @@ def _make_error_metrics(
     elif eff_override is not None:
         latency_source = "override"
     else:
-        latency_source = "wall_clock"
+        latency_source = "fixed"
     err: dict[str, Any] = {
         "method": spec.method,
         "pattern": spec.pattern,
@@ -107,6 +107,8 @@ def _build_trial_cmd(
     mesh_dir: str | None = None,
     pattern_file: str | None = None,
     eval_workers: int | None = None,
+    rerun_save: Path | str | None = None,
+    rerun_hz: float | None = None,
 ) -> list[str]:
     cmd = [
         sys.executable,
@@ -157,6 +159,10 @@ def _build_trial_cmd(
         cmd += ["--max-vel", str(spec.max_vel_mps)]
     if eval_workers is not None:
         cmd += ["--workers", str(int(eval_workers))]
+    if rerun_save is not None:
+        cmd += ["--rerun-save", str(rerun_save)]
+    if rerun_hz is not None:
+        cmd += ["--rerun-hz", str(float(rerun_hz))]
     return cmd
 
 
@@ -171,18 +177,32 @@ def _run_one_subprocess(
     cancel_event: threading.Event | None = None,
     active_procs: set[subprocess.Popen[str]] | None = None,
     procs_lock: threading.Lock | None = None,
+    rerun_save_arg: Path | str | None = None,
+    rerun_hz: float | None = None,
 ) -> dict[str, Any] | None:
     if cancel_event is not None and cancel_event.is_set():
         return None
     out_dir = spec.output_dir(run_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.json"
+    trial_rrd: Path | None = None
+    if rerun_save_arg is not None:
+        from eval.headless.tools.rerun_viewer import resolve_save_path
+
+        trial_rrd = resolve_save_path(
+            rerun_save_arg,
+            single_trial=False,
+            trial_out_dir=out_dir,
+            trial_id=spec.trial_id,
+        )
     cmd = _build_trial_cmd(
         spec,
         out_dir,
         mesh_dir=mesh_dir,
         pattern_file=pattern_file,
         eval_workers=eval_workers,
+        rerun_save=trial_rrd,
+        rerun_hz=rerun_hz,
     )
 
     proc: subprocess.Popen[str] | None = None
@@ -260,11 +280,22 @@ def run_trials_local(
     pattern_file: str | None = None,
     stop_file: str | Path | None = None,
     controller: GracefulStopController | None = None,
+    rerun_live: bool = False,
+    rerun_save: Path | str | None = None,
+    rerun_speed: float = 1.0,
+    rerun_hz: float | None = None,
 ) -> LocalBatchResult:
     """Run trials locally with bounded sliding-window subprocess isolation."""
+    _ = rerun_speed
     run_dir.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
     workers_n = max(1, int(workers))
+    if rerun_live and workers_n > 1:
+        print(
+            f"[rerun] --rerun-live forces serial execution (workers {workers_n} -> 1)",
+            flush=True,
+        )
+        workers_n = 1
     cancel_event = threading.Event()
     active_procs: set[subprocess.Popen[str]] = set()
     procs_lock = threading.Lock()
@@ -308,6 +339,8 @@ def run_trials_local(
                         cancel_event=cancel_event,
                         active_procs=active_procs,
                         procs_lock=procs_lock,
+                        rerun_save_arg=rerun_save,
+                        rerun_hz=rerun_hz,
                     )
                     if m is None:
                         continue
@@ -375,6 +408,8 @@ def run_trials_local(
                         cancel_event=cancel_event,
                         active_procs=active_procs,
                         procs_lock=procs_lock,
+                        rerun_save_arg=rerun_save,
+                        rerun_hz=rerun_hz,
                     )
                     pending[fut] = next_spec
 

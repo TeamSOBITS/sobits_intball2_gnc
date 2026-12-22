@@ -1,0 +1,475 @@
+{
+  "algorithm": {
+    "source": "Int-Ball2_platform_simulator/src/platform_sim/simulation/plugins/airflow/src/airflow.cpp",
+    "repo": "jaxa/int-ball2_simulator",
+    "commit_sha": "e88db9d08f8c2f43c4054b047b00712b513a1c60",
+    "method": "8-octant closest-point non-axis-aligned trilinear lerp + temporal linear interpolation",
+    "K": 216,
+    "VNUM": 8,
+    "empty_octant_value": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "time_clamping": "[0.0, 600.0] s",
+    "drag_force_note": "Deterministic getForce with force_stddev=0.0 and robot_vel=[0.0, 0.0, 0.0]"
+  },
+  "dataset": {
+    "npz_file": "jpm_airflow_601f_f16.npz",
+    "n_frames": 601,
+    "n_points": 1694,
+    "time_step_ms": 1000
+  },
+  "tests": [
+    {
+      "id": "interior_t0",
+      "description": "Interior point at t=0.0 s (exact frame 0)",
+      "t_s": 0.0,
+      "point_m": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "robot_vel_mps": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "float64_raw_pcd": {
+        "t_clamped_s": 0.0,
+        "frame_now_idx": 0,
+        "frame_next_idx": 1,
+        "frame_now_ms": 0,
+        "frame_next_ms": 1000,
+        "alpha": 0.0,
+        "in_bounds": true,
+        "wind_v_mps": [
+          -0.12714064208043663,
+          0.003533948534876345,
+          -0.22385896372254982
+        ],
+        "wind_speed_mps": 0.2574685753636873,
+        "drag_force_N": [
+          -0.0019325377596226365,
+          5.371601773012044e-05,
+          -0.0034026562485827572
+        ],
+        "drag_force_norm_N": 0.003913522345528046
+      },
+      "float16_npz": {
+        "t_clamped_s": 0.0,
+        "frame_now_idx": 0,
+        "frame_next_idx": 1,
+        "frame_now_ms": 0,
+        "frame_next_ms": 1000,
+        "alpha": 0.0,
+        "in_bounds": true,
+        "wind_v_mps": [
+          -0.1271547364001826,
+          0.0035386411531186457,
+          -0.22387495667887292
+        ],
+        "wind_speed_mps": 0.2574895050253072,
+        "drag_force_N": [
+          -0.0019327519899284458,
+          5.3787345434054406e-05,
+          -0.0034028993356130686
+        ],
+        "drag_force_norm_N": 0.00391384046959212
+      },
+      "diff_f16_minus_f64": {
+        "wind_v_abs_mps": [
+          -1.4094319745971973e-05,
+          4.692618242300821e-06,
+          -1.5992956323096497e-05
+        ],
+        "wind_v_max_abs_mps": 1.5992956323096497e-05,
+        "wind_v_l2_mps": 2.1827623943575307e-05,
+        "wind_v_rel_l2": 8.477781769189772e-05,
+        "drag_force_abs_N": [
+          -2.142303058092626e-07,
+          7.132770393396888e-08,
+          -2.430870303113744e-07
+        ],
+        "drag_force_max_abs_N": 2.430870303113744e-07,
+        "drag_force_l2_N": 3.317733708139114e-07,
+        "drag_force_rel_l2": 8.477615342941032e-05
+      }
+    },
+    {
+      "id": "interior_t12_5",
+      "description": "Interior point at t=12.5 s (midway frames 12 & 13)",
+      "t_s": 12.5,
+      "point_m": [
+        -0.5,
+        0.2,
+        0.1
+      ],
+      "robot_vel_mps": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "float64_raw_pcd": {
+        "t_clamped_s": 12.5,
+        "frame_now_idx": 12,
+        "frame_next_idx": 13,
+        "frame_now_ms": 12000,
+        "frame_next_ms": 13000,
+        "alpha": 0.5,
+        "in_bounds": true,
+        "wind_v_mps": [
+          0.04692747916090953,
+          0.12124790468076276,
+          -0.13836167959245418
+        ],
+        "wind_speed_mps": 0.18986099407070922,
+        "drag_force_N": [
+          0.0007132976832458248,
+          0.001842968151147594,
+          -0.0021030975298053037
+        ],
+        "drag_force_norm_N": 0.0028858871098747805
+      },
+      "float16_npz": {
+        "t_clamped_s": 12.5,
+        "frame_now_idx": 12,
+        "frame_next_idx": 13,
+        "frame_now_ms": 12000,
+        "frame_next_ms": 13000,
+        "alpha": 0.5,
+        "in_bounds": true,
+        "wind_v_mps": [
+          0.04692022852449743,
+          0.12125196731834993,
+          -0.13837552097441314
+        ],
+        "wind_speed_mps": 0.1898718837224235,
+        "drag_force_N": [
+          0.0007131875079325759,
+          0.0018430299920331084,
+          -0.0021033080201450414
+        ],
+        "drag_force_norm_N": 0.002886052771626169
+      },
+      "diff_f16_minus_f64": {
+        "wind_v_abs_mps": [
+          -7.250636412096945e-06,
+          4.062637587176621e-06,
+          -1.3841381958951127e-05
+        ],
+        "wind_v_max_abs_mps": 1.3841381958951127e-05,
+        "wind_v_l2_mps": 1.61449870572492e-05,
+        "wind_v_rel_l2": 8.503582916687133e-05,
+        "drag_force_abs_N": [
+          -1.1017531324894123e-07,
+          6.184088551441577e-08,
+          -2.104903397376172e-07
+        ],
+        "drag_force_max_abs_N": 2.104903397376172e-07,
+        "drag_force_l2_N": 2.454976128062489e-07,
+        "drag_force_rel_l2": 8.506833547515347e-05
+      }
+    },
+    {
+      "id": "interior_t300_3",
+      "description": "Interior point at t=300.3 s (between frames 300 & 301)",
+      "t_s": 300.3,
+      "point_m": [
+        1.0,
+        -0.25,
+        -0.15
+      ],
+      "robot_vel_mps": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "float64_raw_pcd": {
+        "t_clamped_s": 300.3,
+        "frame_now_idx": 300,
+        "frame_next_idx": 301,
+        "frame_now_ms": 300000,
+        "frame_next_ms": 301000,
+        "alpha": 0.30000000000001137,
+        "in_bounds": true,
+        "wind_v_mps": [
+          -0.02018553554911746,
+          -0.001487690409814637,
+          -0.1659528741930935
+        ],
+        "wind_speed_mps": 0.1671826113000657,
+        "drag_force_N": [
+          -0.00030682014034658534,
+          -2.261289422918248e-05,
+          -0.002522483687735021
+        ],
+        "drag_force_norm_N": 0.0025411756917609984
+      },
+      "float16_npz": {
+        "t_clamped_s": 300.3,
+        "frame_now_idx": 300,
+        "frame_next_idx": 301,
+        "frame_now_ms": 300000,
+        "frame_next_ms": 301000,
+        "alpha": 0.30000000000001137,
+        "in_bounds": true,
+        "wind_v_mps": [
+          -0.02018575614977405,
+          -0.0014838422255328198,
+          -0.16593341319609062
+        ],
+        "wind_speed_mps": 0.16716328590331359,
+        "drag_force_N": [
+          -0.0003068234793617411,
+          -2.2554400790527002e-05,
+          -0.002522187764552177
+        ],
+        "drag_force_norm_N": 0.0025408818288419816
+      },
+      "diff_f16_minus_f64": {
+        "wind_v_abs_mps": [
+          -2.2060065658913164e-07,
+          3.848184281817109e-06,
+          1.946099700289583e-05
+        ],
+        "wind_v_max_abs_mps": 1.946099700289583e-05,
+        "wind_v_l2_mps": 1.983904209540451e-05,
+        "wind_v_rel_l2": 0.00011866689927337386,
+        "drag_force_abs_N": [
+          -3.33901515578482e-09,
+          5.849343865547694e-08,
+          2.959231828439553e-07
+        ],
+        "drag_force_max_abs_N": 2.959231828439553e-07,
+        "drag_force_l2_N": 3.016673027234632e-07,
+        "drag_force_rel_l2": 0.00011871170643632754
+      }
+    },
+    {
+      "id": "interior_t599_5",
+      "description": "Interior point at t=599.5 s (midway frames 599 & 600)",
+      "t_s": 599.5,
+      "point_m": [
+        2.0,
+        0.3,
+        -0.2
+      ],
+      "robot_vel_mps": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "float64_raw_pcd": {
+        "t_clamped_s": 599.5,
+        "frame_now_idx": 599,
+        "frame_next_idx": 600,
+        "frame_now_ms": 599000,
+        "frame_next_ms": 600000,
+        "alpha": 0.5,
+        "in_bounds": true,
+        "wind_v_mps": [
+          -0.06602485710290115,
+          0.16838602846136194,
+          -0.1994036482092889
+        ],
+        "wind_speed_mps": 0.2692117219877748,
+        "drag_force_N": [
+          -0.0010035778279640975,
+          0.002559467632612701,
+          -0.0030309354527811912
+        ],
+        "drag_force_norm_N": 0.004092018174214177
+      },
+      "float16_npz": {
+        "t_clamped_s": 599.5,
+        "frame_now_idx": 599,
+        "frame_next_idx": 600,
+        "frame_now_ms": 599000,
+        "frame_next_ms": 600000,
+        "alpha": 0.5,
+        "in_bounds": true,
+        "wind_v_mps": [
+          -0.06602975512599078,
+          0.1683808493656697,
+          -0.19939172278161918
+        ],
+        "wind_speed_mps": 0.26920085086961504,
+        "drag_force_N": [
+          -0.0010036522519265578,
+          0.0025593888440855416,
+          -0.003030754107802474
+        ],
+        "drag_force_norm_N": 0.004091852827263994
+      },
+      "diff_f16_minus_f64": {
+        "wind_v_abs_mps": [
+          -4.89802308963061e-06,
+          -5.179095692253721e-06,
+          1.1925427669728927e-05
+        ],
+        "wind_v_max_abs_mps": 1.1925427669728927e-05,
+        "wind_v_l2_mps": 1.389350522661621e-05,
+        "wind_v_rel_l2": 5.160809909773219e-05,
+        "drag_force_abs_N": [
+          -7.442396246027175e-08,
+          -7.878852715951026e-08,
+          1.8134497871717323e-07
+        ],
+        "drag_force_max_abs_N": 1.8134497871717323e-07,
+        "drag_force_l2_N": 2.112641936206532e-07,
+        "drag_force_rel_l2": 5.162836151411374e-05
+      }
+    },
+    {
+      "id": "clamped_t605_0",
+      "description": "Interior point at t=605.0 s (clamped to t=600.0 s / frame 600)",
+      "t_s": 605.0,
+      "point_m": [
+        -1.0,
+        -0.3,
+        0.25
+      ],
+      "robot_vel_mps": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "float64_raw_pcd": {
+        "t_clamped_s": 600.0,
+        "frame_now_idx": 600,
+        "frame_next_idx": 600,
+        "frame_now_ms": 600000,
+        "frame_next_ms": 600000,
+        "alpha": 0.0,
+        "in_bounds": true,
+        "wind_v_mps": [
+          -0.016918058422913784,
+          0.2941184532928277,
+          -0.39215290684918763
+        ],
+        "wind_speed_mps": 0.4904852572895887,
+        "drag_force_N": [
+          -0.0002571544880282895,
+          0.0044706004900509815,
+          -0.005960724184107652
+        ],
+        "drag_force_norm_N": 0.0074553759108017485
+      },
+      "float16_npz": {
+        "t_clamped_s": 600.0,
+        "frame_now_idx": 600,
+        "frame_next_idx": 600,
+        "frame_now_ms": 600000,
+        "frame_next_ms": 600000,
+        "alpha": 0.0,
+        "in_bounds": true,
+        "wind_v_mps": [
+          -0.016920262896351172,
+          0.29415321243364617,
+          -0.39224474030927214
+        ],
+        "wind_speed_mps": 0.49057960004652024,
+        "drag_force_N": [
+          -0.00025718798838893117,
+          0.00447112869624891,
+          -0.005962119875692663
+        ],
+        "drag_force_norm_N": 0.007456809699323264
+      },
+      "diff_f16_minus_f64": {
+        "wind_v_abs_mps": [
+          -2.204473437388693e-06,
+          3.475914081846332e-05,
+          -9.183346008451165e-05
+        ],
+        "wind_v_max_abs_mps": 9.183346008451165e-05,
+        "wind_v_l2_mps": 9.821630192930047e-05,
+        "wind_v_rel_l2": 0.00020024312753464134,
+        "drag_force_abs_N": [
+          -3.3500360641677655e-08,
+          5.282061979281633e-07,
+          -1.3956915850110024e-06
+        ],
+        "drag_force_max_abs_N": 1.3956915850110024e-06,
+        "drag_force_l2_N": 1.4926751361777862e-06,
+        "drag_force_rel_l2": 0.00020021460407048267
+      }
+    },
+    {
+      "id": "out_of_bounds",
+      "description": "Out-of-bounds point at t=10.0 s (empty octant -> zero vector)",
+      "t_s": 10.0,
+      "point_m": [
+        10.0,
+        10.0,
+        10.0
+      ],
+      "robot_vel_mps": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "float64_raw_pcd": {
+        "t_clamped_s": 10.0,
+        "frame_now_idx": 10,
+        "frame_next_idx": 11,
+        "frame_now_ms": 10000,
+        "frame_next_ms": 11000,
+        "alpha": 0.0,
+        "in_bounds": false,
+        "wind_v_mps": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wind_speed_mps": 0.0,
+        "drag_force_N": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "drag_force_norm_N": 0.0
+      },
+      "float16_npz": {
+        "t_clamped_s": 10.0,
+        "frame_now_idx": 10,
+        "frame_next_idx": 11,
+        "frame_now_ms": 10000,
+        "frame_next_ms": 11000,
+        "alpha": 0.0,
+        "in_bounds": false,
+        "wind_v_mps": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wind_speed_mps": 0.0,
+        "drag_force_N": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "drag_force_norm_N": 0.0
+      },
+      "diff_f16_minus_f64": {
+        "wind_v_abs_mps": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wind_v_max_abs_mps": 0.0,
+        "wind_v_l2_mps": 0.0,
+        "wind_v_rel_l2": 0.0,
+        "drag_force_abs_N": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "drag_force_max_abs_N": 0.0,
+        "drag_force_l2_N": 0.0,
+        "drag_force_rel_l2": 0.0
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+# Realistic robustness evaluation (canonical patterns a, b, c in configs/patterns.yaml)
+#
+# Compute-latency reproducibility note:
+#   The `realistic` profile enables deterministic compute latency by default (50.0 ms fixed,
+#   `latency_source`: "fixed" | "override" | "disabled"). Set `latency_override_ms`
+#   (or pass `--latency-override-ms <ms>`) to override the default fixed delay.
+latency_override_ms: 50.0
+start: [10.936, -3.030, 5.000]
+goal: [10.936, -8.330, 5.000]
+levels: ["realistic"]
+patterns: ["a", "b", "c"]
+seeds: [0, 1, 2]
+attitude_mode: "face_travel"
+max_time_s: 140.0
+save_trajectory: true
+methods:
+  - replan_space_gcopter_wls
+  - replan_space_gcopter_wls_so3
+  - replan_space_gcopter
+  - replan_gcopter
+  - replan_gusto
+  - replan_scvx
+  - replan_rrt_star

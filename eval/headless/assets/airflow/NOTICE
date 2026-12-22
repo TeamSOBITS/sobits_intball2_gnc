@@ -1,0 +1,29 @@
+Apache-2.0 Third-Party Notice (Draft)
+======================================
+
+This dataset archive (`jpm_airflow_601f_f16.npz`) and the accompanying
+interpolation/verification artifacts include data derived from:
+
+  Repository : jaxa/int-ball2_simulator
+  Commit SHA : e88db9d08f8c2f43c4054b047b00712b513a1c60
+  Copyright  : Copyright 2025 Japan Aerospace Exploration Agency (JAXA)
+  License    : Apache License, Version 2.0
+               https://www.apache.org/licenses/LICENSE-2.0
+
+Source paths used:
+  - Int-Ball2_platform_simulator/src/platform_sim/simulation/plugins/airflow/pcd_mhi_plus_noise/
+    (601-frame subset: jpm_airflow_00000000.pcd through jpm_airflow_00600000.pcd at 1000 ms step)
+  - Int-Ball2_platform_simulator/src/platform_sim/simulation/plugins/airflow/force_table/force_table_linear.csv
+  - Int-Ball2_platform_simulator/src/platform_sim/simulation/plugins/airflow/src/airflow.cpp
+    (reference algorithm for 8-octant closest-point non-axis-aligned trilinear
+     interpolation with K=216 and piecewise-linear drag force lookup)
+
+Modifications made:
+  - Subsampled the original 6001-frame (100 ms step) ASCII PCD sequence to
+    601 frames (1000 ms step, 0 s to 600 s).
+  - Stored shared point coordinates (`xyz`) once as IEEE 754 float32 (1694, 3).
+  - Quantized velocity vectors (`vel`) from ASCII floating-point values to
+    IEEE 754 float16 (601, 1694, 3) and stored timestamps as int32 (601,).
+  - Extracted the linear drag force lookup table (`force_table_v`,
+    `force_table_f`) as float32 (111,).
+  - Packaged all arrays in a deterministically compressed NumPy `.npz` archive.
