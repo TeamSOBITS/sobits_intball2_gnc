@@ -326,7 +326,9 @@ def test_pillar2_yaml_and_eval_wiring():
 
     from eval.gazebo.core.scenario import Scenario, method_parameters
     from eval.gazebo.metrics.tracking import fov_alignment_metrics, heading_tracking_errors
-    from eval.headless.adapters.replan import ReplanXAdapter
+    from eval.headless.core.defaults import load_defaults
+    from eval.headless.core.method_presets import get_method_preset
+    from eval.headless.core.scenarios import build_scenario
 
     _p, rx_ov = method_parameters(Scenario("a", "replan_space_gcopter_wls", 0.15))
     assert rx_ov["guidance.fov_alignment_enabled"] is True
@@ -335,8 +337,14 @@ def test_pillar2_yaml_and_eval_wiring():
     assert v1_ov["guidance.fov_alignment_enabled"] is False
     assert v1_ov["guidance.braking_cap_enabled"] is False
 
-    assert ReplanXAdapter.fov_alignment_enabled is True
-    assert ReplanXAdapter.braking_cap_enabled is True
+    ssot = load_defaults()
+    hl_sc = build_scenario(ssot, pattern="a", level="nominal", seed=0)
+    wls_preset = get_method_preset("replan_space_gcopter_wls")
+    assert wls_preset.trajectory_tracking_mode == "replan_space_gcopter"
+    req_x = wls_preset.build_execution_request(hl_sc, ssot)
+    opts_x = req_x.to_tracker_options()
+    assert opts_x["fov_alignment_enabled"] is True
+    assert opts_x["braking_cap_enabled"] is True
 
     # Verify tracking.py fov_alignment_metrics & preserved keys
     t = np.array([0.0, 0.5, 1.0, 1.5, 2.0])

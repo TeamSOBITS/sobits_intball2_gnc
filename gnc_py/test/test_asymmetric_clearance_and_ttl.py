@@ -389,7 +389,7 @@ def test_cpp_depth_ttl_expires_cells_to_unknown_in_obstacle_map_and_mesh_percept
     # 2. MeshPerceptionState with depth_ttl_s=4.5
     ssot = load_defaults()
     esdf = JemEsdf(ssot.maps_dir)
-    sc = build_scenario(ssot, pattern="a", level=1, seed=0)
+    sc = build_scenario(ssot, pattern="a", level="nominal", seed=0)
     perc = MeshPerceptionState(
         ssot=ssot,
         esdf=esdf,

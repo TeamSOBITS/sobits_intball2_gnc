@@ -221,6 +221,7 @@ def _build_replan_local(
             goal_facing_hold_m=float(options.get("goal_facing_hold_m", 0.3)),
             path_facing_max_rate_deg=float(options.get("path_facing_max_rate_deg", 20.0)),
             async_replan=True,
+            replan_scheduler_factory=ctx.replan_scheduler_factory,
             max_consecutive_failures=max_consecutive_failures,
             replan_failure_timeout_s=replan_failure_timeout_s,
             safety_gatekeeper=gatekeeper,

@@ -353,10 +353,12 @@ def test_tracker_gatekeeper_integration_and_default_off_parity():
 
 
 def test_gazebo_and_headless_presets_wire_phase3():
-    """Gazebo method_parameters and Headless ReplanXAdapter / metrics wire Phase 3B cleanly."""
+    """Gazebo method_parameters and Headless method_presets / metrics wire Phase 3B cleanly."""
     from eval.gazebo.core.scenario import Scenario as GazeboScenario, method_parameters
+    from eval.headless.core.defaults import load_defaults
+    from eval.headless.core.method_presets import get_method_preset
     from eval.headless.core.metrics import compute_trial_metrics
-    from eval.headless.adapters.replan import ReplanGcopterAdapter, ReplanXAdapter
+    from eval.headless.core.scenarios import build_scenario
 
     sc_x = GazeboScenario(pattern="a", method="replan_space_gcopter", speed_mps=0.15)
     params_x = method_parameters(sc_x)[1]
@@ -370,14 +372,36 @@ def test_gazebo_and_headless_presets_wire_phase3():
     assert params_v1["guidance.smooth_low_speed_heading"] is False
     assert params_v1["guidance.safety_gatekeeper_enabled"] is False
 
-    assert ReplanGcopterAdapter.smooth_low_speed_heading is False
-    assert ReplanXAdapter.smooth_low_speed_heading is True
+    ssot = load_defaults()
+    hl_sc = build_scenario(ssot, pattern="a", level="nominal", seed=0)
+    gcopter_preset = get_method_preset("replan_gcopter")
+    space_preset = get_method_preset("replan_space_gcopter")
+    assert gcopter_preset.trajectory_tracking_mode == "replan_gcopter"
+    assert space_preset.trajectory_tracking_mode == "replan_space_gcopter"
+    assert gcopter_preset.control_envelope_projection is False
+    assert gcopter_preset.request_overrides == {}
+    assert space_preset.control_envelope_projection is True
+    assert space_preset.control_envelope_allocator_aware is True
+    assert "safety_gatekeeper_enabled" not in gcopter_preset.request_overrides
+    assert "smooth_low_speed_heading" not in gcopter_preset.request_overrides
 
-    # Verify metrics dict includes backup_stop_dwell_s and yield_dwell_s
+    req_x = space_preset.build_execution_request(hl_sc, ssot)
+    opts_x = req_x.to_tracker_options()
+    assert opts_x["smooth_low_speed_heading"] is True
+    assert opts_x["safety_gatekeeper_enabled"] is True
+
+    # Verify metrics dict includes gatekeeper dwell and state parameters
     import inspect
     sig = inspect.signature(compute_trial_metrics)
-    assert "backup_stop_dwell_s" in sig.parameters
-    assert "yield_dwell_s" in sig.parameters
+    for key in (
+        "backup_stop_dwell_s",
+        "yield_dwell_s",
+        "safe_hold_dwell_s",
+        "gatekeeper_emergency_brake_dwell_s",
+        "gk_final_state",
+        "gk_transition_count",
+    ):
+        assert key in sig.parameters
 
 
 def test_cpp_binding_stop_integration():

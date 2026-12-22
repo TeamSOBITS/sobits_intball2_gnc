@@ -169,7 +169,10 @@ class GuidanceExecutor:
                  direct_force_publisher=None,
                  stamp_fn=None,
                  direct_force_stale_timeout=DEFAULT_DIRECT_FORCE_STALE_TIMEOUT_S,
-                 event_logger=None):
+                 event_logger=None,
+                 replan_scheduler_factory=None,
+                 hold_delay_hook=None,
+                 departure_callback=None):
         self._tf = tf_client
         self._setpoint_pub = setpoint_publisher
         self._direct_force_pub = direct_force_publisher
@@ -181,6 +184,9 @@ class GuidanceExecutor:
         self._obstacle_map = obstacle_map
         self._velocity_fn = velocity_fn
         self._reference_route_callback = reference_route_callback
+        self._replan_scheduler_factory = replan_scheduler_factory
+        self._hold_delay_hook = hold_delay_hook
+        self._departure_callback = departure_callback
         self._log = logger
         self._event_logger = event_logger if event_logger is not None else NULL_EVENT_LOGGER
         self._active_goal_id = None
@@ -282,6 +288,7 @@ class GuidanceExecutor:
             physical_wrench_envelope=self._physical_wrench_envelope,
             wrench_envelope_safety_margin=self._wrench_envelope_safety_margin,
             tf_staleness_timeout=self._tf_staleness_timeout,
+            replan_scheduler_factory=self._replan_scheduler_factory,
         )
         self._aligner = AttitudeAligner(
             tf_client, checkpoint_publisher, spin_fn, clock_seconds_fn, logger,
@@ -629,6 +636,7 @@ class GuidanceExecutor:
                     visible_free_prefix_m=effective_visible_free_prefix_m,
                     allow_start_escape=perception.reference_route_allow_start_escape,
                     start_escape_max_m=perception.reference_route_start_escape_max_m,
+                    required_sources=perception.required_sources,
                 )
             except ReferenceRouteError as exc:
                 self._log.error("[GuidanceExecutor] %s, aborting" % exc)
@@ -771,7 +779,8 @@ class GuidanceExecutor:
                               clearance_preserving_shortcut=False,
                               visible_free_prefix_m=1.5,
                               allow_start_escape=True,
-                              start_escape_max_m=0.25):
+                              start_escape_max_m=0.25,
+                              required_sources=None):
         return _ref_runner.plan_reference_route_with_retry(
             self, p0, q0, p_target, forward_axis, can_align, is_cancel_requested,
             clearance_aware_astar=clearance_aware_astar,
@@ -779,6 +788,9 @@ class GuidanceExecutor:
             visible_free_prefix_m=visible_free_prefix_m,
             allow_start_escape=allow_start_escape,
             start_escape_max_m=start_escape_max_m,
+            hold_delay_hook=self._hold_delay_hook,
+            required_sources=required_sources,
+            departure_callback=self._departure_callback,
         )
 
     def _obstacle_snapshot(self):
@@ -802,10 +814,11 @@ class GuidanceExecutor:
 
     def _wait_for_depth(self, *, post_align=False, required_sources=None,
                         required_frames=None, timeout_s=None,
-                        is_cancel_requested=None):
+                        after_stamp_s=None, is_cancel_requested=None):
         return _ref_runner.wait_for_depth(
             self, post_align=post_align, required_sources=required_sources,
             required_frames=required_frames, timeout_s=timeout_s,
+            after_stamp_s=after_stamp_s,
             is_cancel_requested=is_cancel_requested,
         )
 

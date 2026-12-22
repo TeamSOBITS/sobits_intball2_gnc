@@ -156,44 +156,48 @@ def wait_for_depth(
     required_sources=None,
     required_frames=None,
     timeout_s=None,
+    after_stamp_s=None,
     is_cancel_requested=None,
 ):
     """Block until ``required_frames`` confirmed depth frames arrive on the sim
     clock. A timeout is not fatal on its own: the route is checked against
     whatever the grid holds, and a blocked one fails there."""
-    if not executor._obstacle_map.uses_depth:
+    obs_map = executor._obstacle_map
+    if not obs_map.uses_depth:
         return
     if post_align:
-        depth_source = getattr(executor._obstacle_map, "depth_source", "gt")
-        defaults = resolve_depth_source_defaults(depth_source)
-        frames_needed = (
-            int(defaults["post_align_depth_frames"])
-            if required_frames is None
-            else int(required_frames)
-        )
-        wait_timeout_s = (
-            float(defaults["post_align_depth_timeout_s"])
-            if timeout_s is None
-            else float(timeout_s)
-        )
+        defaults = resolve_depth_source_defaults(getattr(obs_map, "depth_source", "gt"))
+        frames_needed = int(defaults["post_align_depth_frames"] if required_frames is None else required_frames)
+        wait_timeout_s = float(defaults["post_align_depth_timeout_s"] if timeout_s is None else timeout_s)
     else:
-        frames_needed = (
-            REFERENCE_DEPTH_FRAMES
-            if required_frames is None
-            else int(required_frames)
-        )
-        wait_timeout_s = (
-            REFERENCE_DEPTH_TIMEOUT_S
-            if timeout_s is None
-            else float(timeout_s)
-        )
-    if frames_needed <= 0:
+        frames_needed = int(REFERENCE_DEPTH_FRAMES if required_frames is None else required_frames)
+        wait_timeout_s = float(REFERENCE_DEPTH_TIMEOUT_S if timeout_s is None else timeout_s)
+    if frames_needed <= 0 and after_stamp_s is None:
         return
 
-    frame_count_fn = getattr(executor._obstacle_map, "depth_source_frame_count", None)
+    frame_count_fn = getattr(obs_map, "depth_source_frame_count", None)
+    status_fn = getattr(obs_map, "depth_source_status", None)
     deadline = executor._clock_seconds() + wait_timeout_s
+    def _stamps_fresh(srcs):
+        if after_stamp_s is None:
+            return True
+        if callable(status_fn):
+            st = status_fn(executor._clock_seconds(), wait_timeout_s, srcs)
+            return all(
+                (info := st.get(s, {})).get("stamp") is not None
+                and float(info["stamp"]) > float(after_stamp_s)
+                and bool(info.get("fresh", True))
+                for s in srcs
+            )
+        last_s = obs_map.last_depth_stamp
+        return last_s is not None and float(last_s) > float(after_stamp_s)
+
     if callable(frame_count_fn):
-        sources = tuple(required_sources) if required_sources is not None else ("primary",)
+        if required_sources is not None:
+            sources = tuple(required_sources)
+        else:
+            req_fn = getattr(obs_map, "required_source_ids", None)
+            sources = tuple(req_fn()) if callable(req_fn) else ()
         if not sources:
             sources = ("primary",)
         initial_counts = {src: int(frame_count_fn(src)) for src in sources}
@@ -202,7 +206,7 @@ def wait_for_depth(
             if callable(is_cancel_requested) and is_cancel_requested():
                 raise AlignmentAborted(STATUS_CANCELED)
             seen = min(int(frame_count_fn(src)) - initial_counts[src] for src in sources)
-            if seen >= frames_needed:
+            if seen >= frames_needed and _stamps_fresh(sources):
                 break
             executor._spin(executor._dt)
             if callable(is_cancel_requested) and is_cancel_requested():
@@ -210,14 +214,15 @@ def wait_for_depth(
         seen = max(0, min(int(frame_count_fn(src)) - initial_counts[src] for src in sources))
     else:
         seen = 0
-        last = executor._obstacle_map.last_depth_stamp
-        while seen < frames_needed and executor._clock_seconds() < deadline - 1e-9:
+        sources = ("primary",)
+        last = obs_map.last_depth_stamp
+        while (seen < frames_needed or not _stamps_fresh(sources)) and executor._clock_seconds() < deadline - 1e-9:
             if callable(is_cancel_requested) and is_cancel_requested():
                 raise AlignmentAborted(STATUS_CANCELED)
             executor._spin(executor._dt)
             if callable(is_cancel_requested) and is_cancel_requested():
                 raise AlignmentAborted(STATUS_CANCELED)
-            stamp = executor._obstacle_map.last_depth_stamp
+            stamp = obs_map.last_depth_stamp
             if stamp is not None and stamp != last:
                 last = stamp
                 seen += 1
@@ -226,12 +231,15 @@ def wait_for_depth(
         executor._log.warn(
             "[GuidanceExecutor] only %d of %d depth frames arrived in %.2fs "
             "%s the reference route"
-            % (
-                seen,
-                frames_needed,
-                wait_timeout_s,
-                "after pre-align for" if post_align else "before planning",
-            )
+            % (seen, frames_needed, wait_timeout_s,
+               "after pre-align for" if post_align else "before planning")
+        )
+    elif not _stamps_fresh(sources):
+        executor._log.warn(
+            "[GuidanceExecutor] depth frames stayed stale after %.2fs "
+            "%s the reference route"
+            % (wait_timeout_s,
+               "after pre-align for" if post_align else "before planning")
         )
 
 
@@ -248,6 +256,9 @@ def plan_reference_route_with_retry(
     visible_free_prefix_m=1.5,
     allow_start_escape=True,
     start_escape_max_m=0.25,
+    hold_delay_hook=None,
+    required_sources=None,
+    departure_callback=None,
 ):
     """The pre-departure route both tracking methods share
     (docs/minco_astar_reference_global.md 2 and 3.1).
@@ -262,12 +273,15 @@ def plan_reference_route_with_retry(
     if executor._obstacle_map is None:
         raise ReferenceRouteError("global_planner='astar' needs an obstacle map")
     hold_fn = getattr(executor._obstacle_map, "hold_depth_ttl", None)
-    deadline = executor._clock_seconds() + REFERENCE_ROUTE_TIME_BUDGET_S
+    _now = executor._clock_seconds
+    deadline = _now() + REFERENCE_ROUTE_TIME_BUDGET_S
 
     def _make_hold_ctx():
         return hold_fn() if callable(hold_fn) else contextlib.nullcontext()
 
     def _call_solve():
+        if callable(hold_delay_hook):
+            hold_delay_hook()
         return executor._solve_route(
             p0, p_target,
             clearance_aware_astar=clearance_aware_astar,
@@ -276,7 +290,10 @@ def plan_reference_route_with_retry(
             start_escape_max_m=start_escape_max_m,
         )
 
-    executor._wait_for_depth(is_cancel_requested=is_cancel_requested)
+    executor._wait_for_depth(
+        required_sources=required_sources,
+        is_cancel_requested=is_cancel_requested,
+    )
 
     for attempt in range(REFERENCE_ROUTE_MAX_ATTEMPTS):
         should_retry = False
@@ -294,8 +311,11 @@ def plan_reference_route_with_retry(
                 if status != STATUS_SUCCESS:
                     raise AlignmentAborted(status)
                 if rotated:
+                    align_done_t = _now()
                     executor._wait_for_depth(
                         post_align=True,
+                        required_sources=required_sources,
+                        after_stamp_s=align_done_t,
                         is_cancel_requested=is_cancel_requested,
                     )
 
@@ -340,14 +360,17 @@ def plan_reference_route_with_retry(
     executor._log.info(
         "[GuidanceExecutor] reference route: %d vertices, %.2f m"
         % (len(route), route_len_m))
+    sim_t = executor._clock_seconds()
     if executor._event_logger.enabled:
         executor._event_logger.emit(
             "reference_route",
             goal_id=executor._active_goal_id,
-            sim_t=executor._clock_seconds(),
+            sim_t=sim_t,
             vertices=int(len(route)),
             length_m=float(route_len_m),
         )
     if executor._reference_route_callback is not None:
         executor._reference_route_callback(route)
+    if callable(departure_callback):
+        departure_callback(sim_t)
     return route, p0, q0

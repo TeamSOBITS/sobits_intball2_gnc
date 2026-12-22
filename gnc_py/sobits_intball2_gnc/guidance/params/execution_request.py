@@ -249,6 +249,7 @@ class PerceptionConfig:
     reference_route_allow_start_escape: bool = True
     reference_route_start_escape_max_m: float = 0.25
     depth_sources: Tuple[DepthSourceSpec, ...] = ()
+    required_sources: Optional[Tuple[str, ...]] = None
 
 
 _DOMAIN_FIELD_MAP: Dict[str, str] = {}

@@ -664,6 +664,15 @@ class ObstacleMap:
         with self._lock:
             return dict(self._depth_source_profiles)
 
+    def required_source_ids(self) -> Tuple[str, ...]:
+        """Return registered depth source IDs with ``role == 'required'``."""
+        with self._lock:
+            return tuple(
+                sid
+                for sid, cfg in self._depth_source_configs.items()
+                if cfg.get("role") == "required"
+            )
+
     def depth_fresh(self, now_stamp, timeout):
         """Check depth freshness with per-source ``required`` AND / ``auxiliary`` degradation.
 

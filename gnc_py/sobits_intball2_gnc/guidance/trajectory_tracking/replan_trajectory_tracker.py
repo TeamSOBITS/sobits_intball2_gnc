@@ -159,7 +159,8 @@ class ReplanTrajectoryTracker:
                  plan_hard_static_m=0.08,
                  goal_pos_tolerance_m=DEFAULT_GOAL_POS_TOL_M,
                  v_goal_tol=DEFAULT_V_GOAL_TOL_MPS,
-                 tf_abort_timeout_s=None):
+                 tf_abort_timeout_s=None,
+                 replan_scheduler_factory=None):
         if replan_period <= 0.0 or path_facing_max_rate_deg <= 0.0:
             raise ValueError("replan_period and path_facing_max_rate_deg must be positive")
         if freeze_timeout_s is not None and float(freeze_timeout_s) <= 0.0:
@@ -211,6 +212,10 @@ class ReplanTrajectoryTracker:
         self._hold_m = float(goal_facing_hold_m)
         self._max_rate = np.radians(float(path_facing_max_rate_deg))
         self._async = bool(async_replan)
+        self._replan_scheduler_factory = replan_scheduler_factory
+        self._scheduler = (
+            replan_scheduler_factory() if replan_scheduler_factory is not None else None
+        )
         self._q = np.asarray(q0, dtype=float).copy()
         p0_arr = np.asarray(p0, dtype=float)
         self._p_hold = p0_arr.copy()
@@ -591,6 +596,7 @@ class ReplanTrajectoryTracker:
             self._recovery_gen += 1
             pending = self._pending_thread
             self._pending_thread = None
+            scheduler = self._scheduler
             self._pending_result = None
             self._pending_force_no_reuse = False
         if (
@@ -599,6 +605,8 @@ class ReplanTrajectoryTracker:
             and pending.is_alive()
         ):
             pending.join(timeout=max(0.0, float(join_timeout_s)))
+        if scheduler is not None:
+            scheduler.close(join_timeout_s=join_timeout_s)
         if self._gatekeeper is not None and self._gk_reset_cb is not None:
             if hasattr(self._gatekeeper, "unregister_reset_callback"):
                 self._gatekeeper.unregister_reset_callback(self._gk_reset_cb)
@@ -612,8 +620,16 @@ class ReplanTrajectoryTracker:
         with self._gen_lock:
             self._goal_gen += 1
             self._pending_thread = None
+            scheduler = self._scheduler
             self._pending_result = None
             self._pending_force_no_reuse = False
+        if scheduler is not None:
+            scheduler.close(join_timeout_s=0.0)
+            self._scheduler = (
+                self._replan_scheduler_factory()
+                if self._replan_scheduler_factory is not None
+                else None
+            )
         if self._gatekeeper is not None and hasattr(self._gatekeeper, "reset"):
             self._gatekeeper.reset()
         self._release_gk_depth_ttl_hold(include_sensor_stale=True)
@@ -705,10 +721,10 @@ class ReplanTrajectoryTracker:
         return _async_solve_in_background(self, *args, **kwargs)
 
     def _poll_pending_replan(self, dt: float) -> None:
-        _async_poll_pending_replan(self, dt)
+        _async_poll_pending_replan(self, dt, scheduler=self._scheduler)
 
     def _start_replan(self, t, p, v_ref):
-        _async_start_replan(self, t, p, v_ref)
+        _async_start_replan(self, t, p, v_ref, scheduler=self._scheduler)
 
     def _post_recovery_eff_timeout_s(self) -> float:
         return _async_post_recovery_eff_timeout_s(self)
@@ -720,6 +736,7 @@ class ReplanTrajectoryTracker:
         return _async_record_replan_failure_limit(self, start_t, detail)
 
     def _adopt(self, *args, **kwargs):
+        kwargs.setdefault("scheduler", getattr(self, "_scheduler", None))
         return _async_adopt(self, *args, **kwargs)
 
 
@@ -901,7 +918,8 @@ class ReplanTrajectoryTracker:
         v_eval, a_eval = self._compute_eval_kinematics(t, gk_non_nominal, p_ref, v_ref, a_ref, played_out)
 
         # Stage 7: Trigger replan if due (gated on Stage 4 re-observation); resample immediately if active switched.
-        if (self._pending_thread is None and self._goal_reached_t is None
+        replan_busy = self._scheduler.is_busy if self._scheduler is not None else self._pending_thread is not None
+        if (not replan_busy and self._goal_reached_t is None
                 and reobs_ready
                 and self._since_replan >= self._period - 1e-9):
             self._since_replan = 0.0

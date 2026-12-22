@@ -13,7 +13,7 @@ it has no timed trajectory, so ``build`` returns ``traj=None`` for it.
 raises :class:`TrajectoryBuildError` and the goal is aborted.
 """
 from dataclasses import replace
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -328,6 +328,7 @@ class TrackerBuilder:
         physical_wrench_envelope=None,
         wrench_envelope_safety_margin=0.7,
         tf_staleness_timeout: Optional[float] = None,
+        replan_scheduler_factory: Optional[Callable[[], Any]] = None,
     ):
         self._tf = tf_client
         self._tf_fresh_fn = tf_fresh_fn
@@ -347,6 +348,7 @@ class TrackerBuilder:
         self._stop_profile_fn = stop_profile_fn
         self._velocity_fn = velocity_fn
         self._angular_velocity_fn = angular_velocity_fn
+        self._replan_scheduler_factory = replan_scheduler_factory
         self._obstacle_tracker = None
         self._sfc_backends: Dict[str, str] = {
             "gcopter": str(GUIDANCE_PARAM_DEFAULTS["guidance.gcopter_sfc_backend"]),
@@ -424,6 +426,7 @@ class TrackerBuilder:
             stop_profile_fn=self._stop_profile_fn,
             logger=self._log,
             register_obstacle_tracker=self._set_obstacle_tracker,
+            replan_scheduler_factory=self._replan_scheduler_factory,
             attitude_mode=attitude_mode,
             look_at_target_fn=look_at_target_fn,
         )

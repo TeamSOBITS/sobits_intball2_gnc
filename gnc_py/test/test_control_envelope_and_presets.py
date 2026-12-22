@@ -666,47 +666,99 @@ def test_blocker2_and_blocker4_replan_space_gcopter_defaults_and_depth_inflation
 
 
 def test_blocker3_replan_adapter_extracts_info_dict_metrics():
-    from eval.headless.adapters.replan import _LocalPlanReplanAdapter
-
-    class _DummyTraj:
-        duration = 2.0
-
-        def sample(self, t):
-            return (np.zeros(3), np.zeros(3), np.zeros(3))
-
-    class _DummyPlan:
-        def __init__(self, info):
-            self.trajectory = _DummyTraj()
-            self.replan_failure = False
-            self.info = info
-
-    adapter = object.__new__(_LocalPlanReplanAdapter)
-    adapter._active_plan = _DummyPlan(
-        {
-            "mode": "hold",
-            "n_relaxed": 3,
-            "n_relaxed_by_layer": {"static": 1, "depth": 2},
-        }
+    from eval.headless.core.defaults import load_defaults
+    from eval.headless.core.esdf import JemEsdf
+    from eval.headless.core.executor_harness import (
+        FakeClock,
+        HarnessEventLogger,
+        summarize_harness_events,
     )
-    adapter._plan_start_t = 0.0
-    adapter._last_replan_t = 0.0
-    adapter._pending = None
-    adapter._hover_pos = None
-    adapter._failed_once = False
-    adapter.replan_period_s = 1.0
-    adapter._latency_override_ms = None
-    adapter.enable_compute_latency = False
+    from eval.headless.core.metrics import compute_trial_metrics
 
-    cmd = adapter.step(
-        0.5,
-        np.zeros(3),
-        np.zeros(3),
-        np.array([0.0, 0.0, 0.0, 1.0]),
-        None,
+    clock = FakeClock()
+    ev_log = HarnessEventLogger(clock)
+    ev_log.set_goal_id("g1")
+    ev_log.emit(
+        "replan",
+        sim_t=1.2,
+        ok=True,
+        solve_s=0.012,
+        lag_s=0.085,
+        mode="hold",
+        n_relaxed=3,
+        n_relaxed_by_layer={"static": 1, "depth": 2},
     )
-    assert cmd.info["n_relaxed"] == 3
-    assert cmd.info["n_relaxed_by_layer"] == {"static": 1, "depth": 2}
-    assert cmd.info["emergency_brake"] is True
+    ev_log.emit(
+        "replan",
+        sim_t=2.4,
+        ok=True,
+        solve_s=0.025,
+        pending_lag_sim_s=0.140,
+        n_relaxed=1,
+        n_relaxed_by_layer={"depth": 1},
+    )
+    ev_log.emit(
+        "gatekeeper_summary",
+        sim_t=3.0,
+        state="BACKUP_STOP",
+        transition_count=2,
+        backup_stop_dwell_s=0.75,
+        emergency_brake_dwell_s=0.5,
+        safe_hold_dwell_s=0.25,
+        yield_dwell_s=0.1,
+    )
+    ev_summary = summarize_harness_events(ev_log.events, sim_t_end=3.0)
+    assert ev_summary["replan_count"] == 2
+    assert ev_summary["solve_times_ms"] == pytest.approx([12.0, 25.0])
+    assert ev_summary["plan_lags_ms"] == pytest.approx([85.0, 140.0])
+    assert ev_summary["n_relaxed_total"] == 4
+    assert ev_summary["n_relaxed_by_layer"] == {"static": 1, "depth": 3}
+    assert ev_summary["gk_final_state"] == "BACKUP_STOP"
+    assert ev_summary["gk_transition_count"] == 2
+
+    ssot = load_defaults()
+    esdf = JemEsdf(ssot.maps_dir)
+    n = 3
+    m = compute_trial_metrics(
+        t=np.array([0.0, 0.5, 1.0]),
+        pos=np.zeros((n, 3)),
+        vel=np.zeros((n, 3)),
+        quat=np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (n, 1)),
+        omega=np.zeros((n, 3)),
+        pos_des=np.zeros((n, 3)),
+        q_des=np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (n, 1)),
+        force_body_cmd=np.zeros((n, 3)),
+        torque_body_cmd=np.zeros((n, 3)),
+        duties=np.zeros((n, ssot.n_fans)),
+        goal=np.array([0.0, 0.0, 0.0]),
+        ssot=ssot,
+        esdf=esdf,
+        obstacles=[],
+        arrival_tol_m=0.25,
+        arrival_vel_tol_mps=0.05,
+        solve_times_ms=ev_summary["solve_times_ms"],
+        plan_lags_ms=ev_summary["plan_lags_ms"],
+        replan_count=ev_summary["replan_count"],
+        replan_failures=ev_summary["replan_failures"],
+        n_relaxed_total=ev_summary["n_relaxed_total"],
+        n_relaxed_by_layer=ev_summary["n_relaxed_by_layer"],
+        emergency_brake_dwell_s=ev_summary["emergency_brake_dwell_s"],
+        gatekeeper_emergency_brake_dwell_s=ev_summary["gatekeeper_emergency_brake_dwell_s"],
+        backup_stop_dwell_s=ev_summary["backup_stop_dwell_s"],
+        yield_dwell_s=ev_summary["yield_dwell_s"],
+        safe_hold_dwell_s=ev_summary["safe_hold_dwell_s"],
+        gk_final_state=ev_summary["gk_final_state"],
+        gk_transition_count=ev_summary["gk_transition_count"],
+    )
+    assert m["n_relaxed_total"] == 4
+    assert m["n_relaxed_by_layer"] == {"static": 1, "depth": 3}
+    assert m["plan_lag_max_ms"] == pytest.approx(140.0)
+    assert m["emergency_brake_dwell_s"] == pytest.approx(0.5)
+    assert m["backup_stop_dwell_s"] == pytest.approx(0.75)
+    assert m["safe_hold_dwell_s"] == pytest.approx(0.25)
+    assert m["yield_dwell_s"] == pytest.approx(0.1)
+    assert m["gk_final_state"] == "BACKUP_STOP"
+    assert m["gk_transition_count"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -808,13 +860,15 @@ def test_project_wrench_for_allocator_default_off_matches_phase1_exactly():
 def test_tracking_controller_and_chain_torque_projection_and_default_off():
     cpp = pytest.importorskip("sobits_intball2_gnc_cpp")
     assert hasattr(cpp, "JaxaThrustAllocator")
-    from eval.headless.adapters.replan import ReplanGcopterAdapter, ReplanXAdapter
     from eval.headless.core.defaults import JaxaControlChain, load_defaults
+    from eval.headless.core.method_presets import get_method_preset
 
-    assert ReplanGcopterAdapter.control_envelope_torque_rho == pytest.approx(0.0)
-    assert ReplanGcopterAdapter.control_envelope_allocator_aware is False
-    assert ReplanXAdapter.control_envelope_torque_rho == pytest.approx(0.72)
-    assert ReplanXAdapter.control_envelope_allocator_aware is True
+    gcopter_preset = get_method_preset("replan_gcopter")
+    space_preset = get_method_preset("replan_space_gcopter")
+    assert gcopter_preset.control_envelope_torque_rho == pytest.approx(0.0)
+    assert gcopter_preset.control_envelope_allocator_aware is False
+    assert space_preset.control_envelope_torque_rho == pytest.approx(0.72)
+    assert space_preset.control_envelope_allocator_aware is True
 
     H, g = _load_physical_envelope()
     jaxa_cfg = load_jaxa_control(str(REPO_ROOT / "gnc_py" / "config" / "jaxa_control.yaml"))

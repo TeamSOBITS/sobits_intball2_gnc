@@ -207,6 +207,7 @@ def test_defaults_match_pre_pr2_execute_signature_bit_for_bit():
         "reference_route_visible_free_prefix_m": 1.5,
         "reference_route_allow_start_escape": True,
         "reference_route_start_escape_max_m": 0.25,
+        "required_sources": None,
     }
     flat = {}
     for domain in (req.motion, req.planner, req.safety, req.escape_fov, req.perception):

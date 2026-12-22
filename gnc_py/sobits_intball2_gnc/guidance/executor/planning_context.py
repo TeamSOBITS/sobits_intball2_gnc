@@ -55,6 +55,7 @@ class PlanningContext:
     stop_profile_fn: Optional[Callable[..., Any]] = None
     logger: Any = None
     register_obstacle_tracker: Optional[Callable[[Any], None]] = None
+    replan_scheduler_factory: Optional[Callable[[], Any]] = None
 
     # Unified attitude interface ("fixed" | "face_travel" | "look_at")
     attitude_mode: Optional[str] = None

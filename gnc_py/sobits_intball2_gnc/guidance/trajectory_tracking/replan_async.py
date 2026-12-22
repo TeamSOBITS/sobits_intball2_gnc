@@ -105,35 +105,40 @@ def solve_in_background(tracker,
         tracker._pending_result = result
 
 
-def poll_pending_replan(tracker, dt: float) -> None:
-    if tracker._pending_thread is None:
-        return
-    tracker._pending_lag += dt
-    if tracker._pending_thread.is_alive():
-        return
+def poll_pending_replan(tracker, dt: float, scheduler=None) -> None:
+    if scheduler is not None:
+        job = scheduler.poll(dt)
+        if job is None:
+            return
+        pending_result, pending_lag = job.result, job.lag_s
+        pending_start_t, pending_force_no_reuse, pending_gen, pending_recovery_gen = job.meta
+    else:
+        if tracker._pending_thread is None:
+            return
+        tracker._pending_lag += dt
+        if tracker._pending_thread.is_alive():
+            return
     with tracker._gen_lock:
-        tracker._pending_thread = None
-        pending_result = tracker._pending_result
-        pending_start_t = tracker._pending_start_t
-        pending_lag = tracker._pending_lag
-        pending_force_no_reuse = tracker._pending_force_no_reuse
-        pending_gen = tracker._pending_gen
-        pending_recovery_gen = tracker._pending_recovery_gen
-        tracker._pending_result = None
-        tracker._pending_force_no_reuse = False
+        if scheduler is None:
+            tracker._pending_thread = None
+            pending_result = tracker._pending_result
+            pending_start_t = tracker._pending_start_t
+            pending_lag = tracker._pending_lag
+            pending_force_no_reuse = tracker._pending_force_no_reuse
+            pending_gen = tracker._pending_gen
+            pending_recovery_gen = tracker._pending_recovery_gen
+            tracker._pending_result = None
+            tracker._pending_force_no_reuse = False
         should_adopt = (not tracker._closed) and (pending_gen == tracker._goal_gen)
     if should_adopt:
         tracker._adopt(
-            pending_result,
-            pending_start_t,
-            pending_lag,
-            "async",
-            force_no_reuse=pending_force_no_reuse,
-            recovery_gen=pending_recovery_gen,
+            pending_result, pending_start_t, pending_lag, "async",
+            force_no_reuse=pending_force_no_reuse, recovery_gen=pending_recovery_gen,
+            scheduler=scheduler,
         )
 
 
-def start_replan(tracker, t, p, v_ref):
+def start_replan(tracker, t, p, v_ref, scheduler=None):
     with tracker._gen_lock:
         if tracker._closed:
             return
@@ -157,20 +162,15 @@ def start_replan(tracker, t, p, v_ref):
         else:
             active_arg = tracker._active
             t_active = t - tracker._t_active
-    if not tracker._async:
+    if not tracker._async and scheduler is None:
         t0 = time.perf_counter()
         try:
             result = tracker._solve(p_plan, v, active_arg, t_active, t_now=t)
         except Exception as error:  # noqa: BLE001 - convert to structured failure
             result = error
         tracker._adopt(
-            result,
-            t,
-            0.0,
-            "sync",
-            time.perf_counter() - t0,
-            force_no_reuse=force_no_reuse,
-            recovery_gen=recovery_gen,
+            result, t, 0.0, "sync", time.perf_counter() - t0,
+            force_no_reuse=force_no_reuse, recovery_gen=recovery_gen,
         )
         return
     # Capture immutable map snapshots on the caller thread so background solve is stateless.
@@ -181,32 +181,30 @@ def start_replan(tracker, t, p, v_ref):
     with tracker._gen_lock:
         if tracker._closed or goal_gen != tracker._goal_gen:
             return
-        tracker._pending_seq += 1
-        req_seq = tracker._pending_seq
-        tracker._pending_start_t = t
-        tracker._pending_lag = 0.0
-        tracker._pending_result = None
-        tracker._pending_force_no_reuse = force_no_reuse
-        tracker._pending_gen = goal_gen
-        tracker._pending_recovery_gen = recovery_gen
-        thread = threading.Thread(
-            target=tracker._solve_in_background,
-            args=(
-                p_plan,
-                v,
-                active_arg,
-                t_active,
-                t,
-                goal_gen,
-                req_seq,
-                planner_ref,
-                accepts_t_now,
-                static_snapshot,
-                depth_snapshot,
-            ),
-            daemon=True,
-        )
-        tracker._pending_thread = thread
+        if scheduler is not None:
+            solve_fn = lambda: _solve_plan_stateless(
+                planner_ref, accepts_t_now, p_plan, v, static_snapshot, depth_snapshot, active_arg, t_active, t,
+            )
+            submitted = scheduler.submit(solve_fn, (t, force_no_reuse, goal_gen, recovery_gen))
+        else:
+            tracker._pending_seq += 1
+            req_seq = tracker._pending_seq
+            tracker._pending_start_t = t
+            tracker._pending_lag = 0.0
+            tracker._pending_result = None
+            tracker._pending_force_no_reuse = force_no_reuse
+            tracker._pending_gen = goal_gen
+            tracker._pending_recovery_gen = recovery_gen
+            thread = threading.Thread(
+                target=tracker._solve_in_background,
+                args=(p_plan, v, active_arg, t_active, t, goal_gen, req_seq, planner_ref, accepts_t_now, static_snapshot, depth_snapshot),
+                daemon=True,
+            )
+            tracker._pending_thread = thread
+    if scheduler is not None:
+        if submitted:
+            poll_pending_replan(tracker, 0.0, scheduler=scheduler)
+        return
     thread.start()
 
 
@@ -288,6 +286,7 @@ def adopt(tracker,
     wall_s=None,
     force_no_reuse=False,
     recovery_gen=None,
+    scheduler=None,
 ):
     with tracker._gen_lock:
         if tracker._closed:
@@ -415,9 +414,10 @@ def adopt(tracker,
         if tracker._replan_solve_overrun_s is not None:
             overrun_limit = float(tracker._replan_solve_overrun_s)
         elif tracker._replan_forward_dt is not None and tracker._replan_forward_dt > 0.0:
+            is_async = tracker._async or (scheduler is not None and bool(scheduler.is_async_like))
             overrun_limit = (
                 max(float(tracker._replan_forward_dt), 3.0)
-                if tracker._async
+                if is_async
                 else float(tracker._replan_forward_dt)
             )
         else:

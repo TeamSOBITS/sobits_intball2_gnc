@@ -254,12 +254,8 @@ def test_gnc_params_yaml_step3_defaults_are_off():
 
 
 def test_headless_control_chain_and_ablation_adapters():
-    from eval.headless.adapters import ADAPTER_REGISTRY, list_methods
-    from eval.headless.adapters.replan import (
-        ReplanXWlsAdapter,
-        ReplanXWlsSo3Adapter,
-    )
     from eval.headless.core.defaults import JaxaControlChain, load_defaults
+    from eval.headless.core.method_presets import get_method_preset, list_methods
 
     ssot = load_defaults()
     # Bit-for-bit parity when default OFF
@@ -321,10 +317,15 @@ def test_headless_control_chain_and_ablation_adapters():
     assert "replan_space_gcopter_wls_dob" not in methods
     assert "replan_space_gcopter_wls_mpc" not in methods
     assert "replan_space_gcopter_wls_full" not in methods
-    assert ADAPTER_REGISTRY["replan_space_gcopter_wls_so3"] is ReplanXWlsSo3Adapter
-    assert ReplanXWlsAdapter.so3_attitude_enabled is False
-    assert ReplanXWlsAdapter.delay_compensation_s == 0.0
-    assert ReplanXWlsSo3Adapter.so3_attitude_enabled is True
+    wls_preset = get_method_preset("replan_space_gcopter_wls")
+    wls_so3_preset = get_method_preset("replan_space_gcopter_wls_so3")
+    assert wls_preset.trajectory_tracking_mode == "replan_space_gcopter"
+    assert wls_so3_preset.trajectory_tracking_mode == "replan_space_gcopter"
+    assert wls_preset.optimal_thrust_allocation is True
+    assert wls_so3_preset.optimal_thrust_allocation is True
+    assert wls_preset.so3_attitude_enabled is False
+    assert wls_preset.delay_compensation_s == 0.0
+    assert wls_so3_preset.so3_attitude_enabled is True
 
 
 # ---------------------------------------------------------------------------
