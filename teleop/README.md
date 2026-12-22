@@ -66,7 +66,7 @@ teleop/
 
 ## Joy-Con
 
-Joy-Con（左右 1 本ずつ，縦持ち）で操作できます（evdev は `linux/input.h` を直接使うため追加依存なし）．事前準備の udev ルールはトップの [README.md](../README.md#joy-conを使う場合任意) を参照してください．
+Joy-Con（左右 1 本ずつ，縦持ち）で操作できます（evdev は `linux/input.h` を直接使うため追加依存なし）．事前準備の udev ルールはトップの [README_ja.md](../README_ja.md#joy-conを使う場合任意) を参照してください．
 
 ```text
 Joy-Con -> joycon_driver -> joycon_input -> teleop_bridge -> /gnc/teleop/key_state -> teleop_node
@@ -115,7 +115,7 @@ ros2 service call /gnc/teleop/set_shared_control std_srvs/srv/SetBool "{data: tr
 
 ### 仕組み
 
-制御バリア関数（CBF）を使い，並進速度指令のうち壁に向かう成分だけを制限します（Zhang et al.，arXiv:2606.01605，トップの [参考文献](../README.md#参考文献) を参照）．壁に沿う動き・離れる動き・回転は変えず，地図外や勾配不定時は並進のみ停止します（追従遅れによる衝突非発生を保証するものではありません）．
+制御バリア関数（CBF）を使い，並進速度指令のうち壁に向かう成分だけを制限します（Zhang et al.，arXiv:2606.01605，トップの [参考文献](../README_ja.md#参考文献) を参照）．壁に沿う動き・離れる動き・回転は変えず，地図外や勾配不定時は並進のみ停止します（追従遅れによる衝突非発生を保証するものではありません）．
 
 1. 起動時に静的距離場（ESDF，`gnc_py/maps/jem_esdf.*`）を読み込みます．地図の再生成手順は [guidance/README.md（静的 ESDF 生成ツール）](../gnc_py/sobits_intball2_gnc/guidance/README.md#static-esdf-tools) を参照してください．
 2. 毎周期，機体位置（TF `iss_body <- body`）での壁距離 d と離反単位法線 n を取得します．

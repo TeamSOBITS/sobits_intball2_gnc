@@ -114,4 +114,4 @@ python3 gnc_py/tools/gazebo/spawn_obstacle.py clear
 
 ## 外部由来のコード
 
-`control/jaxa_*`（JAXA Int-Ball2 simulator 移植），`guidance/minco/`・`guidance/rebound/`・`guidance/gcopter_minco/`・`guidance/common/sdlp.hpp`・`third_party/gcopter`（GCOPTER・EGO-Planner-v2 由来），および `third_party/osqp`（OSQP 任意依存）の出典とライセンス一覧は，ルート [README.md](../README.md#第三者コードとライセンス) を参照してください．
+`control/jaxa_*`（JAXA Int-Ball2 simulator 移植），`guidance/minco/`・`guidance/rebound/`・`guidance/gcopter_minco/`・`guidance/common/sdlp.hpp`・`third_party/gcopter`（GCOPTER・EGO-Planner-v2 由来），および `third_party/osqp`（OSQP 任意依存）の出典とライセンス一覧は，ルート [README_ja.md](../README_ja.md#第三者コードとライセンス) を参照してください．
