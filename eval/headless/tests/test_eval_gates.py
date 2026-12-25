@@ -112,7 +112,6 @@ def test_method_presets_reject_removed_legacy_methods_and_validate_attitude():
         "replan_gusto_x_wls",
         "replan_scvx_x_wls",
         "static_minco",
-        "static_min_snap",
     )
     registered = set(list_methods())
     for legacy_name in removed:
@@ -121,7 +120,7 @@ def test_method_presets_reject_removed_legacy_methods_and_validate_attitude():
             get_method_preset(legacy_name)
 
     assert ATTITUDE_MODES == ("face_travel", "look_at")
-    assert LOOK_AT_COMPATIBLE_METHODS == frozenset({"replan_rrt_star"})
+    assert LOOK_AT_COMPATIBLE_METHODS == frozenset({"replan_rrt_star", "static_min_snap"})
     for method in sorted(registered):
         validate_attitude_compatibility(method, "face_travel")
         if method in LOOK_AT_COMPATIBLE_METHODS:
@@ -170,6 +169,13 @@ def test_method_preset_execution_request_and_control_chain_kwargs():
     assert req_la.motion.attitude_mode == "look_at"
     assert req_la.motion.face_travel is False
     assert np.allclose(req_la.motion.look_at_target_position, [10.936, -6.0, 5.0])
+
+    # static_min_snap flies the straight start -> goal line and keeps the look-at attitude
+    req_snap = get_method_preset("static_min_snap").build_execution_request(sc_la, ssot)
+    assert req_snap.motion.attitude_mode == "look_at"
+    assert req_snap.motion.pre_align is True
+    assert req_snap.motion.align_at_arrival is False
+    assert req_snap.planner.global_planner == "straight"
 
 
 def test_level3_and_level4_latency_defaults_are_deterministic():

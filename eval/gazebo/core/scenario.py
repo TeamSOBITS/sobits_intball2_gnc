@@ -72,8 +72,10 @@ REPLAN_SPACE_GCOPTER_WLS_METHODS = frozenset({
 WLS_METHODS = frozenset(REPLAN_SPACE_GCOPTER_WLS_METHODS | {"replan_gusto_x_wls"})
 REPLAN_SPACE_GCOPTER_FAMILY_METHODS = frozenset(REPLAN_SPACE_GCOPTER_WLS_METHODS | {"replan_space_gcopter"})
 
-# Matches tracker_builder.py: only replan_rrt_star supports attitude_reference_mode='look_at'.
-LOOK_AT_COMPATIBLE_METHODS = frozenset({"replan_rrt_star"})
+# Methods whose guidance builder supports attitude_reference_mode='look_at' (tracker_builder.py):
+# replan_rrt_star, and static_min_snap (look-at attitude planned with the trajectory; the
+# target is read once at departure).
+LOOK_AT_COMPATIBLE_METHODS = frozenset({"replan_rrt_star", "static_min_snap"})
 
 DEPTH_SOURCES: Tuple[str, ...] = ("virtual", "stereo", "da3", "da3_stereo", "stereo_da3")
 AUX_STEREO_MAX_DEPTH_M: float = 2.0
@@ -328,7 +330,11 @@ def method_parameters(scenario: Scenario) -> List[Dict[str, Any]]:
         "guidance.global_planner": global_planner,
         "guidance.attitude_reference_mode": scenario.attitude_mode,
         "guidance.look_at_camera": scenario.look_at_camera,
-        "guidance.pre_align": scenario.method != "static_min_snap",
+        # static_min_snap holds its departure attitude, so it skips pre_align -- except in
+        # look_at, where the trajectory starts aimed at the target and needs the pre-align.
+        "guidance.pre_align": (
+            scenario.method != "static_min_snap" or scenario.attitude_mode == "look_at"
+        ),
         "guidance.align_at_arrival": (
             scenario.method != "static_min_snap" and scenario.attitude_mode != "look_at"
         ),
@@ -357,7 +363,8 @@ def method_parameters(scenario: Scenario) -> List[Dict[str, Any]]:
         overrides["guidance.minco_envelope"] = bool(scenario.envelope)
     elif scenario.method == "static_min_snap":
         overrides["guidance.target_speed"] = float(scenario.speed_mps)
-        overrides["guidance.attitude_reference_mode"] = "fixed"
+        if scenario.attitude_mode != "look_at":
+            overrides["guidance.attitude_reference_mode"] = "fixed"
     else:
         speed_key = _SPEED_PARAM_BY_METHOD[scenario.method]
         overrides[speed_key] = float(scenario.speed_mps)

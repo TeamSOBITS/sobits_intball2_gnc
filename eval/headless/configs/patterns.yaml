@@ -51,6 +51,22 @@ patterns:
       publish_tf: true
       tf_frame: laptop
 
+  # Visual-only laptops at registered iss_location.yaml targets (look_at phase 1 in Gazebo).
+  # No TF: aim with --look-at-frame equipment_sobits / above_dock_2.
+  laptop_equipment_sobits:
+    - slot: laptop
+      type: object
+      model: laptop
+      size: [0.35, 0.25, 0.03]
+      position: [10.5, -9.0, 4.3]
+
+  laptop_above_dock_2:
+    - slot: laptop
+      type: object
+      model: laptop
+      size: [0.35, 0.25, 0.03]
+      position: [11.3, -3.636, 5.5]
+
   b:
     - slot: human_pos_1
       type: mesh

@@ -172,6 +172,17 @@ def test_method_parameters_restore_pre_align_and_align_at_arrival():
     assert rrt_look_overrides["guidance.pre_align"] is True
     assert rrt_look_overrides["guidance.align_at_arrival"] is False
 
+    # static_min_snap + look_at: keep look_at (not "fixed") and pre-align to the target first.
+    snap_look_overrides = method_parameters(
+        Scenario("none", "static_min_snap", 0.15, attitude_mode="look_at",
+                 look_at_frame="equipment_sobits")
+    )[1]
+    assert snap_look_overrides["guidance.attitude_reference_mode"] == "look_at"
+    assert snap_look_overrides["guidance.pre_align"] is True
+    assert snap_look_overrides["guidance.align_at_arrival"] is False
+    assert snap_look_overrides["guidance.look_at_target_frame"] == "equipment_sobits"
+    assert snap_look_overrides["guidance.target_speed"] == pytest.approx(0.15)
+
 
 def test_look_at_compatibility_validation():
     for method in sorted(LOOK_AT_COMPATIBLE_METHODS):

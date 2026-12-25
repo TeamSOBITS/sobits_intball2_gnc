@@ -74,7 +74,7 @@ python3 eval/headless/run_benchmark.py --single-trial --method replan_space_gcop
 - **並列実行**：`--workers <N>` で複数試行を並列実行します（`--rerun-live` 指定時は `workers=1` に固定）．
 - **再開・再試行・上書き**：既存の `--out-dir` に対して `--resume` で完了済み試行をスキップして再開し，`--retry-errors` を併用すると `metrics.json` に `error` を含む試行を退避して再実行します．結果を上書きする場合は `--overwrite` を指定します．
 - **安全な途中停止**：`--stop-file <path>` を指定し，実行中にそのファイルを作成すると新規試行の投入を停止して安全に終了します．
-- **`look_at` 姿勢モード**：`attitude_mode: look_at`（`--look-at-target` / `--look-at-frame`）は現在 `replan_rrt_star` のみ対応しており，他手法では入口ガードにより `ValueError` で拒否されます．
+- **`look_at` 姿勢モード**：`attitude_mode: look_at`（`--look-at-target` / `--look-at-frame`）は現在 `replan_rrt_star` と `static_min_snap` のみ対応しており，他手法では入口ガードにより `ValueError` で拒否されます．
 
 ### Gazebo の結果と比較する
 
@@ -122,7 +122,8 @@ python3 eval/headless/compare_gazebo_parity.py --headless-json /tmp/headless_eva
 
 | 区分 | 登録モード名 | 備考 |
 | --- | --- | --- |
-| Replan（局所再計画） | `replan_space_gcopter`，`replan_space_gcopter_wls`，`replan_space_gcopter_wls_so3`，`replan_gcopter`，`replan_gusto`，`replan_scvx`，`replan_rrt_star` | `replan_space_gcopter*` はクリアランス考慮探索＋制御包絡射影有効版（`_wls` は WLS 最適推力配分，`_so3` は `SO3AttitudeController` 有効）/ `replan_rrt_star` のみ `look_at` 対応 |
+| Replan（局所再計画） | `replan_space_gcopter`，`replan_space_gcopter_wls`，`replan_space_gcopter_wls_so3`，`replan_gcopter`，`replan_gusto`，`replan_scvx`，`replan_rrt_star` | `replan_space_gcopter*` はクリアランス考慮探索＋制御包絡射影有効版（`_wls` は WLS 最適推力配分，`_so3` は `SO3AttitudeController` 有効）/ `replan_rrt_star` は `look_at` 対応 |
+| Static（一括計画） | `static_min_snap` | 出発点からゴールまでの直線を一度だけ計画（障害物は避けない）/ `look_at` 対応（注視点は出発時に 1 回だけ読む） |
 
 - **SFC バックエンドの上書き**：設定 YAML の `sfc_backend` または `--sfc-backend {box,emvp,firi}` で切り替えられます（対応手法に反映）．
 - **実行プロファイル（`--profile`）**：`default` または `runtime_faithful` を指定できます．

@@ -86,6 +86,7 @@ def test_registered_method_presets_complete():
         "replan_gusto",
         "replan_scvx",
         "replan_rrt_star",
+        "static_min_snap",
     }
     assert methods == expected
 
@@ -811,7 +812,7 @@ def test_face_travel_attitude_and_heading_metrics(shared_ssot_esdf):
 
 
 def test_look_at_entry_guard_rejects_unsupported_methods(shared_ssot_esdf):
-    assert LOOK_AT_COMPATIBLE_METHODS == frozenset({"replan_rrt_star"})
+    assert LOOK_AT_COMPATIBLE_METHODS == frozenset({"replan_rrt_star", "static_min_snap"})
     ssot, _ = shared_ssot_esdf
     sc_la = build_scenario(
         ssot,

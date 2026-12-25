@@ -100,7 +100,7 @@ touch /tmp/stop_eval.flag
 | DirectForce（10 Hz 直接力） | `direct_dial_mpc` | `astar` | `guidance.dial_mpc_local_max_vel` | 非対応 |
 | DirectForce（10 Hz 直接力） | `direct_ipc` | `astar` | `guidance.ipc_local_max_vel` | 非対応 |
 | Static（一括計画） | `static_minco` | `straight` | `guidance.target_speed` | 非対応 |
-| Static（一括計画） | `static_min_snap` | `straight` | `guidance.target_speed`（姿勢 `fixed`・`pre_align=false`・`align_at_arrival=false`） | 非対応 |
+| Static（一括計画） | `static_min_snap` | `straight` | `guidance.target_speed`（姿勢 `fixed`・`pre_align=false`・`align_at_arrival=false`．`look_at` では姿勢 `look_at`・`pre_align=true`） | 対応（注視点は出発時に 1 回だけ読む） |
 
 </details>
 
@@ -133,7 +133,7 @@ touch /tmp/stop_eval.flag
 ## `look_at` 評価・新配置検証・出力仕様・メトリクス
 
 <details>
-<summary>look_at 姿勢モードでの評価方法（replan_rrt_star）</summary>
+<summary>look_at 姿勢モードでの評価方法（replan_rrt_star / static_min_snap）</summary>
 
 `--attitude-mode look_at` と以下のいずれかの注視先を指定します（注視先フレームが TF にない場合は開始前チェックで失敗させます）．
 

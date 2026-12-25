@@ -20,7 +20,7 @@ from eval.headless.core.scenarios import Scenario
 EVAL_PROFILES: tuple[str, ...] = ("default", "runtime_faithful")
 SFC_BACKENDS: tuple[str, ...] = ("box", "emvp", "firi")
 ATTITUDE_MODES: tuple[str, ...] = ("face_travel", "look_at")
-LOOK_AT_COMPATIBLE_METHODS: frozenset[str] = frozenset({"replan_rrt_star"})
+LOOK_AT_COMPATIBLE_METHODS: frozenset[str] = frozenset({"replan_rrt_star", "static_min_snap"})
 
 
 @dataclass(frozen=True)
@@ -156,6 +156,18 @@ _PRESETS: dict[str, MethodPreset] = {
         name="replan_rrt_star",
         trajectory_tracking_mode="replan_rrt_star",
         supported_attitude_modes=("face_travel", "look_at"),
+    ),
+    # Same settings as eval/gazebo's static_min_snap: straight start -> goal line, no arrival
+    # re-alignment, node-default WLS allocation, no control-side envelope projection.
+    "static_min_snap": MethodPreset(
+        name="static_min_snap",
+        trajectory_tracking_mode="static_min_snap",
+        optimal_thrust_allocation=True,
+        supported_attitude_modes=("face_travel", "look_at"),
+        request_overrides={
+            "global_planner": "straight",
+            "align_at_arrival": False,
+        },
     ),
 }
 
