@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Look-at FOV frustum, target marker, and line-of-sight RViz publisher.
+"""Look-at FOV frustum, target marker, and actual optical-axis RViz publisher.
 
 Publishes a ``visualization_msgs/MarkerArray`` on ``/gnc/look_at_markers`` with:
 - ``look_at_frustum``: camera FOV wireframe pyramid (``LINE_LIST``).
 - ``look_at_target``: target sphere marker (``SPHERE``).
-- ``look_at_los``: line-of-sight segment (``LINE_LIST``), color-coded by
-  in-FOV / out-of-FOV / occluded status.
+- ``look_at_los``: actual camera optical axis (``LINE_LIST``) extended to the
+  target distance, so a gap between its tip and the target sphere is the pointing
+  error. Color-coded by in-FOV / out-of-FOV / occluded status.
 
 Publishes ``DELETEALL`` when ``look_at`` mode is inactive or a goal finishes.
 """
@@ -50,6 +51,7 @@ class LookAtGeometry:
 
     cam_pos: np.ndarray           # (3,)
     target_pos: np.ndarray        # (3,)
+    axis_end: np.ndarray          # (3,) optical axis tip at the target distance
     frustum_segments: np.ndarray  # (8, 2, 3)
     pointing_error_deg: float
     in_fov: bool
@@ -153,6 +155,7 @@ def build_look_at_geometry(
     return LookAtGeometry(
         cam_pos=p_cam,
         target_pos=p_tgt,
+        axis_end=p_cam + float(np.linalg.norm(p_tgt - p_cam)) * fwd_w,
         frustum_segments=frustum_segments,
         pointing_error_deg=err_deg,
         in_fov=in_fov,
@@ -190,7 +193,7 @@ def build_look_at_marker_array(
     target_diameter: float = 0.10,
     line_width: float = 0.012,
 ):
-    """Build a ``visualization_msgs/MarkerArray`` for frustum, target, and LOS."""
+    """Build a ``visualization_msgs/MarkerArray`` for frustum, target, and optical axis."""
     from geometry_msgs.msg import Point
     from visualization_msgs.msg import Marker, MarkerArray
 
@@ -243,7 +246,7 @@ def build_look_at_marker_array(
     target.color.r, target.color.g, target.color.b, target.color.a = geom.los_rgba
     array.markers.append(target)
 
-    # 3. Line-of-sight segment (color-coded by in-FOV / out-of-FOV / occluded)
+    # 3. Actual optical axis up to the target distance (color-coded by in-FOV / out-of-FOV / occluded)
     los = Marker()
     los.header.frame_id = frame_id
     los.header.stamp = stamp
@@ -262,9 +265,9 @@ def build_look_at_marker_array(
     )
     p1 = Point()
     p1.x, p1.y, p1.z = (
-        float(geom.target_pos[0]),
-        float(geom.target_pos[1]),
-        float(geom.target_pos[2]),
+        float(geom.axis_end[0]),
+        float(geom.axis_end[1]),
+        float(geom.axis_end[2]),
     )
     los.points = [p0, p1]
     array.markers.append(los)
@@ -273,7 +276,7 @@ def build_look_at_marker_array(
 
 
 class LookAtMarkerPublisher:
-    """Publish look-at frustum, target, and LOS markers on ``/gnc/look_at_markers``."""
+    """Publish look-at frustum, target, and optical-axis markers on ``/gnc/look_at_markers``."""
 
     def __init__(
         self,
@@ -307,7 +310,7 @@ class LookAtMarkerPublisher:
         camera_forward_axis: Sequence[float] = CAMERA_LINK_FORWARD_AXIS,
         occluded: Optional[bool] = None,
     ) -> None:
-        """Publish frustum, target, and LOS markers (or ``DELETEALL`` if target is None)."""
+        """Publish frustum, target, and optical-axis markers (or ``DELETEALL`` if target is None)."""
         stamp = self._node.get_clock().now().to_msg()
         if target_pos is None:
             self._pub.publish(build_look_at_delete_all_array(self._frame, stamp))

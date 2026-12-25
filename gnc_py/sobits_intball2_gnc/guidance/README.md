@@ -208,7 +208,7 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 | `/gnc/tracking_point` | `visualization_msgs/Marker` | 追従点マーカー（表示のみ） |
 | `/gnc/guidance_method_label` | `rviz_2d_overlay_msgs/OverlayText` | RViz 左上の状態表示（制御モード・実効手法/プロファイル・姿勢・再計画遅延・推定速度・速度上限，5 Hz，`rviz_2d_overlay_msgs` 未導入時は非発行） |
 | `/gnc/sfc_markers` | `visualization_msgs/MarkerArray` | Safe Flight Corridor の多面体ワイヤーフレーム／半透明面の RViz 表示（再構築時のみ更新，transient local） |
-| `/gnc/look_at_markers` | `visualization_msgs/MarkerArray` | `look_at` 時のカメラ FOV フラスタム・注視対象・視線（LOS）の RViz 表示 |
+| `/gnc/look_at_markers` | `visualization_msgs/MarkerArray` | `look_at` 時のカメラ FOV フラスタム・注視対象・実際の光軸（注視対象と同じ距離まで延長）の RViz 表示 |
 | `/guidance/obstacles_active` | `visualization_msgs/MarkerArray` | 現在の障害物地図に入っている仮想の箱の一覧（RViz 表示，transient local） |
 | `/guidance/backup_trajectory` | `visualization_msgs/msg/Marker` | SafetyGatekeeper 補助軌道（`pi_stop` / `pi_backoff`）の RViz 表示（QoS depth 1，volatile，lifetime 1.0 s） |
 

@@ -505,6 +505,25 @@ def test_look_at_marker_builder_fov_and_occlusion_colors():
     ) == pytest.approx(STATUS_COLORS[STATUS_OCCLUDED])
 
 
+def test_look_at_line_follows_actual_optical_axis_not_target():
+    stamp = _FakeClock().now().to_msg()
+    target = [3.0, 4.0, 0.0]  # 5 m away, 53 deg off the +x optical axis
+
+    arr = build_look_at_marker_array(
+        [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [4.0, 4.0, 0.0], "iss_body", stamp
+    )
+    start, tip = {m.ns: m for m in arr.markers}[LOOK_AT_LOS_NS].points
+    assert (start.x, start.y, start.z) == pytest.approx((1.0, 0.0, 0.0))
+    assert (tip.x, tip.y, tip.z) == pytest.approx((6.0, 0.0, 0.0))
+
+    # Yawed onto the target, the tip lands on it.
+    yaw = float(np.arctan2(target[1], target[0]))
+    quat = [0.0, 0.0, float(np.sin(yaw / 2.0)), float(np.cos(yaw / 2.0))]
+    arr = build_look_at_marker_array([0.0, 0.0, 0.0], quat, target, "iss_body", stamp)
+    tip = {m.ns: m for m in arr.markers}[LOOK_AT_LOS_NS].points[1]
+    assert (tip.x, tip.y, tip.z) == pytest.approx(tuple(target))
+
+
 def test_look_at_marker_publisher_delete_all_when_inactive():
     from visualization_msgs.msg import Marker
 

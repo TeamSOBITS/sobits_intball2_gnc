@@ -310,6 +310,36 @@ def test_legacy_rerun_fallback_uses_static_clear_at_sim_time_zero() -> None:
     assert all(kw.get("static") is True for _, kw in clears)
 
 
+def test_look_at_target_marker_and_sight_line() -> None:
+    """look_at trials show the target and a line from the main camera to it; others do not."""
+    from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
+
+    ssot = load_defaults()
+    target = np.array([11.3, -3.636, 5.5])
+    pos, quat = np.array([10.9, -6.0, 5.0]), np.array([0.0, 0.0, np.sqrt(0.5), np.sqrt(0.5)])
+    for look_at in (True, False):
+        kwargs = {"attitude_mode": "look_at", "look_at_target": target} if look_at else {}
+        fake_rr = _FakeRerunModule()
+        sink = RerunViewerSink(rerun_module=fake_rr, monotonic_fn=lambda: 0.0)
+        sink.begin_trial(
+            trial_label="t", scenario=build_scenario(ssot, pattern="none", level="nominal", **kwargs),
+            ssot=ssot, esdf=_DummyEsdf(),
+        )
+        sink.on_step({"sim_t": 0.0, "pos": pos, "vel": np.zeros(3), "quat": quat})
+        logged = {p: ent for p, ent, _ in fake_rr.log_calls if p.startswith("world/look_at/")}
+        if not look_at:
+            assert logged == {}
+            continue
+        assert np.allclose(logged["world/look_at/target"]["positions"], target)
+        line = logged["world/look_at/line"]["strips"][0]
+        cam = pos + quat_rotate(quat, np.asarray(ssot.main_camera.mount_translation_body_m))
+        assert np.allclose(line, [cam, target], atol=1e-5)
+        # the actual optical axis: same origin and length, along the camera's forward axis
+        axis = logged["world/look_at/camera_axis"]["strips"][0]
+        fwd = quat_rotate(quat, np.asarray(ssot.main_camera.forward_axis, dtype=float))
+        assert np.allclose(axis, [cam, cam + np.linalg.norm(target - cam) * fwd], atol=1e-5)
+
+
 def test_cli_batch_rerun_live_switches_recording_and_respects_stop_file(tmp_path: Path, capsys: Any) -> None:
     """run_benchmark.main() batch --rerun-live runs 2 trials with recording isolation and honors --stop-file."""
     from eval.headless import run_benchmark

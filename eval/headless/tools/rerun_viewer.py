@@ -46,6 +46,8 @@ _GOAL_COLOR: tuple[int, int, int] = (155, 89, 182)
 _JEM_WIRE_COLOR: tuple[int, int, int] = (105, 120, 140)
 _CAMERA_FOV_COLOR: tuple[int, int, int] = (241, 196, 15)
 _THRUST_COLOR: tuple[int, int, int] = (52, 231, 228)
+_LOOK_AT_COLOR: tuple[int, int, int] = (255, 64, 200)
+_CAMERA_AXIS_COLOR: tuple[int, int, int] = (0, 255, 255)
 
 
 def classify_gk_state(raw_state: str | None) -> str:
@@ -383,6 +385,7 @@ class RerunViewerSink:
         self._last_gk_state: str | None = None
         self._obs_caches: list[_ObstacleCache] = []
         self._cameras: list[Any] = []
+        self._look_at_target: np.ndarray | None = None
         self._esdf: Any = None
         self._ssot: Any = None
         self._last_global_route_len: int = -1
@@ -468,6 +471,19 @@ class RerunViewerSink:
         goal = np.asarray(scenario.goal, dtype=np.float32).reshape(1, 3)
         rr.log("world/start", rr.Points3D(start, colors=[_START_COLOR], radii=0.08), static=True)
         rr.log("world/goal", rr.Points3D(goal, colors=[_GOAL_COLOR], radii=0.10), static=True)
+
+        # Look-at target marker (fixed --look-at-target only); the sight line is drawn per frame.
+        target_pt = getattr(scenario, "look_at_target", None)
+        self._look_at_target = None
+        if getattr(scenario, "attitude_mode", None) == "look_at" and target_pt is not None:
+            self._look_at_target = np.asarray(target_pt, dtype=np.float32).reshape(1, 3)
+            rr.log(
+                "world/look_at/target",
+                rr.Points3D(
+                    self._look_at_target, colors=[_LOOK_AT_COLOR], radii=0.06, labels=["look_at"]
+                ),
+                static=True,
+            )
 
         # Cache downsampled obstacle base vertices for fast per-frame updates.
         self._obs_caches = []
@@ -557,6 +573,29 @@ class RerunViewerSink:
                     cone_strips,
                     colors=[_CAMERA_FOV_COLOR] * len(cone_strips),
                     radii=0.006,
+                ),
+            )
+
+        # Main camera (the one look_at aims): ideal sight line to the target, and where the
+        # optical axis actually points, drawn as long as the target is far.
+        if self._look_at_target is not None:
+            mount_t = np.asarray(self._ssot.main_camera.mount_translation_body_m, dtype=np.float64)
+            cam_pos = (pos + quat_rotate(quat, mount_t)).astype(np.float32)
+            rr.log(
+                "world/look_at/line",
+                rr.LineStrips3D(
+                    [np.vstack([cam_pos[None, :], self._look_at_target])],
+                    colors=[_LOOK_AT_COLOR],
+                    radii=0.008,
+                ),
+            )
+            axis_w = quat_rotate(quat, np.asarray(self._ssot.main_camera.forward_axis, dtype=np.float64))
+            dist = float(np.linalg.norm(self._look_at_target[0] - cam_pos))
+            axis_tip = (cam_pos + dist * axis_w / np.linalg.norm(axis_w)).astype(np.float32)
+            rr.log(
+                "world/look_at/camera_axis",
+                rr.LineStrips3D(
+                    [np.vstack([cam_pos, axis_tip])], colors=[_CAMERA_AXIS_COLOR], radii=0.012
                 ),
             )
 
