@@ -102,6 +102,49 @@ def test_look_at_target_propagates_to_compute_trial_metrics() -> None:
     assert "theta_err_rms_deg" in res.metrics["look_at"]
 
 
+def test_flight_metrics_use_the_gazebo_window() -> None:
+    """Only depart (2 cm off the start) to arrive (5 cm from the goal) counts, as in eval/gazebo."""
+    ssot, esdf = _load_env()
+    goal = np.array([10.936, -8.330, 5.000])
+    scenario = build_scenario(
+        ssot, pattern="none", level="nominal", attitude_mode="look_at",
+        look_at_target=goal + [0.0, -1.0, 0.0], max_time_s=1.0, seed=0,
+    )
+    aligned = np.array([0.0, 0.0, -np.sqrt(0.5), np.sqrt(0.5)])  # body +x toward -y (the target)
+    # distance flown toward the goal [m], on target?, commanded force [N]
+    total = float(scenario.start[1] - goal[1])
+    flown = [
+        (0.03, False, 0.09),  # drift over 2 cm while still turning: not a departure
+        (0.0, True, 0.08),
+        (0.5, True, 0.02),  # depart
+        (total - 0.2, True, 0.03),  # inside the 0.25 m success radius, not arrived yet
+        (total - 0.04, True, 0.02),  # arrive
+        (total, False, 0.09),  # after arrival
+    ]
+    harness = InMemoryGncHarness(scenario, ssot, esdf, method="static_min_snap")
+    turning = harness.quat.copy()
+    for dist, on_target, _force in flown:
+        harness.pos = np.asarray(scenario.start) + [0.0, -dist, 0.0]
+        harness.quat = aligned if on_target else turning
+        harness._record_sample(harness.clock.now_seconds())
+        harness.clock.step_one_tick()
+    harness._logs["force_body_cmd"] = [np.array([f, 0.0, 0.0]) for _d, _on, f in flown]
+    times = harness._logs["t"]
+
+    harness._first_traj_t = harness.clock.t0 + times[1]
+    m = harness._build_result(STATUS_SUCCESS).metrics
+    assert m["travel_time_s"] == pytest.approx(times[4] - times[2])
+    assert m["look_at"]["theta_err_max_deg"] < 5.0
+    peak = m["wrench_usage_max"]
+
+    # Never departed: no window, so every sample counts.
+    harness._first_traj_t = harness.clock.t0 + times[-1] + 1.0
+    m = harness._build_result(STATUS_SUCCESS).metrics
+    assert m["travel_time_s"] is None
+    assert m["look_at"]["theta_err_max_deg"] > 45.0
+    assert m["wrench_usage_max"] == pytest.approx(3.0 * peak)
+
+
 def test_after_departure_s_anchors_to_goal_sent_t0() -> None:
     ssot, esdf = _load_env()
     motion = MotionSpec(

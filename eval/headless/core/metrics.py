@@ -17,6 +17,7 @@ from eval.headless.core.defaults import GncDefaults
 INTBALL2_RADIUS_M = 0.10
 HEADING_SPEED_THRESHOLD_MPS = 0.02
 DEPART_DISTANCE_M = 0.02  # Matches eval/gazebo/metrics/trajectory.py:DEPART_DISTANCE_M
+GOAL_TOLERANCE_M = 0.05  # Matches eval/gazebo/metrics/summary.py:GOAL_TOLERANCE_M
 DUTY_SATURATION = 0.989  # Matches eval/gazebo/metrics/trajectory.py:DUTY_SATURATION
 
 
@@ -242,6 +243,7 @@ def compute_trial_metrics(
     replan_failures: int = 0,
     attitude_mode: str = "face_travel",
     look_at_target: np.ndarray | None = None,
+    motion_start_s: float | None = None,
     force_body_act: np.ndarray | None = None,
     torque_body_act: np.ndarray | None = None,
     proj_alpha_lt1_count: int = 0,
@@ -258,7 +260,15 @@ def compute_trial_metrics(
     gk_final_state: str | None = None,
     gk_transition_count: int = 0,
 ) -> dict[str, Any]:
-    """Compute comprehensive closed-loop metrics for a single evaluation trial."""
+    """Compute comprehensive closed-loop metrics for a single evaluation trial.
+
+    Travel, tracking, heading, speed, wrench, fan-duty and ``look_at`` metrics cover the flight
+    window of eval/gazebo/metrics/summary.py: from more than ``depart_distance_m`` off the start to
+    within ``GOAL_TOLERANCE_M`` of the goal (or the last sample if never reached). A vehicle that
+    never departs has no window, so all samples are used. ``motion_start_s`` (same clock as ``t``)
+    is when the trajectory starts: drift during the pre-alignment turn is not a departure.
+    Collision, clearance and arrival always cover the whole trial.
+    """
     n = int(t.size)
     if n == 0:
         return {"arrived": False, "success": False, "error": "empty_trajectory"}
@@ -276,17 +286,21 @@ def compute_trial_metrics(
     diffs = np.diff(pos, axis=0)
     path_length_m = float(np.sum(np.linalg.norm(diffs, axis=1))) if diffs.shape[0] > 0 else 0.0
 
-    # Gazebo-aligned travel time & path length (eval/gazebo/metrics/trajectory.py:18-26, 53-56):
+    # Gazebo flight window (eval/gazebo/metrics/trajectory.py:depart_arrive_indices):
     # depart = first sample > depart_distance_m from start;
-    # arrive = first sample >= depart within arrival_tol_m of goal (excludes align_at_arrival).
+    # arrive = first sample >= depart within GOAL_TOLERANCE_M of goal (excludes align_at_arrival).
     start_arr = np.asarray(pos[0] if start is None else start, dtype=np.float64).reshape(3)
-    left_idx = np.nonzero(np.linalg.norm(pos - start_arr[None, :], axis=1) > float(depart_distance_m))[0]
+    left = np.linalg.norm(pos - start_arr[None, :], axis=1) > float(depart_distance_m)
+    if motion_start_s is not None:
+        left &= t >= motion_start_s - 1e-9
+    left_idx = np.nonzero(left)[0]
+    flight = slice(0, n)
     if left_idx.size == 0:
         travel_time_s: float | None = None
         travel_path_length_m: float | None = None
     else:
         depart_idx = int(left_idx[0])
-        near_idx = np.nonzero(dist_goal[depart_idx:] <= arrival_tol_m)[0]
+        near_idx = np.nonzero(dist_goal[depart_idx:] <= GOAL_TOLERANCE_M)[0]
         if near_idx.size > 0:
             arrive_idx = depart_idx + int(near_idx[0])
             travel_time_s = float(t[arrive_idx] - t[depart_idx])
@@ -294,7 +308,8 @@ def compute_trial_metrics(
         else:
             travel_time_s = None
             seg_end = n - 1
-        travel_diffs = np.diff(pos[depart_idx : seg_end + 1], axis=0)
+        flight = slice(depart_idx, seg_end + 1)
+        travel_diffs = np.diff(pos[flight], axis=0)
         travel_path_length_m = (
             float(np.sum(np.linalg.norm(travel_diffs, axis=1)))
             if travel_diffs.shape[0] > 0
@@ -326,20 +341,20 @@ def compute_trial_metrics(
     success = bool(arrived and not collision)
 
     # Tracking error
-    track_err = np.linalg.norm(pos - pos_des, axis=1)
+    track_err = np.linalg.norm(pos[flight] - pos_des[flight], axis=1)
     track_err_rms_m = float(np.sqrt(np.mean(track_err**2)))
     track_err_max_m = float(np.max(track_err))
 
     # Attitude tracking error (actual quat vs desired q_des)
-    att_err_deg = _quat_angle_error_deg(quat, q_des)
+    att_err_deg = _quat_angle_error_deg(quat[flight], q_des[flight])
     att_err_rms_deg = float(np.sqrt(np.mean(att_err_deg**2)))
     att_err_max_deg = float(np.max(att_err_deg))
 
     # Heading error (camera optical axis vs travel velocity on moving segments) in face_travel mode
     if attitude_mode == "face_travel":
         heading_metrics = compute_heading_metrics(
-            quat=quat,
-            vel=vel,
+            quat=quat[flight],
+            vel=vel[flight],
             forward_axis=ssot.main_camera.forward_axis,
         )
     else:
@@ -349,7 +364,7 @@ def compute_trial_metrics(
         }
 
     # Wrench envelope usage via upstream wrench_usage
-    wrenches = np.hstack([force_body_cmd, torque_body_cmd])
+    wrenches = np.hstack([force_body_cmd, torque_body_cmd])[flight]
     usages = np.array(
         [float(wrench_usage(ssot.wrench_H, ssot.wrench_g, w)) for w in wrenches],
         dtype=np.float64,
@@ -359,7 +374,7 @@ def compute_trial_metrics(
 
     # Actual (achieved) wrench envelope usage against unshrunk physical envelope
     if force_body_act is not None and torque_body_act is not None and len(force_body_act) > 0:
-        wrenches_act = np.hstack([force_body_act, torque_body_act])
+        wrenches_act = np.hstack([force_body_act, torque_body_act])[flight]
         usages_act = np.array(
             [float(wrench_usage(ssot.wrench_H, ssot.wrench_g, w)) for w in wrenches_act],
             dtype=np.float64,
@@ -382,14 +397,14 @@ def compute_trial_metrics(
     )
 
     # Fan duty summary, saturation & zero-duty dropouts
-    duties_arr = np.asarray(duties, dtype=np.float64)
+    duties_arr = np.asarray(duties, dtype=np.float64)[flight]
     if duties_arr.ndim == 2 and duties_arr.size > 0:
         fan_duty_mean = float(np.mean(duties_arr))
         fan_sat_frac = float(np.mean(np.any(duties_arr >= DUTY_SATURATION, axis=1)))
         # Exclude the initial pre-control zero sample at t=0 (recorded before first ctl.step()).
         if (
             duties_arr.shape[0] >= 1
-            and np.isclose(t[0], 0.0)
+            and np.isclose(t[flight][0], 0.0)
             and np.all(np.abs(duties_arr[0]) <= 1e-9)
         ):
             dropout_duties = duties_arr[1:]
@@ -400,8 +415,8 @@ def compute_trial_metrics(
         fan_duty_mean = 0.0
         fan_sat_frac = 0.0
         zero_dropouts = 0
-    max_speed_mps = float(np.max(speed))
-    speed_viol_frac = float(np.mean(speed > ssot.max_vel_mps + 0.01))
+    max_speed_mps = float(np.max(speed[flight]))
+    speed_viol_frac = float(np.mean(speed[flight] > ssot.max_vel_mps + 0.01))
 
     # Solve timing & effective plan adoption lag
     st = np.asarray(list(solve_times_ms), dtype=np.float64)
@@ -490,12 +505,12 @@ def compute_trial_metrics(
 
     if attitude_mode == "look_at" and look_at_target is not None:
         result["look_at"] = compute_look_at_metrics(
-            t=t,
-            pos=pos,
-            quat=quat,
-            q_des=q_des,
-            omega=omega,
-            torque_body_cmd=torque_body_cmd,
+            t=t[flight],
+            pos=pos[flight],
+            quat=quat[flight],
+            q_des=q_des[flight],
+            omega=omega[flight],
+            torque_body_cmd=torque_body_cmd[flight],
             target_pos=look_at_target,
             ssot=ssot,
             esdf=esdf,

@@ -370,7 +370,9 @@ def normalize_headless_record(
         "time_s": travel_time_s,
         "total_time_s": flight_time_s,
         "pre_align_s": pre_align_s,
-        "path_length_m": _finite_float(metrics.get("path_length_m")),
+        "path_length_m": _finite_float(
+            metrics.get("travel_path_length_m", metrics.get("path_length_m"))
+        ),
         "min_wall_clearance_m": _finite_float(metrics.get("min_wall_clearance_m")),
         "min_human_clearance_m": _finite_float(metrics.get("min_human_clearance_m")),
         "pos_track_err_rms_m": _finite_float(metrics.get("track_err_rms_m")),

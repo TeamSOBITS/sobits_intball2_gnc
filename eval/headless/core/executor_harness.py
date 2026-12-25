@@ -939,6 +939,9 @@ class InMemoryGncHarness:
             gk_transition_count=ev_summary["gk_transition_count"],
             attitude_mode=self.scenario.attitude_mode,
             look_at_target=self.scenario.look_at_target,
+            motion_start_s=(
+                None if self._first_traj_t is None else float(self._first_traj_t - self.clock.t0)
+            ),
             force_body_act=arr["force_body_act"], torque_body_act=arr["torque_body_act"],
         )
         success = status == STATUS_SUCCESS

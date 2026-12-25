@@ -137,6 +137,11 @@ python3 eval/headless/compare_gazebo_parity.py --headless-json /tmp/headless_eva
 
 各試行の終了時に `metrics.json` へ自動保存される評価指標です（定義元：[core/metrics.py](core/metrics.py)・[core/executor_harness.py](core/executor_harness.py)）．
 
+**集計する範囲**：移動時間・追従・速度・推力・ファン・`look_at` の指標は，`eval/gazebo` と同じ**飛行区間**（スタートから `0.02 m` を超えて離れた時点〜ゴールから `0.05 m` 以内に最初に入った時点．未到達なら末尾まで）だけで集計します．出発前の向き合わせと到着後の整定は含みません．一度も出発しなかった試行は全区間で集計します．衝突・クリアランス・`arrived`・`flight_time_s`・`path_length_m` は試行全体が対象です．
+
+> [!NOTE]
+> 以前は推力・ファン・追従を試行全体で，移動時間を `0.25 m` の到着判定で集計していました．それ以前の `metrics.json` とは値を直接比べられません．
+
 ### 1. 成否・到達性
 
 | 項目キー | 単位 | 何を測っているか | なぜ測るか・値の見方 |
@@ -151,7 +156,7 @@ python3 eval/headless/compare_gazebo_parity.py --headless-json /tmp/headless_eva
 | `final_pos_error_m` | m | `final_dist_m` と同値の最終位置誤差（ハーネス側で付与） | 互換キーとして位置誤差を集計する |
 | `final_speed_mps` | m/s | 試行終了時刻の並進速度ノルム | ゴール付近で減速しきれているか（オーバーシュートや振動残存の有無）を見る |
 | `flight_time_s` | s | 試行開始から終了までの総飛行時間（`t[-1] - t[0]`） | 姿勢整定等も含めた全体の所要時間 |
-| `travel_time_s` | s / `null` | スタートから `depart_distance_m`（`0.02 m`）離脱後，ゴール許容範囲 `arrival_tol_m`（既定 `0.25 m`）へ初到達するまでの移動時間（未離脱・未到達時は `null`） | Gazebo 評価指標と整合した純粋な移動所要時間（到着後の整定を除外） |
+| `travel_time_s` | s / `null` | スタートから `depart_distance_m`（`0.02 m`）離脱後，ゴールから `0.05 m` 以内へ初到達するまでの移動時間（未離脱・未到達時は `null`） | Gazebo 評価指標と整合した純粋な移動所要時間（到着後の整定を除外） |
 | `path_length_m` | m | 試行全体の積算移動距離 | 迂回の大きさや蛇行・無駄な往復の有無を定量化する |
 | `travel_path_length_m` | m / `null` | 上記離脱点から初到達点（未到達時は末尾）までの積算移動距離（未離脱時は `null`） | Gazebo 評価指標と整合した移動距離 |
 | `pre_align_s` | s | 試行開始から最初の軌道生成時刻（`_first_traj_t`）までの経過時間（未生成時は `t[-1]`） | 離陸・初期整定や初回計画に要した待機時間を確認する |
@@ -191,7 +196,7 @@ python3 eval/headless/compare_gazebo_parity.py --headless-json /tmp/headless_eva
 
 | 項目キー | 単位 | 何を測っているか | なぜ測るか・値の見方 |
 | --- | --- | --- | --- |
-| `fan_duty_mean` | 比率 [0, 1] | 全ステップ・全 8 ファンの平均デューティ比 | 飛行全体の推力負荷水準を比較する |
+| `fan_duty_mean` | 比率 [0, 1] | 飛行区間の全 8 ファンの平均デューティ比 | 飛行全体の推力負荷水準を比較する |
 | `fan_saturation_frac` | 比率 [0, 1] | 8 ファンのうち 1 基でも `duty >= 0.989`（Gazebo 基準と共通）に達したステップ割合 | 制御入力がハードウェア上限に張り付いている時間割合．`> 0` は推力/トルク余裕不足のサイン |
 | `n_saturation_triggered` | 回 | `alloc_saturated == True` またはいずれかのファンが `duty >= 0.989` に達した制御ステップ数 | 飽和発生回数の絶対値を確認する |
 | `zero_dropouts` | 回 | 全 8 ファンの `duty` が同時に 0 となった回数（`t=0` の制御開始前初期サンプルを除く） | 飛行中の意図しない制御出力途絶を検出する |
@@ -221,6 +226,8 @@ python3 eval/headless/compare_gazebo_parity.py --headless-json /tmp/headless_eva
 | `gatekeeper` | dict | `final_state`・`transition_count`・`safe_hold_dwell_s`・`backup_stop_dwell_s`・`yield_dwell_s`・`gatekeeper_emergency_brake_dwell_s` をまとめた構造化サマリー | Gatekeeper 挙動をネスト構造で参照・集計するときに利用する |
 
 ### 6. `look_at` 追従系（`attitude_mode == "look_at"` 時のみ `look_at` キー下に記録）
+
+いずれも上記の**飛行区間**だけで集計します．
 
 | 項目キー | 単位 | 何を測っているか | なぜ測るか・値の見方 |
 | --- | --- | --- | --- |
