@@ -428,3 +428,36 @@ def test_tracker_builder_passes_sfc_backend_to_planner_configs(monkeypatch):
         rlb._build_replan_gcopter(ctx, {"sfc_backend": "bogus"})
     with pytest.raises(TrajectoryBuildError, match="guidance.ipc_mpc_sfc_backend"):
         dmb._build_direct_ipc(ctx, {"sfc_backend": "bogus"})
+
+
+def _min_snap_look_at_ctx(builder, target_fn):
+    return builder.make_context(
+        p0=[0.0, 0.0, 0.0],
+        q0=[0.0, 0.0, 0.0, 1.0],
+        p_target=[1.0, 0.0, 0.0],
+        attitude_mode="look_at",
+        look_at_target_fn=target_fn,
+    )
+
+
+def test_static_min_snap_builder_aims_the_camera_at_the_look_at_target():
+    logger = _DummyLogger()
+    builder = TrackerBuilder(_DummyTf(), lambda _s: True, logger, 0.5, 0.05, 1.0, None, 3.2, None)
+    target = np.array([0.5, 1.0, 0.0])
+    ctx = _min_snap_look_at_ctx(builder, lambda: target)
+    _tracker, traj = builder.build_from_context("static_min_snap", ctx, {})
+    p, _v, _a, q = traj.sample(0.5 * traj.global_total_duration)
+    from sobits_intball2_gnc.control.utils.quat_math import quat_rotate
+    cam = quat_rotate(q, np.asarray(ctx.forward_axis, dtype=float))
+    assert np.allclose(cam, (target - p) / np.linalg.norm(target - p), atol=1e-6)
+    assert any("look_at" in m for m in logger.infos)
+    # q0 = identity does not look at the target: warned as "not pre-aligned"
+    assert any("pre_align" in m for m in logger.warnings)
+
+
+def test_static_min_snap_builder_fails_without_a_look_at_target():
+    builder = TrackerBuilder(
+        _DummyTf(), lambda _s: True, _DummyLogger(), 0.5, 0.05, 1.0, None, 3.2, None)
+    ctx = _min_snap_look_at_ctx(builder, lambda: None)
+    with pytest.raises(TrajectoryBuildError, match="look-at target"):
+        builder.build_from_context("static_min_snap", ctx, {})

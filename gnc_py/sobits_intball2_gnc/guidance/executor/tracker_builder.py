@@ -83,11 +83,14 @@ def _build_static_minco(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[
 def _build_static_min_snap(ctx: PlanningContext, options: Dict[str, Any]) -> Tuple[Any, Any]:
     """Minimum snap (Mellinger & Kumar 2011) solved once, like ``static_minco``.
 
-    The attitude is held at ``q0`` for the whole trajectory: ``face_travel``
-    is not supported (selected via ``motion_profile: custom`` with
+    The attitude is held at ``q0`` for the whole trajectory, or with
+    ``attitude_mode="look_at"`` aims ``forward_axis`` from ``p(t)`` at the target
+    read once from ``look_at_target_fn`` here (a moving target is not followed).
+    ``face_travel`` is not supported (selected via ``motion_profile: custom`` with
     ``trajectory_tracking_mode: static_min_snap``; ``align_at_arrival`` turns
-    to the goal attitude). Limits are
-    ``|v| <= target_speed`` and ``|a| <= max_accel`` only -- no wrench envelope.
+    to the goal attitude). Limits are ``|v| <= target_speed`` and, with
+    ``wrench_envelope``/``mass``/``inertia`` in the context, the 24-facet wrench envelope
+    (time scaling); otherwise ``|a| <= max_accel``.
     """
     if ctx.reference_route is not None:
         raise TrajectoryBuildError("reference_route requires replan_minco")
@@ -97,6 +100,15 @@ def _build_static_min_snap(ctx: PlanningContext, options: Dict[str, Any]) -> Tup
 
     order = int(options.get("order", 4))
     optimize_segment_times = bool(options.get("optimize_segment_times", True))
+    extra = {}
+    if ctx.wrench_envelope is not None and ctx.mass is not None and ctx.inertia is not None:
+        extra.update(wrench_envelope=ctx.wrench_envelope, mass=ctx.mass, inertia=ctx.inertia)
+    if ctx.attitude_mode == "look_at":
+        target = ctx.look_at_target_fn() if ctx.look_at_target_fn is not None else None
+        if target is None:
+            raise TrajectoryBuildError(
+                "static_min_snap: attitude_mode='look_at' but the look-at target is unavailable")
+        extra.update(look_at_target=target, forward_axis=ctx.forward_axis)
     try:
         traj = min_snap_trajectory.MinSnapTrajectory(
             ctx.waypoints,
@@ -105,6 +117,7 @@ def _build_static_min_snap(ctx: PlanningContext, options: Dict[str, Any]) -> Tup
             max_accel=ctx.max_accel,
             order=order,
             optimize_segment_times=optimize_segment_times,
+            **extra,
         )
     except min_snap_trajectory.MinSnapInfeasibleError as exc:
         raise TrajectoryBuildError(
@@ -124,6 +137,16 @@ def _build_static_min_snap(ctx: PlanningContext, options: Dict[str, Any]) -> Tup
                 traj.global_total_duration,
             )
         )
+        if "look_at_target" in extra:
+            offset_deg = np.degrees(traj.look_at_initial_error_rad)
+            ctx.logger.info(
+                "[TrackerBuilder] static_min_snap look_at: target=%s, min clearance=%.3fm, "
+                "start attitude offset from q0=%.1fdeg, wrench usage peak=%s"
+                % (np.round(target, 3), traj.look_at_min_clearance, offset_deg,
+                   traj.wrench_usage_peak))
+            if offset_deg > 5.0:
+                ctx.logger.warn("[TrackerBuilder] static_min_snap look_at: the trajectory starts "
+                                "%.1fdeg off the current attitude (pre_align off?)" % offset_deg)
     return StaticTrajectoryTracker(traj), traj
 
 

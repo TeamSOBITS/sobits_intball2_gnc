@@ -1494,8 +1494,10 @@ def test_execute_static_min_snap_forwards_order_and_time_optimization(monkeypatc
             min_snap_optimize_segment_times=False,
         ),
     )
-    assert seen == {"max_vel": 0.4, "max_accel": 0.02, "order": 3,
-                    "optimize_segment_times": False}
+    # the fan envelope, mass and inertia ride along (they replace max_accel in the planner)
+    assert {"wrench_envelope", "mass", "inertia"} <= set(seen)
+    assert {k: seen[k] for k in ("max_vel", "max_accel", "order", "optimize_segment_times")} == {
+        "max_vel": 0.4, "max_accel": 0.02, "order": 3, "optimize_segment_times": False}
 
 
 def test_execute_static_min_snap_applies_dynamic_target_speed_override(monkeypatch):

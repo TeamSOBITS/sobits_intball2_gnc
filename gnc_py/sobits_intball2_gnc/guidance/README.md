@@ -5,7 +5,7 @@ waypoint 列から滑らかな目標軌道（位置・速度・加速度・目�
 | モード | 種別 | 特徴 | 追加セットアップ |
 | --- | --- | --- | --- |
 | `static_minco`（既定） | MINCO | 24 面レンチ包絡を考慮して一度だけ計画 | 不要 |
-| `static_min_snap` | minimum snap | 比較用．並進のみ（`target_speed`・`max_accel` で時間スケーリング，姿勢は開始時固定） | 不要 |
+| `static_min_snap` | minimum snap | 比較用・注視移動用．`target_speed` と 24 面レンチ包絡で時間スケーリング，姿勢は開始時固定または `look_at`（固定点） | 不要 |
 | `replan_space_gcopter` | *Space-GCOPTER*（v2.0 拡張） | `replan_gcopter` 基盤＋静的 ESDF 壁面ゲート・TTL・非対称膨張・クリアランス考慮探索・10 Hz SafetyGatekeeper＋補助停止軌道（[replan_space_gcopter_override.yaml](../../config/replan_space_gcopter_override.yaml)） | 不要 |
 | `replan_minco` | MINCO | 大域軌道＋1 秒ごとの局所再計画・障害物回避 | 不要 |
 | `replan_rrt_star` | OMPL RRT\* | 衝突時の局所再計画（B スプライン平滑化，`look_at` 対応） | 要（`install_scripts/ompl_rrt.sh`） |
@@ -48,7 +48,7 @@ guidance/
 │   ├── base_trajectory_generator.py
 │   ├── common/                   # 局所再計画プラナ共通部品（local_guide / local_plan）
 │   ├── minco/                    # static_minco / replan_minco（MINCO + rebound 障害物回避）
-│   ├── min_snap/                 # static_min_snap（並進オンリー：target_speed / max_accel）
+│   ├── min_snap/                 # static_min_snap（target_speed / レンチ包絡，姿勢固定または look_at）
 │   ├── rrt_star/                 # replan_rrt_star（OMPL RRT*＋B スプライン，任意依存）
 │   ├── gcopter_minco/            # replan_gcopter / replan_space_gcopter（SFC＋6-DoF MINCO 局所再計画）
 │   ├── scp_gusto/                # replan_gusto（GuSTO SCP 局所再計画，OSQP 任意依存）
@@ -173,7 +173,7 @@ ros2 param set /guidance_node guidance.trajectory_tracking_mode static_min_snap
 
 1. **出発前の姿勢合わせ**（`pre_align`，`face_travel` 時）: 最初の進行方向へ向きを合わせます（`/gnc/checkpoints` で静止保持，最大 `align_timeout` 秒）．
 2. **軌道の追従 / 直接並進力制御**: `trajectory_tracking_mode` に応じて `/gnc/trajectory_setpoint`（`direct_*` では `/gnc/direct_force_cmd` も併用）へ参照・指令を出力します．
-   - `static_minco` / `static_min_snap`: 一括計画（`static_min_snap` は 24 面レンチ包絡なし・姿勢固定）．
+   - `static_minco` / `static_min_snap`: 一括計画（`static_min_snap` は 24 面レンチ包絡を時間スケーリングで考慮．姿勢は開始時固定，または `look_at` で注視点を出発時に 1 回だけ読み，計画位置から注視）．
    - `replan_minco` / `replan_rrt_star`: 1 Hz 非同期再計画または衝突時再計画（`replan_rrt_star` は `look_at` 対応）．
    - `replan_gcopter` / `replan_space_gcopter` / `replan_gusto` / `replan_scvx`: 共通の `planners/common/`（A\* 局所誘導）と `ReplanTrajectoryTracker` 上での 1 Hz 非同期局所再計画．`safety_gatekeeper_enabled: true`（`replan_space_gcopter` 等）では 10 Hz の `SafetyGatekeeper` が `BACKUP_STOP` / `EMERGENCY_BRAKE` / `SAFE_HOLD` / `ABORT` を監視し，`pi_stop` / `pi_backoff` 補助軌道を `/guidance/backup_trajectory` へ可視化します．
    - `direct_dial_mpc` / `direct_ipc`: `DirectForceTracker` 上で 10 Hz 非同期 MPC を実行し，並進力指令を `/gnc/direct_force_cmd`（50 Hz 保持），同期姿勢参照を `/gnc/trajectory_setpoint` へ出力します．
